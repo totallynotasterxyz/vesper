@@ -31,7 +31,23 @@ static const double kBootCooldownSeconds = 90;
 static const double kRetryCooldownSeconds = 45;
 
 static NSString *gLastStatus;
+static NSString *gOwnershipError;
 static void (^gLogHandler)(NSString *line);
+
+// Terminus keeps one kernel context per process; sandbox bring-up and
+// ownership changes must never overlap.
+static NSLock *VSKernelLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSLock new]; });
+    return lock;
+}
+
+static void VSSetOwnershipError(NSString *text) {
+    @synchronized ([NSFileManager class]) {
+        gOwnershipError = [text copy];
+    }
+}
 
 static NSString *VSSysctlString(const char *name) {
     char value[128] = {0};
@@ -237,7 +253,7 @@ bool vesper_consume_cached_tokens(void) {
     return escaped;
 }
 
-int vesper_sandbox_escape(void) {
+static int VSSandboxEscapeLocked(void) {
     @autoreleasepool {
         NSURL *attemptsURL = VSStateURL(kAttemptsFile);
         NSString *stamp = VSAttemptStamp();
@@ -343,6 +359,115 @@ int vesper_sandbox_escape(void) {
             : @"Tokens issued but the sandbox is still closed");
         return escaped ? 0 : -3;
     }
+}
+
+int vesper_sandbox_escape(void) {
+    [VSKernelLock() lock];
+    int result = VSSandboxEscapeLocked();
+    [VSKernelLock() unlock];
+    return result;
+}
+
+// MARK: - APFS ownership (root/immutable system files)
+
+NSString *vesper_ownership_error(void) {
+    @synchronized ([NSFileManager class]) {
+        return [gOwnershipError copy] ?: @"";
+    }
+}
+
+bool vesper_ownership_guard_tripped(void) {
+    NSString *saved = [[NSString
+        stringWithContentsOfURL:VSStateURL(@".terminus_own_attempt")
+                       encoding:NSUTF8StringEncoding error:nil]
+        stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return saved.length > 0 && ![saved isEqualToString:VSBootTag()];
+}
+
+void vesper_reset_ownership_guard(void) {
+    VSRemoveStateFile(@".terminus_own_attempt");
+    VSSetOwnershipError(nil);
+}
+
+// Ownership changes write to kernel heap objects. If the device goes down
+// during one, the marker survives into the next boot and ownership changes
+// stay off until the user resets attempts (or deletes the marker file).
+int vesper_take_ownership(NSArray<NSString *> *paths) {
+    if (![paths isKindOfClass:NSArray.class] || !paths.count) return 0;
+    if (!vesper_build_supported()) {
+        NSString *message =
+            @"Ownership changes require a supported arm64e iOS 27.0–27.2.1 release build.";
+        VSSetOwnershipError(message);
+        VSNote(message);
+        return -1;
+    }
+    [VSKernelLock() lock];
+    int result = -1;
+    @autoreleasepool {
+        NSURL *markerURL = VSStateURL(@".terminus_own_attempt");
+        NSString *bootTag = VSBootTag();
+        NSString *saved = [[NSString stringWithContentsOfURL:markerURL
+            encoding:NSUTF8StringEncoding error:nil]
+            stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (saved.length && ![saved isEqualToString:bootTag]) {
+            NSString *message =
+                @"Ownership changes are paused: the device restarted during "
+                @"an ownership change. Tap Reset attempts (or delete "
+                @"Documents/.terminus_own_attempt) to enable them again.";
+            VSSetOwnershipError(message);
+            VSNote(message);
+            [VSKernelLock() unlock];
+            return -1;
+        }
+        [bootTag writeToURL:markerURL atomically:YES
+                   encoding:NSUTF8StringEncoding error:nil];
+
+        krw_log_block_t logger = ^(NSString *line) {
+            VSNote(line);
+        };
+        int status = krw_init(logger);
+        if (status == KRWStatusSlideStaged) status = krw_init(logger);
+        if (status == KRWStatusOK) {
+            NSString *failure = nil;
+            NSArray<NSString *> *changed = krw_apfs_take_ownership(
+                paths, getuid(), (gid_t)-1, logger, &failure);
+            int closed = krw_deinit();
+            VSNote([NSString stringWithFormat:
+                @"ownership: %lu of %lu path(s) changed, krw_deinit=%d%@",
+                (unsigned long)changed.count, (unsigned long)paths.count,
+                closed, failure ? [@", " stringByAppendingString:failure] : @""]);
+            if (changed.count) {
+                // Record of what was changed, so it can be put back by hand.
+                NSURL *journalURL = VSStateURL(@"terminus_owned.txt");
+                NSMutableString *journal = [([NSString
+                    stringWithContentsOfURL:journalURL
+                    encoding:NSUTF8StringEncoding error:nil] ?: @"")
+                    mutableCopy];
+                for (NSString *path in changed) {
+                    [journal appendFormat:@"%@ %@\n", NSDate.date, path];
+                }
+                [journal writeToURL:journalURL atomically:YES
+                           encoding:NSUTF8StringEncoding error:nil];
+            }
+            if (failure) {
+                VSSetOwnershipError(failure);
+            } else {
+                VSSetOwnershipError(nil);
+            }
+            result = failure && !changed.count ? -1 : (int)changed.count;
+        } else {
+            NSString *message = [NSString stringWithFormat:
+                @"krw_init failed (%d) for ownership: %@", status,
+                krw_last_error() ?: @"unknown error"];
+            VSSetOwnershipError(message);
+            VSNote(message);
+        }
+        [NSFileManager.defaultManager removeItemAtURL:markerURL error:nil];
+    }
+    [VSKernelLock() unlock];
+    return result;
 }
 
 NSString *vesper_last_status(void) {

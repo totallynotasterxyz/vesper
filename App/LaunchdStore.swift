@@ -174,11 +174,10 @@ enum LaunchdOps {
             guard labels.ok else { return labels }
             var removedNote = ""
             if fm.fileExists(atPath: screenTimePrefsPath) {
-                do {
-                    try fm.removeItem(atPath: screenTimePrefsPath)
+                if let error = FileTools.removeItem(atPath: screenTimePrefsPath) {
+                    removedNote = " The daemons are disabled, but ScreenTimeAgent.plist could not be removed: \(error)."
+                } else {
                     removedNote = " ScreenTimeAgent.plist removed (backup kept at .bak)."
-                } catch {
-                    removedNote = " The daemons are disabled, but ScreenTimeAgent.plist could not be removed: \(error.localizedDescription)."
                 }
             }
             return (true, "Screen Time disabled." + removedNote + " " + labels.message)
@@ -212,12 +211,13 @@ enum LaunchdOps {
         let marker = backup.deletingLastPathComponent().appendingPathComponent("disabled.plist.missing")
         if fm.fileExists(atPath: marker.path) {
             if fm.fileExists(atPath: disabledPath) {
-                do {
-                    try fm.removeItem(atPath: disabledPath)
-                    return (true, "Removed disabled.plist because it did not exist before Vesper created it.")
-                } catch {
-                    return (false, "Could not remove the created disabled.plist: \(error.localizedDescription)")
+                if let error = FileTools.removeItem(atPath: disabledPath) {
+                    return (false, "Could not remove the created disabled.plist: \(error)")
                 }
+                if fm.fileExists(atPath: disabledPath) {
+                    return (false, "Could not remove the created disabled.plist: it still exists.")
+                }
+                return (true, "Removed disabled.plist because it did not exist before Vesper created it.")
             }
             return (true, "disabled.plist is already absent.")
         }

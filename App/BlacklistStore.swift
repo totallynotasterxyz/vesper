@@ -67,7 +67,7 @@ final class BlacklistStore: ObservableObject {
             guard fm.fileExists(atPath: def.path) else { return entry }
             entry.exists = true
             do {
-                let data = try Data(contentsOf: URL(fileURLWithPath: def.path), options: .mappedIfSafe)
+                let data = try FileTools.readFile(def.path)
                 entry.byteCount = data.count
                 if let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) {
                     if let dict = plist as? NSDictionary {
@@ -131,7 +131,7 @@ final class BlacklistStore: ObservableObject {
             // in-memory rollback copy if the overwrite or verify fails.
             let original: Data
             do {
-                original = try Data(contentsOf: URL(fileURLWithPath: def.path))
+                original = try FileTools.readFile(def.path)
             } catch {
                 failed.append("\(def.name) (read: \(error.localizedDescription))")
                 continue

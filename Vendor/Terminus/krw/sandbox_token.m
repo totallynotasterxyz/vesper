@@ -7,6 +7,7 @@
 #import <mach/mach_time.h>
 #import <stdlib.h>
 #import <string.h>
+#import <sys/sysctl.h>
 #import <unistd.h>
 
 extern char *sandbox_extension_issue_file(const char *extension_class,
@@ -98,23 +99,82 @@ static BOOL ReadPointer(SandboxWalk *walk, uint64_t address, uint64_t *out,
 }
 
 // proc of this process, by walking allproc (newest first).
+//
+// A slow chip needs seconds per kernel read, so the walk can take minutes and
+// a process ahead of the cursor may exit meanwhile. Its freed entry reads as
+// zeroes, which looks like the end of the list. The walk therefore keeps the
+// last live entry and reads its link again before believing an end. The
+// address is kept for the life of this process and confirmed with one read.
+static uint64_t gSelfProc;
+static int32_t gSelfProcPid;
+
 static BOOL FindSelfProc(SandboxWalk *walk, const KRWProcessLayout *layout,
                          uint64_t slide, uint64_t *procOut) {
-    uint64_t proc = 0;
-    if (!ReadPointer(walk, layout->allproc + slide, &proc, "allproc")) return NO;
     const int32_t self = getpid();
-    for (unsigned i = 0; proc && i < kMaximumListLength; ++i) {
+    if (gSelfProc && gSelfProcPid == self) {
         int32_t pid = -1;
-        if (!Read(walk, proc + layout->procPidOffset, &pid, sizeof pid,
+        if (!Read(walk, gSelfProc + layout->procPidOffset, &pid, sizeof pid,
                   "p_pid")) return NO;
         if (pid == self) {
-            *procOut = proc;
-            Log(walk, @"proc 0x%llx pid %d (entry %u of allproc)", proc, pid, i);
+            *procOut = gSelfProc;
+            Log(walk, @"proc 0x%llx pid %d (remembered)", gSelfProc, pid);
             return YES;
         }
-        if (!ReadPointer(walk, proc, &proc, "p_list.le_next")) return NO;
+        gSelfProc = 0;
     }
-    return Fail(walk, @"pid %d is not on allproc", self);
+
+    static const unsigned kMaximumRewinds = 24;
+    uint64_t proc = 0;
+    uint64_t previous = 0;
+    unsigned rewinds = 0;
+    if (!ReadPointer(walk, layout->allproc + slide, &proc, "allproc")) return NO;
+    for (unsigned i = 0; i < kMaximumListLength; ++i) {
+        uint64_t next = 0;
+        int32_t pid = -1;
+        const BOOL readable = proc && IsKernelPointer(proc);
+        if (readable) {
+            // Link first, pid second: the second read is at a higher address
+            // and costs one carrier instead of two.
+            if (!ReadPointer(walk, proc, &next, "p_list.le_next")) return NO;
+            if (!Read(walk, proc + layout->procPidOffset, &pid, sizeof pid,
+                      "p_pid")) return NO;
+            if (pid == self) {
+                gSelfProc = proc;
+                gSelfProcPid = self;
+                *procOut = proc;
+                Log(walk, @"proc 0x%llx pid %d (entry %u of allproc, %u rewind(s))",
+                    proc, pid, i, rewinds);
+                return YES;
+            }
+            if (pid > 0 && next && IsKernelPointer(next)) {
+                previous = proc;
+                proc = next;
+                continue;
+            }
+        }
+
+        // End of the list, or an entry that went away under the cursor.
+        if (++rewinds > kMaximumRewinds) break;
+        uint64_t again = 0;
+        const uint64_t link = previous ? previous : layout->allproc + slide;
+        if (!ReadPointer(walk, link, &again, "allproc link")) return NO;
+        if (again == proc) {
+            if (readable && pid == 0 && next == 0) {
+                return Fail(walk, @"pid %d is not on allproc (%u entries)",
+                            self, i + 1);
+            }
+            if (!previous) break;
+            // The last live entry is gone as well: start over.
+            Log(walk, @"allproc entry %u went away, starting over", i);
+            previous = 0;
+            if (!ReadPointer(walk, layout->allproc + slide, &proc,
+                             "allproc")) return NO;
+            continue;
+        }
+        Log(walk, @"allproc entry %u went away (pid %d), relinked", i, pid);
+        proc = again;
+    }
+    return Fail(walk, @"allproc kept changing, pid %d not reached", self);
 }
 
 // The consumed extension for `path`: a file extension whose stored path has
@@ -174,12 +234,33 @@ static BOOL ClearLength(SandboxWalk *walk, uint64_t extension) {
     if (krw_kzero64(address) != KRWStatusOK) {
         return Fail(walk, @"length clear failed: %@", krw_last_error());
     }
+    // The zero program can finish its store after the load returns (seen as
+    // a stale readback on iPhone12,1/24B156), so a non-zero readback is
+    // retried after a pause, and the clear is issued once more.
     uint64_t check = ~0ULL;
-    if (!Read(walk, address, &check, sizeof check, "length readback")) return NO;
-    if (check != 0) {
-        return Fail(walk, @"length readback 0x%llx after clear", check);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        if (!Read(walk, address, &check, sizeof check, "length readback")) {
+            return NO;
+        }
+        if (check == 0) return YES;
+        usleep(900 * 1000);
+        if (attempt != 1) continue;
+        // The native A13 zero carrier completes as a valid program, and its
+        // completion can publish a small parser value into the word it just
+        // cleared (iPhone12,1/24B156: 0x4447). The engine's buffer write has
+        // an exact-zero route for that case. It is only safe here without
+        // memory tagging, for the reason given above.
+        int tagging = 0;
+        size_t size = sizeof tagging;
+        sysctlbyname("hw.optional.arm.FEAT_MTE", &tagging, &size, NULL, 0);
+        const uint64_t zero = 0;
+        int status = tagging ? krw_kzero64(address) :
+            krw_kwritebuf(address, &zero, sizeof zero);
+        if (status != KRWStatusOK) {
+            return Fail(walk, @"length clear failed: %@", krw_last_error());
+        }
     }
-    return YES;
+    return Fail(walk, @"length readback 0x%llx after clear", check);
 }
 
 NSDictionary<NSString *, NSString *> *krw_sandbox_issue_tokens(
@@ -297,4 +378,204 @@ NSDictionary<NSString *, NSString *> *krw_sandbox_issue_tokens(
         ElapsedMilliseconds(start));
     if (failure) *failure = walk->failure;
     return tokens.count ? tokens : nil;
+}
+
+#pragma mark - File ownership
+
+#import <sys/mount.h>
+#import <sys/stat.h>
+
+// XNU layout used to reach a file's APFS inode from one of our descriptors.
+// Unchanged from iOS 17 through 27.2.1; the proc fields were re-read in the
+// 24A437 kernelcache (fp_get_noref_locked: nfiles at proc+0xe4, table at
+// proc+0xf8). Every step is checked before the next pointer is followed, and
+// nothing is written unless the inode number, owner, group and mode read from
+// the kernel equal what fstat() reports for the same descriptor.
+static const uint64_t kProcFDCountOffset = 0xe4;   // p_fd.fd_nfiles
+static const uint64_t kProcFDTableOffset = 0xf8;   // p_fd.fd_ofiles
+static const uint64_t kFileprocGlobOffset = 0x10;  // fp_glob
+static const uint64_t kFileglobDataOffset = 0x38;  // fg_data (vnode)
+static const uint64_t kVnodeDataOffset = 0xe0;     // v_data (apfs fsnode)
+static const uint64_t kFsnodeInoOffset = 0x08;
+static const uint64_t kFsnodeOwnerOffset = 0x80;   // uid, gid, mode16
+
+// Name cache (for items that cannot be opened): the parent's vnode lists its
+// cached children; each entry points at the child's vnode.
+static const uint64_t kVnodeChildrenOffset = 0x30;     // v_ncchildren.tqh_first
+static const uint64_t kNamecacheNextOffset = 0x10;     // nc_child.tqe_next
+static const uint64_t kNamecacheVnodeOffset = 0x50;    // nc_vp
+static const unsigned kMaximumChildren = 512;
+
+// vnode behind one of this process's descriptors.
+static BOOL VnodeForDescriptor(SandboxWalk *walk, uint64_t proc, int fd,
+                               uint64_t *vnodeOut) {
+    int32_t count = 0;
+    uint64_t table = 0, fileproc = 0, glob = 0;
+    if (!Read(walk, proc + kProcFDCountOffset, &count, sizeof count,
+              "fd_nfiles")) return NO;
+    if (count <= fd || count > 0x100000) {
+        return Fail(walk, @"own: fd table size %d does not cover fd %d",
+                    count, fd);
+    }
+    return ReadPointer(walk, proc + kProcFDTableOffset, &table, "fd_ofiles") &&
+        ReadPointer(walk, table + 8 * (uint64_t)fd, &fileproc, "fileproc") &&
+        ReadPointer(walk, fileproc + kFileprocGlobOffset, &glob, "fp_glob") &&
+        ReadPointer(walk, glob + kFileglobDataOffset, vnodeOut, "fg_data");
+}
+
+// fsnode of the cached child of `parent` whose inode number is `inode`.
+static BOOL ChildFsnode(SandboxWalk *walk, uint64_t parent, uint64_t inode,
+                        uint64_t *fsnodeOut) {
+    uint64_t entry = 0;
+    if (!ReadPointer(walk, parent + kVnodeChildrenOffset, &entry,
+                     "v_ncchildren")) return NO;
+    for (unsigned i = 0; entry && i < kMaximumChildren; ++i) {
+        uint64_t vnode = 0, fsnode = 0, head[2] = {0, 0};
+        if (!ReadPointer(walk, entry + kNamecacheVnodeOffset, &vnode,
+                         "nc_vp")) return NO;
+        if (IsKernelPointer(vnode)) {
+            if (!ReadPointer(walk, vnode + kVnodeDataOffset, &fsnode,
+                             "child v_data")) return NO;
+            if (IsKernelPointer(fsnode)) {
+                if (!Read(walk, fsnode, head, sizeof head, "child fsnode")) {
+                    return NO;
+                }
+                if (head[kFsnodeInoOffset / 8] == inode) {
+                    *fsnodeOut = fsnode;
+                    return YES;
+                }
+            }
+        }
+        if (!ReadPointer(walk, entry + kNamecacheNextOffset, &entry,
+                         "nc_child")) return NO;
+    }
+    return NO;
+}
+
+static BOOL OwnOne(SandboxWalk *walk, uint64_t proc, NSString *path,
+                   uid_t owner, gid_t group) {
+    const char *fsPath = path.fileSystemRepresentation;
+    struct stat st;
+    if (lstat(fsPath, &st) != 0 || S_ISLNK(st.st_mode)) {
+        Log(walk, @"own: skip %@ (errno %d or symlink)", path, errno);
+        return NO;
+    }
+    if (st.st_uid == owner && (group == (gid_t)-1 || st.st_gid == group)) {
+        return YES;
+    }
+    struct statfs volume;
+    if (statfs(fsPath, &volume) != 0 || (volume.f_flags & MNT_RDONLY) ||
+        strcmp(volume.f_fstypename, "apfs") != 0) {
+        Log(walk, @"own: skip %@ (read-only or not APFS)", path);
+        return NO;
+    }
+    // An open descriptor keeps the vnode alive for the whole change. Items
+    // that cannot be opened (mode 0700/0600 of another user) are found
+    // through the parent directory's name cache instead; the lstat() above
+    // has just put them there.
+    BOOL changed = NO;
+    const char *route = "descriptor";
+    uint64_t vnode = 0, fsnode = 0;
+    uint64_t head[2] = {0, 0}, fields[2] = {0, 0};
+    int fd = open(fsPath, O_RDONLY | O_NOFOLLOW);
+    int parentFD = -1;
+    do {
+        if (fd >= 0) {
+            struct stat opened;
+            if (fstat(fd, &opened) != 0 || opened.st_ino != st.st_ino ||
+                opened.st_dev != st.st_dev) break;
+            if (!VnodeForDescriptor(walk, proc, fd, &vnode) ||
+                !ReadPointer(walk, vnode + kVnodeDataOffset, &fsnode,
+                             "v_data")) break;
+        } else {
+            route = "name cache";
+            NSString *parent = path.stringByDeletingLastPathComponent;
+            parentFD = open(parent.fileSystemRepresentation,
+                            O_RDONLY | O_DIRECTORY);
+            struct stat again;
+            if (parentFD < 0 || lstat(fsPath, &again) != 0 ||
+                again.st_ino != st.st_ino) {
+                Log(walk, @"own: cannot reach %@ (errno %d)", path, errno);
+                break;
+            }
+            uint64_t parentVnode = 0;
+            if (!VnodeForDescriptor(walk, proc, parentFD, &parentVnode)) break;
+            if (!ChildFsnode(walk, parentVnode, st.st_ino, &fsnode)) {
+                if (!walk->failure) {
+                    Log(walk, @"own: %@ is not in the name cache", path);
+                }
+                break;
+            }
+        }
+        if (!Read(walk, fsnode, head, sizeof head, "fsnode head") ||
+            !Read(walk, fsnode + kFsnodeOwnerOffset, fields, sizeof fields,
+                  "fsnode owner")) break;
+        const uint64_t inode = head[kFsnodeInoOffset / 8];
+        const uint32_t uid = (uint32_t)fields[0];
+        const uint32_t gid = (uint32_t)(fields[0] >> 32);
+        const uint16_t mode = (uint16_t)fields[1];
+        if (inode != st.st_ino || uid != st.st_uid || gid != st.st_gid ||
+            mode != (uint16_t)st.st_mode) {
+            Fail(walk, @"own: inode layout mismatch for %@ (kernel ino %llu "
+                 @"uid %u gid %u mode %o, stat ino %llu uid %u gid %u mode %o)",
+                 path, inode, uid, gid, mode, (uint64_t)st.st_ino, st.st_uid,
+                 st.st_gid, (uint16_t)st.st_mode);
+            break;
+        }
+        // The group is kept so group-based access by other processes still
+        // works. Group 0 moves with the owner: the qword then always exceeds
+        // any small residue a zero carrier can leave (see ClearLength), which
+        // the unsigned-max half of the write would otherwise keep.
+        const uint32_t newGroup = group != (gid_t)-1 ? group :
+            (gid ? gid : owner);
+        const uint64_t value = (uint64_t)owner | ((uint64_t)newGroup << 32);
+        if (krw_kwritebuf(fsnode + kFsnodeOwnerOffset, &value, sizeof value)
+                != KRWStatusOK) {
+            Fail(walk, @"own: write failed for %@: %@", path, krw_last_error());
+            break;
+        }
+        struct stat after;
+        changed = lstat(fsPath, &after) == 0 && after.st_uid == owner;
+        Log(walk, @"own: %@ uid %u:%u -> %u:%u via %s %@", path, uid, gid,
+            changed ? after.st_uid : uid, changed ? after.st_gid : gid, route,
+            changed ? @"ok" : @"NOT APPLIED");
+    } while (0);
+    if (fd >= 0) close(fd);
+    if (parentFD >= 0) close(parentFD);
+    return changed;
+}
+
+NSArray<NSString *> *krw_apfs_take_ownership(NSArray<NSString *> *paths,
+                                             uid_t owner, gid_t group,
+                                             krw_log_block_t logger,
+                                             NSString **failure) {
+    SandboxWalk state = {.logger = logger};
+    SandboxWalk *walk = &state;
+    NSMutableArray<NSString *> *changed = [NSMutableArray array];
+    const uint64_t start = mach_absolute_time();
+    KRWProcessLayout layout = {0};
+    KRWInfo info = krw_info();
+    if (!krw_is_ready() || !krw_process_layout(&layout)) {
+        Fail(walk, @"kernel read/write or the process layout is unavailable");
+        if (failure) *failure = walk->failure;
+        return changed;
+    }
+    BOOL openedSession = info.bulkReadWindowSize != 0 &&
+        krw_kread_bulk_session_begin() == KRWStatusOK;
+    uint64_t proc = 0;
+    if (FindSelfProc(walk, &layout, info.kernelSlide, &proc)) {
+        for (NSString *path in paths) {
+            // A failed kernel read or a layout mismatch ends the batch.
+            if (walk->failure) break;
+            if (OwnOne(walk, proc, path, owner, group)) {
+                [changed addObject:path];
+            }
+        }
+    }
+    if (openedSession) krw_kread_bulk_session_end();
+    Log(walk, @"own: %lu of %lu path(s), %u kernel reads, %llu ms",
+        (unsigned long)changed.count, (unsigned long)paths.count, walk->reads,
+        ElapsedMilliseconds(start));
+    if (failure) *failure = walk->failure;
+    return changed;
 }

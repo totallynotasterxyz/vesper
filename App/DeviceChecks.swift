@@ -100,6 +100,35 @@ enum DeviceChecks {
                 status: .info))
         }
 
+        // 4b. APFS ownership helper for root-owned / immutable system files
+        if vesper_ownership_guard_tripped() {
+            items.append(CheckItem(
+                id: "ownership",
+                title: "APFS ownership helper",
+                detail: "Paused — the device restarted during an ownership change. Tap Reset attempts (or delete Documents/.terminus_own_attempt) before editing root-owned files.",
+                status: .fail))
+        } else if access.isReady {
+            let journal = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("terminus_owned.txt")
+            let journalCount: Int
+            if let text = try? String(contentsOf: journal, encoding: .utf8) {
+                journalCount = text.split(separator: "\n").count
+            } else {
+                journalCount = 0
+            }
+            items.append(CheckItem(
+                id: "ownership",
+                title: "APFS ownership helper",
+                detail: "Ready — root-owned or immutable system files are handed to mobile through Terminus before writing. \(journalCount) path(s) journaled in Documents/terminus_owned.txt.",
+                status: .pass))
+        } else {
+            items.append(CheckItem(
+                id: "ownership",
+                title: "APFS ownership helper",
+                detail: "Locked — prepare access before changing ownership of root-owned system files.",
+                status: .info))
+        }
+
         // 5. Revocation lists
         let entries = BlacklistStore.readEntries()
         let present = entries.filter(\.exists)

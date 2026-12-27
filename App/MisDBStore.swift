@@ -50,6 +50,31 @@ struct MisDBBackup: Identifiable, Sendable {
 
 enum MisDBSQL {
     static let dbPath = "/private/var/MobileDevice/ProvisioningProfiles/mis.db"
+    static let dbDirectory = (dbPath as NSString).deletingLastPathComponent
+
+    static var livePaths: [String] {
+        [dbPath, dbPath + "-wal", dbPath + "-shm", dbPath + "-journal"]
+    }
+
+    /// The database and any WAL/SHM/journal sidecars are usually root-owned or
+    /// sit in a root-owned directory. SQLite needs write access to the live
+    /// database, its sidecars and the containing directory (to create or
+    /// remove WAL/SHM files). Only requests ownership when access() shows a
+    /// blocker; `force` is used after an open/write returned a permission error.
+    static func ensureLiveWritable(force: Bool = false) -> String? {
+        let fm = FileManager.default
+        let existing = livePaths.filter { fm.fileExists(atPath: $0) }
+        guard !existing.isEmpty else { return nil }
+        return FileTools.makeWritable(items: existing,
+                                      parent: dbDirectory,
+                                      forceItems: force,
+                                      forceParent: force)
+    }
+
+    static func annotate(_ text: String, with note: String?) -> String {
+        guard let note, !note.isEmpty else { return text }
+        return "\(text) [ownership: \(note)]"
+    }
 
     static let managedTriggers: [String] = [
         "trigger_block_insert_banned_uuids",
@@ -216,22 +241,48 @@ enum MisDBSQL {
     }
 
     /// Copy a database with SQLite's online backup API. Works on a live WAL
-    /// database held open by misagent / online-auth-agent.
-    static func backupDatabase(from sourcePath: String, to destinationPath: String) -> String? {
+    /// database held open by misagent / online-auth-agent. The source is
+    /// opened read-only so backups still work when the live file is not
+    /// writable; a read-only open of a WAL database can still need directory
+    /// access for -shm, so a permission failure requests ownership and retries.
+    /// `removeDestination` is false when restoring into an existing live
+    /// database (the backup API overwrites its contents in place).
+    static func backupDatabase(from sourcePath: String, to destinationPath: String,
+                               removeDestination: Bool = true) -> String? {
         let fm = FileManager.default
-        if fm.fileExists(atPath: destinationPath) {
+        if removeDestination && fm.fileExists(atPath: destinationPath) {
             try? fm.removeItem(atPath: destinationPath)
         }
-        let (source, sourceErr) = open(sourcePath, readonly: false, busyMS: 5000)
-        guard let source else { return sourceErr ?? "Could not open source database." }
+
+        var ownNote: String?
+        var (source, sourceErr) = open(sourcePath, readonly: true, busyMS: 5000)
+        if source == nil, vesper_has_sandbox_access() {
+            let sourceParent = (sourcePath as NSString).deletingLastPathComponent
+            let sidecars = [sourcePath, sourcePath + "-wal", sourcePath + "-shm",
+                            sourcePath + "-journal"].filter { fm.fileExists(atPath: $0) }
+            ownNote = FileTools.makeWritable(items: sidecars, parent: sourceParent,
+                                             forceItems: !sidecars.isEmpty,
+                                             forceParent: true)
+            (source, sourceErr) = open(sourcePath, readonly: true, busyMS: 5000)
+            if source == nil {
+                // Some WAL states need a read-write open to create -shm; the
+                // ownership change above already made that safe.
+                (source, sourceErr) = open(sourcePath, readonly: false, busyMS: 5000)
+            }
+        }
+        guard let source else {
+            return annotate(sourceErr ?? "Could not open source database.", with: ownNote)
+        }
         defer { sqlite3_close(source) }
 
         let (destination, destErr) = open(destinationPath, readonly: false, busyMS: 5000)
-        guard let destination else { return destErr ?? "Could not open destination database." }
+        guard let destination else {
+            return annotate(destErr ?? "Could not open destination database.", with: ownNote)
+        }
         defer { sqlite3_close(destination) }
 
         guard let backup = sqlite3_backup_init(destination, "main", source, "main") else {
-            return lastError(destination)
+            return annotate(lastError(destination), with: ownNote)
         }
         let step = sqlite3_backup_step(backup, -1)
         let finish = sqlite3_backup_finish(backup)
@@ -240,6 +291,12 @@ enum MisDBSQL {
         }
         if finish != SQLITE_OK {
             return "Backup finish failed (code \(finish)): \(lastError(destination))"
+        }
+        if !removeDestination {
+            // Best effort: fold WAL pages into the main file so a later
+            // read-only check sees the restored data even while agents hold
+            // the database open.
+            _ = exec(destination, "PRAGMA wal_checkpoint(TRUNCATE);")
         }
         return nil
     }
@@ -264,9 +321,20 @@ enum MisDBSQL {
         st.checked = true
         guard FileManager.default.fileExists(atPath: dbPath) else { return st }
         st.exists = true
-        let (dbOpt, openErr) = open(dbPath, readonly: false, busyMS: 700)
+        var ownNote: String?
+        var (dbOpt, openErr) = open(dbPath, readonly: true, busyMS: 700)
+        if dbOpt == nil, vesper_has_sandbox_access() {
+            // A read-only open of a live WAL database still needs write access
+            // to its directory/-shm in some states; hand over ownership only
+            // when the normal read-only open actually failed.
+            ownNote = ensureLiveWritable(force: false)
+            (dbOpt, openErr) = open(dbPath, readonly: true, busyMS: 700)
+            if dbOpt == nil {
+                (dbOpt, openErr) = open(dbPath, readonly: false, busyMS: 700)
+            }
+        }
         guard let db = dbOpt else {
-            st.error = openErr ?? "Could not open mis.db."
+            st.error = annotate(openErr ?? "Could not open mis.db.", with: ownNote)
             return st
         }
         defer { sqlite3_close(db) }
@@ -290,15 +358,17 @@ enum MisDBSQL {
         guard FileManager.default.fileExists(atPath: dbPath) else {
             return (false, "mis.db was not found at \(dbPath).")
         }
+        // Make mis.db (and its WAL/SHM/dir) writable before SQLite opens it.
+        let ownNote = ensureLiveWritable(force: false)
         // Always take a verified backup before changing the live database.
         guard let backup = backupLive() else {
-            return (false, "Could not create a verified mis.db backup; nothing was changed.")
+            return (false, annotate("Could not create a verified mis.db backup; nothing was changed.", with: ownNote))
         }
         let backupName = backup.name
 
         let (dbOpt, openErr) = open(dbPath, readonly: false, busyMS: 5000)
         guard let db = dbOpt else {
-            return (false, "Could not open mis.db: \(openErr ?? "unknown error")")
+            return (false, annotate("Could not open mis.db: \(openErr ?? "unknown error")", with: ownNote))
         }
         defer { sqlite3_close(db) }
 
@@ -349,9 +419,10 @@ enum MisDBSQL {
         guard FileManager.default.fileExists(atPath: dbPath) else {
             return (false, "mis.db was not found at \(dbPath).")
         }
+        let ownNote = ensureLiveWritable(force: false)
         let (dbOpt, openErr) = open(dbPath, readonly: false, busyMS: 5000)
         guard let db = dbOpt else {
-            return (false, "Could not open mis.db: \(openErr ?? "unknown error")")
+            return (false, annotate("Could not open mis.db: \(openErr ?? "unknown error")", with: ownNote))
         }
         defer { sqlite3_close(db) }
         let before = Set(stringList(db, "SELECT name FROM sqlite_master WHERE type='trigger'"))
@@ -399,13 +470,15 @@ enum MisDBSQL {
         if let error = verifyDatabase(source) {
             return (false, "Backup rejected: \(error)")
         }
+        let ownNote = ensureLiveWritable(force: false)
         // Keep a safety copy of the live database before replacing it.
         _ = backupLive()
-        if let error = backupDatabase(from: source, to: dbPath) {
-            return (false, "Restore failed: \(error)")
+        if let error = backupDatabase(from: source, to: dbPath,
+                                      removeDestination: false) {
+            return (false, annotate("Restore failed: \(error)", with: ownNote))
         }
         if let error = verifyDatabase(dbPath) {
-            return (false, "Restore wrote mis.db but verification failed: \(error)")
+            return (false, annotate("Restore wrote mis.db but verification failed: \(error)", with: ownNote))
         }
         return (true, "Restored mis.db from \(backupURL.deletingLastPathComponent().lastPathComponent). Reboot or relaunch affected apps to be safe.")
     }

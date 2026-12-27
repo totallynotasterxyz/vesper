@@ -14,6 +14,7 @@ final class AccessModel: ObservableObject {
     @Published private(set) var tokensCached = false
     @Published private(set) var attemptsBlocked = false
     @Published private(set) var interruptedRuns = 0
+    @Published private(set) var ownershipGuardTripped = false
     @Published private(set) var persistedStatus: String?
 
     let machine: String
@@ -43,6 +44,7 @@ final class AccessModel: ObservableObject {
         tokensCached = vesper_tokens_cached_for_boot()
         interruptedRuns = vesper_interrupted_run_count()
         attemptsBlocked = vesper_attempts_blocked()
+        ownershipGuardTripped = vesper_ownership_guard_tripped()
         persistedStatus = vesper_persisted_status()
 
         if attemptsBlocked {
@@ -76,6 +78,7 @@ final class AccessModel: ObservableObject {
     func refreshAttemptState() {
         interruptedRuns = vesper_interrupted_run_count()
         attemptsBlocked = vesper_attempts_blocked()
+        ownershipGuardTripped = vesper_ownership_guard_tripped()
         persistedStatus = vesper_persisted_status()
     }
 
@@ -149,9 +152,10 @@ final class AccessModel: ObservableObject {
 
     func resetAttempts() {
         vesper_reset_attempts()
+        vesper_reset_ownership_guard()
         refreshAttemptState()
         lastError = nil
-        statusLine = "Attempt counters cleared. Reboot before retrying if the device restarted mid-run."
+        statusLine = "Attempt counters and ownership guard cleared. Reboot before retrying if the device restarted mid-run."
     }
 
     /// Log + device state for sharing diagnostics.
@@ -164,6 +168,9 @@ final class AccessModel: ObservableObject {
         lines.append("Access ready: \(isReady ? "yes" : "no")")
         lines.append("Token cache: \(tokensCached ? "present for this boot" : "empty")")
         lines.append("Interrupted runs: \(interruptedRuns) of 2\(attemptsBlocked ? " (paused)" : "")")
+        lines.append("Ownership guard: \(ownershipGuardTripped ? "tripped (paused)" : "clear")")
+        let ownErr = vesper_ownership_error()
+        if !ownErr.isEmpty { lines.append("Last ownership error: \(ownErr)") }
         lines.append("Status: \(statusLine)")
         lines.append("--- log (\(logs.count) lines) ---")
         lines.append(contentsOf: logs)

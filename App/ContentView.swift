@@ -169,6 +169,12 @@ struct ContentView: View {
                           text: "Terminus is paused after \(access.interruptedRuns) interrupted runs in a row. Reboot the device, wait a minute, then tap Reset attempts before trying again.")
             }
 
+            if access.ownershipGuardTripped {
+                InsetNote(icon: "exclamationmark.octagon.fill",
+                          tint: VColor.danger,
+                          text: "APFS ownership changes are paused because the device restarted during one. Root-owned files cannot be unlocked until you tap Reset attempts (or delete Documents/.terminus_own_attempt).")
+            }
+
             if access.isPreparing {
                 InsetNote(icon: "iphone",
                           tint: VColor.info,
@@ -218,7 +224,7 @@ struct ContentView: View {
 
                 Spacer(minLength: 0)
 
-                if access.lastError != nil || access.attemptsBlocked {
+                if access.lastError != nil || access.attemptsBlocked || access.ownershipGuardTripped {
                     Button("Reset attempts") {
                         access.resetAttempts()
                     }

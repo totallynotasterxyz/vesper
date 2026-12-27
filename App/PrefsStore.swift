@@ -593,7 +593,7 @@ final class PrefsStore: ObservableObject {
         if let original {
             return FileTools.overwriteInPlace(path: target, data: original) == nil
         }
-        try? FileManager.default.removeItem(atPath: target)
+        _ = FileTools.removeItem(atPath: target)
         return !FileManager.default.fileExists(atPath: target)
     }
 
@@ -632,12 +632,13 @@ final class PrefsStore: ObservableObject {
 
             if fm.fileExists(atPath: markerURL.path) {
                 if fm.fileExists(atPath: target) {
-                    do {
-                        try fm.removeItem(atPath: target)
+                    if let error = FileTools.removeItem(atPath: target) {
+                        message = "Could not remove the created file: \(error)"
+                    } else if fm.fileExists(atPath: target) {
+                        message = "Could not remove the created file: it still exists."
+                    } else {
                         ok = true
                         message = "Removed \(target) because it did not exist before Vesper created it."
-                    } catch {
-                        message = "Could not remove the created file: \(error.localizedDescription)"
                     }
                 } else {
                     ok = true

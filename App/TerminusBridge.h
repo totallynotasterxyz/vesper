@@ -51,4 +51,22 @@ FOUNDATION_EXPORT bool vesper_has_sandbox_access(void);
 /// Clears panic/failure counters so the user can retry after a reboot.
 FOUNDATION_EXPORT void vesper_reset_attempts(void);
 
+/// Hand each APFS file or directory in `paths` to the current user (uid)
+/// by rewriting its in-memory APFS inode through Terminus kernel R/W, so
+/// POSIX permissions no longer block writes to root-owned or immutable
+/// system files. Opens one short kernel session. Returns the number of
+/// paths changed, 0 when nothing needed changing, or -1 on failure (see
+/// vesper_ownership_error). A device restart during a change arms a guard
+/// that disables further ownership changes until vesper_reset_ownership_guard.
+FOUNDATION_EXPORT int vesper_take_ownership(NSArray<NSString *> *paths);
+
+/// Last ownership error, or an empty string.
+FOUNDATION_EXPORT NSString *vesper_ownership_error(void);
+
+/// YES when a previous boot restarted during an ownership change.
+FOUNDATION_EXPORT bool vesper_ownership_guard_tripped(void);
+
+/// Clears the ownership panic marker and last error.
+FOUNDATION_EXPORT void vesper_reset_ownership_guard(void);
+
 NS_ASSUME_NONNULL_END

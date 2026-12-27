@@ -55,10 +55,30 @@ enum AppLimitOps {
         return results.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
-    static func removeValidationXattr(at path: String) -> String? {
+    private static func attemptRemoveXattr(_ path: String) -> (error: String?, code: Int32) {
         errno = 0
-        if removexattr(path, key, 0) != 0 && errno != ENOATTR {
-            return String(cString: strerror(errno))
+        if removexattr(path, key, 0) != 0 {
+            let code = errno
+            if code == ENOATTR { return (nil, 0) }
+            return (String(cString: strerror(code)), code)
+        }
+        return (nil, 0)
+    }
+
+    static func removeValidationXattr(at path: String) -> String? {
+        var result = attemptRemoveXattr(path)
+        var ownNote: String?
+        if result.error != nil && (result.code == EACCES || result.code == EPERM) {
+            // The bundle directory may be root-owned or immutable; hand it to
+            // mobile (and add owner write) before retrying the xattr removal.
+            ownNote = FileTools.makeWritable(items: [path], forceItems: true)
+            result = attemptRemoveXattr(path)
+        }
+        if let error = result.error {
+            if let ownNote, !ownNote.isEmpty {
+                return "\(error) [ownership: \(ownNote)]"
+            }
+            return error
         }
         // Verify it is really gone.
         errno = 0

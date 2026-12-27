@@ -19,7 +19,7 @@ struct ModsSheet: View {
                         Text("Mods")
                             .font(.system(size: 34, weight: .semibold, design: .serif))
                             .foregroundStyle(VColor.text)
-                        Text("Tweaks that run through the sandbox escape alone — no VFS or kernel patching required. Every edit saves the original to Documents/ModBackups first.")
+                        Text("Tweaks use the sandbox escape and, when a system file is root-owned or immutable, hand that file to mobile through Terminus APFS ownership before writing. Every edit saves the original to Documents/ModBackups first; ownership changes are logged in Documents/terminus_owned.txt.")
                             .font(.system(size: 13))
                             .foregroundStyle(VColor.muted)
                             .fixedSize(horizontal: false, vertical: true)

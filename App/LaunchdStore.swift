@@ -108,23 +108,23 @@ enum LaunchdOps {
             return (false, error)
         }
 
-        let backupURL = backupURL()
-        if let error = FileTools.ensureDirectory(backupURL.deletingLastPathComponent()) {
+        let backupFile = backupURL()
+        if let error = FileTools.ensureDirectory(backupFile.deletingLastPathComponent()) {
             return (false, "Could not create the backup folder: \(error)")
         }
         let fm = FileManager.default
-        if !fm.fileExists(atPath: backupURL.path) {
+        if !fm.fileExists(atPath: backupFile.path) {
             if let original = read.data {
-                if let error = FileTools.overwriteInPlace(path: backupURL.path, data: original,
+                if let error = FileTools.overwriteInPlace(path: backupFile.path, data: original,
                                                           createIfMissing: true, mode: 0o600) {
                     return (false, "Could not back up disabled.plist: \(error)")
                 }
-                guard FileTools.readData(backupURL.path) == original else {
+                guard FileTools.readData(backupFile.path) == original else {
                     return (false, "disabled.plist backup did not verify; nothing was changed.")
                 }
             } else {
                 _ = FileTools.overwriteInPlace(
-                    path: backupURL.deletingLastPathComponent().appendingPathComponent("disabled.plist.missing").path,
+                    path: backupFile.deletingLastPathComponent().appendingPathComponent("disabled.plist.missing").path,
                     data: Data("created by Vesper".utf8), createIfMissing: true, mode: 0o600
                 )
             }

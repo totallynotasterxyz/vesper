@@ -103,9 +103,14 @@ enum FileTools {
         return (dict, data)
     }
 
+    enum PlistSerializeResult {
+        case success(Data)
+        case failure(String)
+    }
+
     /// Serialize a plist dictionary as a binary plist and prove the bytes
     /// parse back to a dictionary before anyone writes them.
-    nonisolated static func serializeBinaryPlist(_ dict: NSDictionary) -> Result<Data, String> {
+    nonisolated static func serializeBinaryPlist(_ dict: NSDictionary) -> PlistSerializeResult {
         guard dict.count > 0 else { return .failure("Refusing to write an empty plist.") }
         guard PropertyListSerialization.propertyList(dict, isValidFor: .binary) else {
             return .failure("Plist is not valid for binary serialization.")

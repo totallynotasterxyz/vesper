@@ -75,6 +75,10 @@ static void VSRecordStatus(NSString *status) {
             VSSysctlString("hw.machine") ?: @"?",
             VSSysctlString("kern.osversion") ?: @"?", status];
     }
+    // Plain status, readable both from the UI after a relaunch and from the
+    // Files app (UIFileSharingEnabled).
+    [status writeToURL:VSStateURL(@"terminus_status.txt") atomically:YES
+               encoding:NSUTF8StringEncoding error:nil];
 }
 
 static BOOL VSCanWriteOutsideContainer(void) {
@@ -111,6 +115,45 @@ static double VSSecondsSinceBoot(void) {
 
 static void VSRemoveStateFile(NSString *name) {
     [NSFileManager.defaultManager removeItemAtURL:VSStateURL(name) error:nil];
+}
+
+// Build identity of the attempt counter; an app update starts clean.
+static NSString *VSAttemptStamp(void) {
+    NSString *stamp = @(__DATE__ "_" __TIME__);
+    return [stamp stringByReplacingOccurrencesOfString:@" " withString:@"_"];
+}
+
+static NSString *VSBootTag(void) {
+    return [VSBootIdentity() ?: @"-"
+        stringByReplacingOccurrencesOfString:@" " withString:@"_"];
+}
+
+// Count of runs that were armed for this build and whose boot never reached
+// cleanup: each one is a run that panicked or was killed mid-exploit.
+static NSInteger VSInterruptedRunCount(void) {
+    NSString *raw = [[NSString
+        stringWithContentsOfURL:VSStateURL(kAttemptsFile)
+                       encoding:NSUTF8StringEncoding error:nil]
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSArray<NSString *> *saved = [raw componentsSeparatedByString:@" "];
+    if (saved.count != 3 || ![saved[1] isEqual:VSAttemptStamp()]) return 0;
+    return saved[0].integerValue + ([saved[2] isEqual:VSBootTag()] ? 0 : 1);
+}
+
+NSInteger vesper_interrupted_run_count(void) {
+    return VSInterruptedRunCount();
+}
+
+bool vesper_attempts_blocked(void) {
+    return VSInterruptedRunCount() >= kMaximumPanics;
+}
+
+NSString *vesper_persisted_status(void) {
+    NSString *text = [[NSString
+        stringWithContentsOfURL:VSStateURL(@"terminus_status.txt")
+                       encoding:NSUTF8StringEncoding error:nil]
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return text.length ? text : nil;
 }
 
 // Consecutive failed runs of this build; a success clears it.
@@ -197,20 +240,9 @@ bool vesper_consume_cached_tokens(void) {
 int vesper_sandbox_escape(void) {
     @autoreleasepool {
         NSURL *attemptsURL = VSStateURL(kAttemptsFile);
-        NSString *stamp = @(__DATE__ "_" __TIME__);
-        stamp = [stamp stringByReplacingOccurrencesOfString:@" " withString:@"_"];
-        NSArray<NSString *> *saved = [[[NSString
-            stringWithContentsOfURL:attemptsURL encoding:NSUTF8StringEncoding
-                              error:nil] stringByTrimmingCharactersInSet:
-                NSCharacterSet.whitespaceAndNewlineCharacterSet]
-            componentsSeparatedByString:@" "];
-        NSString *bootTag = [VSBootIdentity() ?: @"-"
-            stringByReplacingOccurrencesOfString:@" " withString:@"_"];
-        NSInteger panics = 0;
-        if (saved.count == 3 && [saved[1] isEqual:stamp]) {
-            panics = saved[0].integerValue +
-                ([saved[2] isEqual:bootTag] ? 0 : 1);
-        }
+        NSString *stamp = VSAttemptStamp();
+        NSString *bootTag = VSBootTag();
+        NSInteger panics = VSInterruptedRunCount();
         if (panics >= kMaximumPanics) {
             NSString *message = [NSString stringWithFormat:
                 @"Disabled: the device restarted during the exploit %ld times "

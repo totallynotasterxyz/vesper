@@ -26,6 +26,16 @@ FOUNDATION_EXPORT bool vesper_consume_cached_tokens(void);
 /// YES when sandbox tokens for the current boot are cached in Documents.
 FOUNDATION_EXPORT bool vesper_tokens_cached_for_boot(void);
 
+/// Number of runs of this build that were interrupted (panic or kill) and
+/// never reached cleanup. Two in a row pause the exploit.
+FOUNDATION_EXPORT NSInteger vesper_interrupted_run_count(void);
+
+/// YES when the exploit is paused until the user resets the attempt counter.
+FOUNDATION_EXPORT bool vesper_attempts_blocked(void);
+
+/// Last recorded status line from a previous run, or nil when none exists.
+FOUNDATION_EXPORT NSString * _Nullable vesper_persisted_status(void);
+
 /// Run the full Terminus bring-up: kernelcache download (if needed), KPF
 /// offset derivation (if no static row), KASLR slide resolution, ANE
 /// primitive init, sandbox token issue for "/" and "/private/var", token

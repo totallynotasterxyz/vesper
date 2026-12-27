@@ -14,6 +14,15 @@ struct BlacklistEntry: Identifiable, Sendable {
     var readError: String?
 }
 
+struct BlacklistBackup: Identifiable, Sendable {
+    let url: URL
+    let fileCount: Int
+
+    var id: String { url.path }
+    var name: String { url.lastPathComponent }
+    var fileLabel: String { "\(fileCount) \(fileCount == 1 ? "file" : "files")" }
+}
+
 enum BlacklistFiles {
     static let all: [BlacklistEntry] = [
         BlacklistEntry(id: "rejections",
@@ -34,7 +43,7 @@ final class BlacklistStore: ObservableObject {
     @Published private(set) var isBusy = false
     @Published private(set) var banner: String?
     @Published private(set) var bannerIsError = false
-    @Published private(set) var backups: [URL] = []
+    @Published private(set) var backups: [BlacklistBackup] = []
 
     var existingCount: Int { entries.filter(\.exists).count }
 
@@ -105,46 +114,65 @@ final class BlacklistStore: ObservableObject {
         guard !existing.isEmpty else {
             return (false, "No blacklist files exist at /private/var/db/MobileIdentityData.")
         }
-
         guard let empty = emptyPlistData() else {
             return (false, "Could not build the empty plist.")
         }
 
         let stamp = backupStamp()
-        let backupDir = backupsRoot().appendingPathComponent(stamp, isDirectory: true)
+        guard let backupDir = makeBackupDirectory(stamp: stamp) else {
+            return (false, "Could not create a backup folder in Documents/BlacklistBackups; nothing was touched.")
+        }
+        let backupName = backupDir.lastPathComponent
         var cleared: [String] = []
         var failed: [String] = []
 
         for def in existing {
-            // Backup first. If the backup cannot be written, do not touch the original.
+            // Read the original first: it becomes both the backup and the
+            // in-memory rollback copy if the overwrite or verify fails.
+            let original: Data
             do {
-                try fm.createDirectory(at: backupDir, withIntermediateDirectories: true)
-                let destination = backupDir.appendingPathComponent(def.name)
-                if fm.fileExists(atPath: destination.path) {
-                    try fm.removeItem(at: destination)
-                }
-                try fm.copyItem(atPath: def.path, toPath: destination.path)
+                original = try Data(contentsOf: URL(fileURLWithPath: def.path))
+            } catch {
+                failed.append("\(def.name) (read: \(error.localizedDescription))")
+                continue
+            }
+
+            let destination = backupDir.appendingPathComponent(def.name)
+            do {
+                try original.write(to: destination, options: .atomic)
             } catch {
                 failed.append("\(def.name) (backup: \(error.localizedDescription))")
                 continue
             }
-
-            if let error = overwriteInPlace(path: def.path, data: empty) {
-                failed.append("\(def.name) (\(error))")
+            // Prove the backup before touching the live list.
+            guard (try? Data(contentsOf: destination)) == original else {
+                failed.append("\(def.name) (backup did not verify)")
                 continue
             }
-            // Verify by reading back and parsing.
+
+            if let error = overwriteInPlace(path: def.path, data: empty) {
+                let restored = overwriteInPlace(path: def.path, data: original) == nil
+                failed.append("\(def.name) (\(error)\(restored ? "; original restored" : "; RESTORE FROM BACKUP \(backupName)"))")
+                continue
+            }
             if verifyEmptyPlist(atPath: def.path) {
                 cleared.append(def.name)
             } else {
-                failed.append("\(def.name) (read-back did not verify)")
+                let restored = overwriteInPlace(path: def.path, data: original) == nil
+                failed.append("\(def.name) (read-back did not verify\(restored ? "; original restored" : "; RESTORE FROM BACKUP \(backupName)"))")
             }
         }
 
         if cleared.isEmpty {
-            return (false, "Nothing was cleared. " + failed.joined(separator: "; "))
+            let backedUp = ((try? fm.contentsOfDirectory(atPath: backupDir.path)) ?? []).isEmpty == false
+            if !backedUp {
+                try? fm.removeItem(at: backupDir)
+            }
+            let note = backedUp ? " Nothing was changed; backup copies are in Documents/BlacklistBackups/\(backupName)." : ""
+            return (false, "Nothing was cleared. " + failed.joined(separator: "; ") + note)
         }
-        var message = "Cleared \(cleared.count) of \(existing.count) blacklist file(s). Backup saved to Documents/BlacklistBackups/\(stamp)."
+
+        var message = "Cleared \(cleared.count) of \(existing.count) blacklist file(s). Backup: Documents/BlacklistBackups/\(backupName)."
         if !failed.isEmpty {
             message += " Failed: " + failed.joined(separator: "; ")
         } else {
@@ -186,8 +214,10 @@ final class BlacklistStore: ObservableObject {
                 // Recreate the destination if iOS (or a reset) removed it while cleared.
                 if let error = overwriteInPlace(path: def.path, data: data, createIfMissing: true) {
                     failed.append("\(def.name) (\(error))")
-                } else {
+                } else if (try? Data(contentsOf: URL(fileURLWithPath: def.path))) == data {
                     restored.append(def.name)
+                } else {
+                    failed.append("\(def.name) (read-back did not verify)")
                 }
             } catch {
                 failed.append("\(def.name) (\(error.localizedDescription))")
@@ -231,10 +261,10 @@ final class BlacklistStore: ObservableObject {
         var failed: [String] = []
         for backup in existing {
             do {
-                try fm.removeItem(at: backup)
+                try fm.removeItem(at: backup.url)
                 removed += 1
             } catch {
-                failed.append("\(backup.lastPathComponent) (\(error.localizedDescription))")
+                failed.append("\(backup.name) (\(error.localizedDescription))")
             }
         }
         if removed == 0 {
@@ -254,7 +284,30 @@ final class BlacklistStore: ObservableObject {
         return documents.appendingPathComponent("BlacklistBackups", isDirectory: true)
     }
 
-    nonisolated static func listBackups() -> [URL] {
+    nonisolated static func makeBackupDirectory(stamp: String) -> URL? {
+        let fm = FileManager.default
+        let root = backupsRoot()
+        do {
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        } catch {
+            return nil
+        }
+        var candidate = root.appendingPathComponent(stamp, isDirectory: true)
+        var suffix = 2
+        while fm.fileExists(atPath: candidate.path) {
+            guard suffix <= 99 else { return nil }
+            candidate = root.appendingPathComponent("\(stamp)-\(suffix)", isDirectory: true)
+            suffix += 1
+        }
+        do {
+            try fm.createDirectory(at: candidate, withIntermediateDirectories: false)
+            return candidate
+        } catch {
+            return nil
+        }
+    }
+
+    nonisolated static func listBackups() -> [BlacklistBackup] {
         let fm = FileManager.default
         guard let items = try? fm.contentsOfDirectory(
             at: backupsRoot(),
@@ -263,7 +316,11 @@ final class BlacklistStore: ObservableObject {
         ) else { return [] }
         return items
             .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
-            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+            .map { url in
+                let files = (try? fm.contentsOfDirectory(atPath: url.path)) ?? []
+                return BlacklistBackup(url: url, fileCount: files.count)
+            }
+            .sorted { $0.name > $1.name }
     }
 
     private nonisolated static func backupStamp() -> String {

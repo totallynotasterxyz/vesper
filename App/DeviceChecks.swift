@@ -1,0 +1,198 @@
+import Foundation
+
+struct CheckItem: Identifiable, Sendable {
+    enum Status: Sendable {
+        case pass, warn, fail, info
+    }
+
+    let id: String
+    let title: String
+    let detail: String
+    let status: Status
+}
+
+/// Read-only health snapshot of the device, exploit state and revocation
+/// lists. Shown in the Checks sheet and safe to run at any time.
+enum DeviceChecks {
+    @MainActor
+    static func run(access: AccessModel) -> [CheckItem] {
+        access.refreshAttemptState()
+        var items: [CheckItem] = []
+
+        // 1. Support gate
+        if access.supported {
+            items.append(CheckItem(
+                id: "support",
+                title: "Terminus support gate",
+                detail: "\(access.machine) on iOS \(access.osVersion) (\(access.build)) is inside the arm64e iOS 27.0–27.2.1 window.",
+                status: .pass))
+        } else {
+            items.append(CheckItem(
+                id: "support",
+                title: "Terminus support gate",
+                detail: access.unsupportedReason ?? "Unsupported build.",
+                status: .fail))
+        }
+
+        // 2. Interrupted runs
+        if access.attemptsBlocked {
+            items.append(CheckItem(
+                id: "attempts",
+                title: "Interrupted runs",
+                detail: "\(access.interruptedRuns) of 2 — Terminus is paused. Reboot, wait a minute, then Reset attempts.",
+                status: .fail))
+        } else if access.interruptedRuns > 0 {
+            items.append(CheckItem(
+                id: "attempts",
+                title: "Interrupted runs",
+                detail: "\(access.interruptedRuns) of 2 — one more interrupted run pauses Terminus until you reset attempts.",
+                status: .warn))
+        } else {
+            items.append(CheckItem(
+                id: "attempts",
+                title: "Interrupted runs",
+                detail: "0 of 2 — the attempt counter is clean.",
+                status: .pass))
+        }
+
+        // 3. Sandbox access, verified live
+        if access.isReady {
+            if vesper_has_sandbox_access() {
+                items.append(CheckItem(
+                    id: "sandbox",
+                    title: "Sandbox access",
+                    detail: "Open — a live write test outside the app container succeeded.",
+                    status: .pass))
+            } else {
+                items.append(CheckItem(
+                    id: "sandbox",
+                    title: "Sandbox access",
+                    detail: "Marked ready, but the live write test failed. Reboot and prepare access again.",
+                    status: .fail))
+            }
+        } else {
+            items.append(CheckItem(
+                id: "sandbox",
+                title: "Sandbox access",
+                detail: "Closed — nothing outside the app container is writable yet.",
+                status: .info))
+        }
+
+        // 4. Token cache
+        let cached = vesper_tokens_cached_for_boot()
+        if cached && access.isReady {
+            items.append(CheckItem(
+                id: "tokens",
+                title: "Boot token cache",
+                detail: "Cached for this boot and live — relaunching restores access without re-running Terminus.",
+                status: .pass))
+        } else if cached {
+            items.append(CheckItem(
+                id: "tokens",
+                title: "Boot token cache",
+                detail: "Cached for this boot but not active in this process. Relaunch Vesper, or prepare access again.",
+                status: .warn))
+        } else {
+            items.append(CheckItem(
+                id: "tokens",
+                title: "Boot token cache",
+                detail: "Empty — tokens are issued once when Terminus runs and stay valid until the device reboots.",
+                status: .info))
+        }
+
+        // 5. Revocation lists
+        let entries = BlacklistStore.readEntries()
+        let present = entries.filter(\.exists)
+        let unreadable = entries.filter { $0.readError != nil }
+        let entryTotal = present.reduce(0) { $0 + $1.entryCount }
+        if !unreadable.isEmpty {
+            items.append(CheckItem(
+                id: "lists",
+                title: "MobileIdentityData lists",
+                detail: "Unreadable: \(unreadable.map(\.name).joined(separator: ", ")). Try refreshing.",
+                status: .fail))
+        } else if present.isEmpty {
+            if access.isReady {
+                items.append(CheckItem(
+                    id: "lists",
+                    title: "MobileIdentityData lists",
+                    detail: "None of the three files exist under /private/var/db/MobileIdentityData on this build.",
+                    status: .warn))
+            } else {
+                items.append(CheckItem(
+                    id: "lists",
+                    title: "MobileIdentityData lists",
+                    detail: "Locked — prepare access to inspect /private/var/db/MobileIdentityData.",
+                    status: .info))
+            }
+        } else {
+            let missing = entries.filter { !$0.exists }.map(\.name)
+            let missingNote = missing.isEmpty ? "" : " Not present: \(missing.joined(separator: ", "))."
+            if entryTotal == 0 {
+                items.append(CheckItem(
+                    id: "lists",
+                    title: "MobileIdentityData lists",
+                    detail: "\(present.count) of 3 files readable · all empty.\(missingNote)",
+                    status: .pass))
+            } else {
+                items.append(CheckItem(
+                    id: "lists",
+                    title: "MobileIdentityData lists",
+                    detail: "\(present.count) of 3 files readable · \(entryTotal) \(entryTotal == 1 ? "entry" : "entries") still listed. Clear the blacklist to empty them.\(missingNote)",
+                    status: .warn))
+            }
+        }
+
+        // 6. Backups
+        let backups = BlacklistStore.listBackups()
+        if let latest = backups.first {
+            items.append(CheckItem(
+                id: "backups",
+                title: "Backups",
+                detail: "\(backups.count) backup folder(s); latest is \(latest.name) (\(latest.fileLabel)).",
+                status: .pass))
+        } else {
+            items.append(CheckItem(
+                id: "backups",
+                title: "Backups",
+                detail: "No backups yet — the first clear saves a verified copy automatically.",
+                status: .info))
+        }
+
+        // 7. Free storage for the kernelcache download
+        var freeBytes: Int64 = 0
+        if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first,
+           let values = try? caches.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let capacity = values.volumeAvailableCapacityForImportantUsage {
+            freeBytes = capacity
+        }
+        if freeBytes <= 0 {
+            items.append(CheckItem(
+                id: "storage",
+                title: "Free storage",
+                detail: "Available capacity could not be read on this device.",
+                status: .info))
+        } else if freeBytes < 500 * 1_048_576 {
+            items.append(CheckItem(
+                id: "storage",
+                title: "Free storage",
+                detail: String(format: "%.0f MB free — a kernelcache download may need about 300 MB.", Double(freeBytes) / 1_048_576),
+                status: .warn))
+        } else {
+            items.append(CheckItem(
+                id: "storage",
+                title: "Free storage",
+                detail: String(format: "%.1f GB available for the kernelcache and backups.", Double(freeBytes) / 1_073_741_824),
+                status: .pass))
+        }
+
+        // 8. Last recorded run
+        items.append(CheckItem(
+            id: "last",
+            title: "Last recorded run",
+            detail: access.persistedStatus ?? "No run has been recorded yet.",
+            status: .info))
+
+        return items
+    }
+}

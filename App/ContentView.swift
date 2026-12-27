@@ -9,6 +9,7 @@ struct ContentView: View {
     @State private var showDeleteBackupsConfirm = false
     @State private var showPrepareConfirm = false
     @State private var showLog = false
+    @State private var showChecks = false
     @State private var expandedID: String?
     @State private var logCopied = false
 
@@ -71,6 +72,11 @@ struct ContentView: View {
         } message: {
             Text("The saved copies of the original blacklist lists are removed from Documents. The live lists on the device are not touched.")
         }
+        .sheet(isPresented: $showChecks) {
+            ChecksSheet()
+                .environmentObject(access)
+                .environmentObject(blacklist)
+        }
     }
 
     // MARK: - Header
@@ -123,6 +129,12 @@ struct ContentView: View {
                           text: reason)
             }
 
+            if !access.isReady && access.attemptsBlocked {
+                InsetNote(icon: "pause.circle.fill",
+                          tint: VColor.danger,
+                          text: "Terminus is paused after \(access.interruptedRuns) interrupted runs in a row. Reboot the device, wait a minute, then tap Reset attempts before trying again.")
+            }
+
             if access.isPreparing {
                 InsetNote(icon: "iphone",
                           tint: VColor.info,
@@ -133,12 +145,12 @@ struct ContentView: View {
                 title: accessButtonTitle,
                 icon: access.isReady ? "checkmark.shield.fill" : "bolt.fill",
                 tint: access.isReady ? VColor.signal : VColor.copper,
-                enabled: !access.isReady && !access.isPreparing && access.supported
+                enabled: !access.isReady && !access.isPreparing && access.supported && !access.attemptsBlocked
             ) {
                 showPrepareConfirm = true
             }
 
-            HStack(spacing: 12) {
+            HStack(spacing: 14) {
                 Button {
                     withAnimation(.easeOut(duration: 0.22)) { showLog.toggle() }
                 } label: {
@@ -154,56 +166,92 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
 
-                Spacer()
-
-                if !access.logs.isEmpty {
-                    Button {
-                        copyDiagnostics()
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: logCopied ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 10, weight: .bold))
-                            Text(logCopied ? "Copied" : "Copy log")
-                                .font(.vsMono(11, weight: .medium))
-                        }
-                        .foregroundStyle(logCopied ? VColor.signal : VColor.copper)
-                        .padding(.vertical, 6)
-                        .contentShape(Rectangle())
+                Button {
+                    showChecks = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "checklist")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("Checks")
+                            .font(.vsMono(11, weight: .medium))
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Copy diagnostics and log to clipboard")
+                    .foregroundStyle(VColor.muted)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open device checks")
 
-                if access.lastError != nil {
+                Spacer(minLength: 0)
+
+                if access.lastError != nil || access.attemptsBlocked {
                     Button("Reset attempts") {
                         access.resetAttempts()
                     }
                     .font(.vsMono(11, weight: .medium))
                     .foregroundStyle(VColor.copper)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
                     .buttonStyle(.plain)
                 }
             }
 
             if showLog {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 3) {
-                        if access.logs.isEmpty {
-                            Text("No log lines yet. Prepare access to see Terminus work.")
-                                .font(.vsMono(11))
-                                .foregroundStyle(VColor.muted)
-                        } else {
-                            ForEach(Array(access.logs.enumerated()), id: \.offset) { item in
-                                Text(item.element)
-                                    .font(.vsMono(10.5))
-                                    .foregroundStyle(item.element.hasPrefix("—") ? VColor.copper : VColor.muted)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .fixedSize(horizontal: false, vertical: true)
+                VStack(spacing: 0) {
+                    HStack {
+                        Text("TERMINUS LOG")
+                            .font(.vsMono(9.5, weight: .semibold))
+                            .tracking(1.5)
+                            .foregroundStyle(VColor.muted)
+                        Spacer()
+                        if !access.logs.isEmpty {
+                            Button {
+                                copyDiagnostics()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: logCopied ? "checkmark" : "doc.on.doc")
+                                        .font(.system(size: 10, weight: .bold))
+                                    Text(logCopied ? "Copied" : "Copy log")
+                                        .font(.vsMono(10.5, weight: .medium))
+                                }
+                                .foregroundStyle(logCopied ? VColor.signal : VColor.copper)
+                                .padding(.vertical, 5)
+                                .padding(.leading, 10)
+                                .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Copy diagnostics and log to clipboard")
                         }
                     }
-                    .padding(12)
+                    .padding(.leading, 12)
+                    .padding(.trailing, 8)
+                    .padding(.top, 8)
+                    .padding(.bottom, 6)
+
+                    Rectangle()
+                        .fill(VColor.stroke)
+                        .frame(height: 1)
+
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 3) {
+                            if access.logs.isEmpty {
+                                Text("No log lines yet. Prepare access to see Terminus work.")
+                                    .font(.vsMono(11))
+                                    .foregroundStyle(VColor.muted)
+                            } else {
+                                ForEach(Array(access.logs.enumerated()), id: \.offset) { item in
+                                    Text(item.element)
+                                        .font(.vsMono(10.5))
+                                        .foregroundStyle(item.element.hasPrefix("—") ? VColor.copper : VColor.muted)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                        .padding(12)
+                    }
+                    .frame(maxHeight: 170)
                 }
-                .frame(maxHeight: 170)
                 .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.inset))
                 .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
                 .textSelection(.enabled)
@@ -216,6 +264,7 @@ struct ContentView: View {
     private var accessTitle: String {
         if access.isReady { return "Access ready" }
         if access.isPreparing { return "Working…" }
+        if access.supported && access.attemptsBlocked { return "Access paused" }
         return "Access not prepared"
     }
 
@@ -345,9 +394,9 @@ struct ContentView: View {
                     if blacklist.backups.isEmpty {
                         Text("No backups yet")
                     } else {
-                        ForEach(blacklist.backups, id: \.self) { backup in
-                            Button("Restore \(backup.lastPathComponent)") {
-                                blacklist.restore(from: backup)
+                        ForEach(blacklist.backups) { backup in
+                            Button("Restore \(backup.name) · \(backup.fileLabel)") {
+                                blacklist.restore(from: backup.url)
                             }
                         }
                         Divider()
@@ -369,6 +418,11 @@ struct ContentView: View {
                     ? "Restore blacklist backup — no backups yet"
                     : "Restore or delete \(blacklist.backups.count) blacklist backups")
             }
+
+            Text("Backups live in Documents/BlacklistBackups. File sharing is on, so they are visible in Files → On My iPhone → Vesper.")
+                .font(.system(size: 12))
+                .foregroundStyle(VColor.muted.opacity(0.85))
+                .fixedSize(horizontal: false, vertical: true)
         }
         .panel()
     }

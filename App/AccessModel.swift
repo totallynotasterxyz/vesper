@@ -12,6 +12,9 @@ final class AccessModel: ObservableObject {
     @Published private(set) var logs: [String] = []
     @Published private(set) var lastError: String?
     @Published private(set) var tokensCached = false
+    @Published private(set) var attemptsBlocked = false
+    @Published private(set) var interruptedRuns = 0
+    @Published private(set) var persistedStatus: String?
 
     let machine: String
     let build: String
@@ -38,6 +41,16 @@ final class AccessModel: ObservableObject {
         profileSummary = vesper_target_summary()
         profileIsStatic = vesper_profile_is_static()
         tokensCached = vesper_tokens_cached_for_boot()
+        interruptedRuns = vesper_interrupted_run_count()
+        attemptsBlocked = vesper_attempts_blocked()
+        persistedStatus = vesper_persisted_status()
+
+        if attemptsBlocked {
+            statusLine = "Paused after \(interruptedRuns) interrupted runs."
+            lastError = blockedMessage
+        } else if let persisted = persistedStatus {
+            statusLine = "Last run — \(persisted)"
+        }
 
         vesper_set_log_handler { [weak self] line in
             DispatchQueue.main.async {
@@ -55,29 +68,50 @@ final class AccessModel: ObservableObject {
         return "Terminus covers arm64e iPhones/iPads on iOS 27.0–27.2.1 release builds (24A/24B). This device is outside that window."
     }
 
+    var blockedMessage: String {
+        "Terminus is paused after \(interruptedRuns) interrupted runs in a row. Reboot the device, wait a minute, then tap Reset attempts."
+    }
+
+    /// Re-read the persisted attempt counters and last-run status.
+    func refreshAttemptState() {
+        interruptedRuns = vesper_interrupted_run_count()
+        attemptsBlocked = vesper_attempts_blocked()
+        persistedStatus = vesper_persisted_status()
+    }
+
     /// Silently re-consume tokens cached for this boot so a relaunch is immediate.
     func restoreCachedIfPossible() {
         guard !isReady, !isPreparing, supported else { return }
         tokensCached = vesper_tokens_cached_for_boot()
         if vesper_has_sandbox_access() || vesper_consume_cached_tokens() {
             isReady = true
+            lastError = nil
             progress = 1
             statusLine = "Access ready — sandbox tokens restored for this boot."
             tokensCached = vesper_tokens_cached_for_boot()
+            refreshAttemptState()
         }
     }
 
     func prepare() {
         guard !isPreparing, !isReady else { return }
+        refreshAttemptState()
         guard supported else {
             statusLine = unsupportedReason ?? "Unsupported build."
             return
         }
+        if attemptsBlocked {
+            statusLine = "Paused after \(interruptedRuns) interrupted runs."
+            lastError = blockedMessage
+            return
+        }
         if vesper_has_sandbox_access() {
             isReady = true
+            lastError = nil
             progress = 1
             statusLine = "Access ready — sandbox tokens are live."
             tokensCached = vesper_tokens_cached_for_boot()
+            refreshAttemptState()
             return
         }
 
@@ -115,6 +149,7 @@ final class AccessModel: ObservableObject {
 
     func resetAttempts() {
         vesper_reset_attempts()
+        refreshAttemptState()
         lastError = nil
         statusLine = "Attempt counters cleared. Reboot before retrying if the device restarted mid-run."
     }
@@ -128,6 +163,7 @@ final class AccessModel: ObservableObject {
         lines.append("Supported: \(supported ? "yes" : "no")")
         lines.append("Access ready: \(isReady ? "yes" : "no")")
         lines.append("Token cache: \(tokensCached ? "present for this boot" : "empty")")
+        lines.append("Interrupted runs: \(interruptedRuns) of 2\(attemptsBlocked ? " (paused)" : "")")
         lines.append("Status: \(statusLine)")
         lines.append("--- log (\(logs.count) lines) ---")
         lines.append(contentsOf: logs)
@@ -147,6 +183,7 @@ final class AccessModel: ObservableObject {
         lastError = success ? nil : message
         statusLine = message
         tokensCached = vesper_tokens_cached_for_boot()
+        refreshAttemptState()
         if success { progress = 1 }
         ingest(success ? "— access ready —" : "— failed: \(message) —")
         UINotificationFeedbackGenerator().notificationOccurred(success ? .success : .error)

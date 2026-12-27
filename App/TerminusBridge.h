@@ -1,0 +1,41 @@
+// TerminusBridge.h — Vesper
+// Objective-C surface over the vendored Terminus ANE kernel R/W engine.
+
+#import <Foundation/Foundation.h>
+#import <stdbool.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+/// YES when this machine/build pair is an arm64e iPhone/iPad on a release
+/// 24A/24B build (iOS 27.0–27.2.1). Beta suffixes fail closed.
+FOUNDATION_EXPORT bool vesper_build_supported(void);
+
+/// Human-readable offset profile status for the running machine + build.
+/// Either "<profile> · built-in" or "<machine>-<build> · kernelcache KPF".
+FOUNDATION_EXPORT NSString *vesper_target_summary(void);
+
+/// YES when a static KRWTargetProfile row already covers this build.
+FOUNDATION_EXPORT bool vesper_profile_is_static(void);
+
+/// Receives every Terminus log line on the thread that produced it.
+FOUNDATION_EXPORT void vesper_set_log_handler(void (^ _Nullable handler)(NSString *line));
+
+/// Re-consume the sandbox tokens cached for the current boot, if any.
+FOUNDATION_EXPORT bool vesper_consume_cached_tokens(void);
+
+/// Run the full Terminus bring-up: kernelcache download (if needed), KPF
+/// offset derivation (if no static row), KASLR slide resolution, ANE
+/// primitive init, sandbox token issue for "/" and "/private/var", token
+/// consumption. Returns 0 on success.
+FOUNDATION_EXPORT int vesper_sandbox_escape(void);
+
+/// Last one-line status, safe to display in the UI.
+FOUNDATION_EXPORT NSString *vesper_last_status(void);
+
+/// Live check: can this process write outside its container right now?
+FOUNDATION_EXPORT bool vesper_has_sandbox_access(void);
+
+/// Clears panic/failure counters so the user can retry after a reboot.
+FOUNDATION_EXPORT void vesper_reset_attempts(void);
+
+NS_ASSUME_NONNULL_END

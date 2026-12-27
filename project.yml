@@ -1,0 +1,48 @@
+name: Vesper
+options:
+  bundleIdPrefix: com.totallynotasterxyz
+  deploymentTarget:
+    iOS: '17.0'
+  createIntermediateGroups: true
+
+settings:
+  base:
+    ARCHS: arm64e
+    ONLY_ACTIVE_ARCH: YES
+    SWIFT_VERSION: '5.0'
+    TARGETED_DEVICE_FAMILY: '1,2'
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGN_IDENTITY: ""
+    CLANG_ENABLE_MODULES: YES
+    CLANG_ENABLE_OBJC_ARC: YES
+    OTHER_LDFLAGS: '$(inherited) -lcompression -lz'
+    HEADER_SEARCH_PATHS: '$(inherited) $(SRCROOT)/App $(SRCROOT)/Vendor/Terminus/krw $(SRCROOT)/Vendor/Terminus/kaslr $(SRCROOT)/Vendor/Terminus/kpf $(SRCROOT)/Vendor/Terminus/libgrabkernel2/include $(SRCROOT)/Vendor/Terminus/partial/include'
+
+targets:
+  Vesper:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+        excludes:
+          - Info.plist
+      - path: Vendor/Terminus/krw
+      - path: Vendor/Terminus/kaslr
+      - path: Vendor/Terminus/kpf
+      - path: Vendor/Terminus/libgrabkernel2/src
+      - path: Vendor/Terminus/partial/src
+      - path: Vendor/Terminus/resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.totallynotasterxyz.vesper
+        PRODUCT_NAME: Vesper
+        INFOPLIST_FILE: App/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SWIFT_OBJC_BRIDGING_HEADER: App/BridgingHeader.h
+        MARKETING_VERSION: 1.0.0
+        CURRENT_PROJECT_VERSION: 1
+        SWIFT_STRICT_CONCURRENCY: minimal
+        SUPPORTS_MACCATALYST: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

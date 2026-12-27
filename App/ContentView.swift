@@ -1,0 +1,455 @@
+import Foundation
+import SwiftUI
+
+struct ContentView: View {
+    @EnvironmentObject private var access: AccessModel
+    @EnvironmentObject private var blacklist: BlacklistStore
+    @State private var showClearConfirm = false
+    @State private var showLog = false
+    @State private var expandedID: String?
+
+    var body: some View {
+        ZStack {
+            VBackground()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    header
+                    accessPanel
+                    offsetsPanel
+                    blacklistPanel
+                    footer
+                }
+                .padding(.horizontal, VMetric.gutter)
+                .padding(.top, 10)
+                .padding(.bottom, 40)
+            }
+            .scrollIndicators(.hidden)
+        }
+        .preferredColorScheme(.dark)
+        .onAppear {
+            access.restoreCachedIfPossible()
+            blacklist.refresh()
+        }
+        .confirmationDialog(
+            "Remove all blacklist entries?",
+            isPresented: $showClearConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Clear blacklist", role: .destructive) {
+                blacklist.clearBlacklist()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("All three MobileIdentityData files are backed up to Documents/BlacklistBackups first, then overwritten with an empty plist.")
+        }
+    }
+
+    // MARK: - Header
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                TagPill(text: "Terminus · iOS 27", tint: VColor.copper)
+                if access.isReady {
+                    TagPill(text: "Access live", tint: VColor.signal)
+                        .transition(.opacity)
+                }
+                Spacer()
+            }
+            Text("Kernel access,\nminus the clutter.")
+                .font(.system(size: 36, weight: .semibold, design: .serif))
+                .foregroundStyle(VColor.text)
+                .lineSpacing(1)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(access.deviceLine)
+                .font(.vsMono(12))
+                .foregroundStyle(VColor.muted)
+        }
+        .padding(.top, 8)
+    }
+
+    // MARK: - Access
+
+    private var accessPanel: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .center, spacing: 16) {
+                ProgressRing(progress: access.progress,
+                             isReady: access.isReady,
+                             isBusy: access.isPreparing)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(accessTitle)
+                        .font(.system(size: 17, weight: .semibold, design: .rounded))
+                        .foregroundStyle(VColor.text)
+                    Text(access.statusLine)
+                        .font(.system(size: 13))
+                        .foregroundStyle(access.lastError == nil ? VColor.muted : VColor.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+
+            if let reason = access.unsupportedReason {
+                InsetNote(icon: "exclamationmark.triangle.fill",
+                          tint: VColor.danger,
+                          text: reason)
+            }
+
+            ActionButton(
+                title: accessButtonTitle,
+                icon: access.isReady ? "checkmark.shield.fill" : "bolt.fill",
+                tint: access.isReady ? VColor.signal : VColor.copper,
+                enabled: !access.isReady && !access.isPreparing && access.supported
+            ) {
+                access.prepare()
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    withAnimation(.easeOut(duration: 0.22)) { showLog.toggle() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: showLog ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 10, weight: .bold))
+                        Text(showLog ? "Hide log" : "Show log (\(access.logs.count))")
+                            .font(.vsMono(11, weight: .medium))
+                    }
+                    .foregroundStyle(VColor.muted)
+                    .padding(.vertical, 4)
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                if access.lastError != nil {
+                    Button("Reset attempts") {
+                        access.resetAttempts()
+                    }
+                    .font(.vsMono(11, weight: .medium))
+                    .foregroundStyle(VColor.copper)
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if showLog {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if access.logs.isEmpty {
+                            Text("No log lines yet. Prepare access to see Terminus work.")
+                                .font(.vsMono(11))
+                                .foregroundStyle(VColor.muted)
+                        } else {
+                            ForEach(Array(access.logs.enumerated()), id: \.offset) { item in
+                                Text(item.element)
+                                    .font(.vsMono(10.5))
+                                    .foregroundStyle(item.element.hasPrefix("—") ? VColor.copper : VColor.muted)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .padding(12)
+                }
+                .frame(maxHeight: 170)
+                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.inset))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+                .textSelection(.enabled)
+                .transition(.opacity)
+            }
+        }
+        .panel()
+    }
+
+    private var accessTitle: String {
+        if access.isReady { return "Access ready" }
+        if access.isPreparing { return "Working…" }
+        return "Access not prepared"
+    }
+
+    private var accessButtonTitle: String {
+        if access.isReady { return "Access Ready" }
+        if access.isPreparing { return "Preparing…" }
+        return "Prepare Access"
+    }
+
+    // MARK: - Offsets
+
+    private var offsetsPanel: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("AUTO OFFSETS")
+                    .font(.vsMono(10, weight: .semibold))
+                    .tracking(1.8)
+                    .foregroundStyle(VColor.muted)
+                Spacer()
+                TagPill(text: access.profileIsStatic ? "Built-in" : "Kernelcache KPF",
+                        tint: access.profileIsStatic ? VColor.info : VColor.copper)
+            }
+            VStack(spacing: 9) {
+                KeyRow(label: "DEVICE", value: "\(access.machine) · iOS \(access.osVersion)")
+                KeyRow(label: "BUILD", value: access.build)
+                KeyRow(label: "PROFILE", value: access.profileSummary, tint: VColor.copper)
+            }
+            Text("The profile is selected from hw.machine + kern.osversion. Builds without a built-in row are derived on-device from the exact kernelcache — no offsets to enter by hand.")
+                .font(.system(size: 12.5))
+                .foregroundStyle(VColor.muted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .panel()
+    }
+
+    // MARK: - Blacklist
+
+    private var blacklistPanel: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Remove Blacklist")
+                    .font(.system(size: 22, weight: .semibold, design: .serif))
+                    .foregroundStyle(VColor.text)
+                Spacer()
+                TagPill(text: "\(blacklist.totalEntries) \(blacklist.totalEntries == 1 ? "entry" : "entries")",
+                        tint: blacklist.totalEntries > 0 ? VColor.danger : VColor.signal)
+            }
+
+            Text("MobileIdentityData keeps three revocation lists that block sideloaded apps. Clearing empties each file; Vesper backs them up to Documents/BlacklistBackups before anything is touched.")
+                .font(.system(size: 13))
+                .foregroundStyle(VColor.muted)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !access.isReady {
+                InsetNote(icon: "lock.fill",
+                          tint: VColor.copper,
+                          text: "Prepare access first — MobileIdentityData lives outside the app sandbox.")
+            }
+
+            if let banner = blacklist.banner {
+                InsetNote(icon: blacklist.bannerIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+                          tint: blacklist.bannerIsError ? VColor.danger : VColor.signal,
+                          text: banner)
+            }
+
+            VStack(spacing: 0) {
+                ForEach(blacklist.entries) { entry in
+                    BlacklistRow(entry: entry, expanded: expandedID == entry.id) {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            expandedID = expandedID == entry.id ? nil : entry.id
+                        }
+                    }
+                    if entry.id != blacklist.entries.last?.id {
+                        Rectangle()
+                            .fill(VColor.stroke)
+                            .frame(height: 1)
+                    }
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(VColor.inset))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+
+            HStack(spacing: 10) {
+                ActionButton(
+                    title: blacklist.isBusy ? "Working…" : "Clear blacklist",
+                    icon: "trash.fill",
+                    tint: VColor.danger,
+                    enabled: access.isReady && !blacklist.isBusy && blacklist.hasExistingFiles
+                ) {
+                    showClearConfirm = true
+                }
+
+                IconButton(icon: "arrow.clockwise",
+                           enabled: !blacklist.isBusy,
+                           label: "Refresh blacklist files") {
+                    blacklist.refresh()
+                }
+
+                Menu {
+                    if blacklist.backups.isEmpty {
+                        Text("No backups yet")
+                    } else {
+                        ForEach(blacklist.backups, id: \.self) { backup in
+                            Button("Restore \(backup.lastPathComponent)") {
+                                blacklist.restore(from: backup)
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(VColor.text)
+                        .frame(width: 46, height: 46)
+                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.raised))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+                }
+                .disabled(blacklist.isBusy || !access.isReady || blacklist.backups.isEmpty)
+                .opacity(blacklist.isBusy || !access.isReady || blacklist.backups.isEmpty ? 0.38 : 1)
+                .accessibilityLabel("Restore blacklist backup")
+            }
+        }
+        .panel()
+    }
+
+    // MARK: - Footer
+
+    private var footer: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("TERMINUS ANE PRIMITIVE · GPL-3.0 · CREDITS IN README")
+            Text("Exploit runs in-app only. Tokens and backups stay in this app's Documents folder.")
+        }
+        .font(.vsMono(10))
+        .tracking(0.6)
+        .foregroundStyle(VColor.muted.opacity(0.7))
+        .padding(.top, 4)
+    }
+}
+
+// MARK: - Components
+
+struct ProgressRing: View {
+    let progress: Double
+    let isReady: Bool
+    let isBusy: Bool
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(VColor.stroke, lineWidth: 6)
+            Circle()
+                .trim(from: 0, to: isReady ? 1 : CGFloat(max(0.015, min(progress, 1))))
+                .stroke(isReady ? VColor.signal : VColor.copper,
+                        style: StrokeStyle(lineWidth: 6, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+                .animation(.easeOut(duration: 0.45), value: progress)
+                .animation(.easeOut(duration: 0.45), value: isReady)
+
+            if isReady {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 22, weight: .heavy))
+                    .foregroundStyle(VColor.signal)
+                    .transition(.scale.combined(with: .opacity))
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 1) {
+                    Text("\(Int((progress * 100).rounded()))")
+                        .font(.vsMono(19, weight: .semibold))
+                        .foregroundStyle(VColor.text)
+                    Text("%")
+                        .font(.vsMono(10, weight: .medium))
+                        .foregroundStyle(VColor.muted)
+                }
+                .animation(.easeOut(duration: 0.3), value: progress)
+            }
+        }
+        .frame(width: VMetric.ring, height: VMetric.ring)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(isReady ? "Access ready" : (isBusy ? "Preparing, \(Int(progress * 100)) percent" : "Access not prepared"))
+    }
+}
+
+struct InsetNote: View {
+    let icon: String
+    let tint: Color
+    let text: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(tint)
+                .padding(.top, 1)
+            Text(text)
+                .font(.system(size: 12.5))
+                .foregroundStyle(VColor.muted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(tint.opacity(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(tint.opacity(0.28), lineWidth: 1))
+    }
+}
+
+struct IconButton: View {
+    let icon: String
+    var enabled: Bool = true
+    let label: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(VColor.text)
+                .frame(width: 46, height: 46)
+                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.raised))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+        }
+        .buttonStyle(PressStyle())
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.38)
+        .accessibilityLabel(label)
+    }
+}
+
+struct BlacklistRow: View {
+    let entry: BlacklistEntry
+    let expanded: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button(action: toggle) {
+                HStack(spacing: 10) {
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 7, height: 7)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(entry.name)
+                            .font(.vsMono(12, weight: .semibold))
+                            .foregroundStyle(VColor.text)
+                        Text(subtitle)
+                            .font(.vsMono(10.5))
+                            .foregroundStyle(VColor.muted)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(VColor.muted)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Shows or hides the file's plist contents")
+
+            if expanded {
+                ScrollView {
+                    Text(entry.preview.isEmpty ? "(no content to preview)" : entry.preview)
+                        .font(.vsMono(10))
+                        .foregroundStyle(VColor.muted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 12)
+                }
+                .frame(maxHeight: 150)
+                .transition(.opacity)
+            }
+        }
+    }
+
+    private var statusColor: Color {
+        if !entry.exists { return VColor.muted.opacity(0.5) }
+        if entry.readError != nil { return VColor.danger }
+        return entry.entryCount > 0 ? VColor.danger : VColor.signal
+    }
+
+    private var subtitle: String {
+        if let error = entry.readError { return "unreadable · \(error)" }
+        if !entry.exists { return "not present on this build" }
+        if entry.entryCount == 0 { return "empty · \(formattedBytes)" }
+        return "\(entry.entryCount) \(entry.entryCount == 1 ? "entry" : "entries") · \(formattedBytes)"
+    }
+
+    private var formattedBytes: String {
+        if entry.byteCount < 1024 { return "\(entry.byteCount) B" }
+        return String(format: "%.1f KB", Double(entry.byteCount) / 1024)
+    }
+}

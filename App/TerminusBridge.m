@@ -31,7 +31,6 @@ static const double kBootCooldownSeconds = 90;
 static const double kRetryCooldownSeconds = 45;
 
 static NSString *gLastStatus;
-static bool gProfileStatic;
 static void (^gLogHandler)(NSString *line);
 
 static NSString *VSSysctlString(const char *name) {
@@ -153,11 +152,12 @@ NSString *vesper_target_summary(void) {
     NSString *build = VSSysctlString("kern.osversion") ?: @"?";
     const KRWTargetProfile *profile = KRWTargetProfileFind(machine, build);
     if (profile) {
-        gProfileStatic = true;
         NSString *name = KRWTargetProfileName(profile) ?: machine.lowercaseString;
         return [NSString stringWithFormat:@"%@ · built-in", name];
     }
-    gProfileStatic = false;
+    if (!vesper_build_supported()) {
+        return [NSString stringWithFormat:@"%@ %@ · unsupported", machine, build];
+    }
     return [NSString stringWithFormat:@"%@-%@ · KPF auto", machine.lowercaseString, build];
 }
 
@@ -165,6 +165,15 @@ void vesper_set_log_handler(void (^handler)(NSString *line)) {
     @synchronized ([NSFileManager class]) {
         gLogHandler = handler ? [handler copy] : nil;
     }
+}
+
+bool vesper_tokens_cached_for_boot(void) {
+    NSDictionary *cache =
+        [NSDictionary dictionaryWithContentsOfURL:VSStateURL(kTokensFile)];
+    NSString *boot = VSBootIdentity();
+    NSDictionary *tokens = cache[@"tokens"];
+    return boot.length > 0 && [cache[@"boot"] isEqual:boot] &&
+        [tokens isKindOfClass:NSDictionary.class] && tokens.count > 0;
 }
 
 bool vesper_consume_cached_tokens(void) {

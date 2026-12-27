@@ -23,6 +23,9 @@ FOUNDATION_EXPORT void vesper_set_log_handler(void (^ _Nullable handler)(NSStrin
 /// Re-consume the sandbox tokens cached for the current boot, if any.
 FOUNDATION_EXPORT bool vesper_consume_cached_tokens(void);
 
+/// YES when sandbox tokens for the current boot are cached in Documents.
+FOUNDATION_EXPORT bool vesper_tokens_cached_for_boot(void);
+
 /// Run the full Terminus bring-up: kernelcache download (if needed), KPF
 /// offset derivation (if no static row), KASLR slide resolution, ANE
 /// primitive init, sandbox token issue for "/" and "/private/var", token

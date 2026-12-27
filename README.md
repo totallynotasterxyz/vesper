@@ -2,9 +2,10 @@
 
 A small iOS 27 toolbox for **Terminus** (ANE kernel R/W) with one job done properly: **Remove Blacklist**.
 
-- **Prepare Access** — downloads the exact-build kernelcache (if there is no static profile), derives the ANE geometry with the in-tree KPF patchfinder, resolves the KASLR slide, runs the Terminus ANE primitive, and consumes sandbox extensions for `/` and `/private/var`.
-- **Remove Blacklist** — lists the three `MobileIdentityData` revocation plists (`Rejections.plist`, `AuthListBannedUpps.plist`, `AuthListBannedCdHashes.plist`), shows entry counts and plist previews, backs each one up to `Documents/BlacklistBackups/<timestamp>/`, then overwrites it in place with an empty XML plist and verifies the read-back. Any backup can be restored from the clock menu.
-- **Settings are automatic** — the device (`hw.machine`), build (`kern.osversion`) and offset profile are detected on launch. Builds without a built-in row get their geometry derived on-device from the downloaded kernelcache; there are no offsets to enter by hand.
+- **Prepare Access** — asks for confirmation first, keeps the screen awake and takes a short background-task assertion while it works, then downloads the exact-build kernelcache (if there is no static profile), derives the ANE geometry with the in-tree KPF patchfinder, resolves the KASLR slide, runs the Terminus ANE primitive, and consumes sandbox extensions for `/` and `/private/var`. Tokens are cached per boot: relaunching the app restores access instantly without re-running the exploit.
+- **Remove Blacklist** — lists the three `MobileIdentityData` revocation plists (`Rejections.plist`, `AuthListBannedUpps.plist`, `AuthListBannedCdHashes.plist`), shows entry counts, file paths and plist previews (refreshing automatically as soon as access opens), backs each one up to `Documents/BlacklistBackups/<timestamp>/`, then overwrites it in place with an empty XML plist and verifies the read-back. Any backup can be restored (validated as a plist first, and recreated if iOS removed the destination while cleared) or all backups can be deleted. Clearing is disabled until sandbox access is live.
+- **Diagnostics** — the log drawer shows live Terminus output, and **Copy log** puts the device/build/profile state plus every log line on the clipboard for bug reports.
+- **Settings are automatic** — the device (`hw.machine`), build (`kern.osversion`), offset profile and per-boot token cache are detected on launch. Builds without a built-in row get their geometry derived on-device from the downloaded kernelcache; there are no offsets to enter by hand.
 
 No app name, device or build needs to be configured.
 

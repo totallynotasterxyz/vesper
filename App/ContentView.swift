@@ -1,12 +1,16 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @EnvironmentObject private var access: AccessModel
     @EnvironmentObject private var blacklist: BlacklistStore
     @State private var showClearConfirm = false
+    @State private var showDeleteBackupsConfirm = false
+    @State private var showPrepareConfirm = false
     @State private var showLog = false
     @State private var expandedID: String?
+    @State private var logCopied = false
 
     var body: some View {
         ZStack {
@@ -30,6 +34,19 @@ struct ContentView: View {
             access.restoreCachedIfPossible()
             blacklist.refresh()
         }
+        .onChange(of: access.isReady) { _, ready in
+            // The sandbox hides MobileIdentityData until access is live, so
+            // re-read the three lists the moment it opens.
+            if ready { blacklist.refresh() }
+        }
+        .alert("Run Terminus?", isPresented: $showPrepareConfirm) {
+            Button("Run Terminus", role: .destructive) {
+                access.prepare()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Terminus uses the ANE bug to read and write kernel memory and issue sandbox tokens for / and /private/var. A failed run can restart the device, and two interrupted runs in a row pause the exploit until you reset attempts. Keep Vesper in the foreground until it finishes.")
+        }
         .confirmationDialog(
             "Remove all blacklist entries?",
             isPresented: $showClearConfirm,
@@ -40,7 +57,19 @@ struct ContentView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("All three MobileIdentityData files are backed up to Documents/BlacklistBackups first, then overwritten with an empty plist.")
+            Text("All three MobileIdentityData files are backed up to Documents/BlacklistBackups first, then overwritten with an empty plist and verified.")
+        }
+        .confirmationDialog(
+            "Delete all backups?",
+            isPresented: $showDeleteBackupsConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Delete \(blacklist.backups.count) backup folder(s)", role: .destructive) {
+                blacklist.deleteAllBackups()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The saved copies of the original blacklist lists are removed from Documents. The live lists on the device are not touched.")
         }
     }
 
@@ -94,16 +123,22 @@ struct ContentView: View {
                           text: reason)
             }
 
+            if access.isPreparing {
+                InsetNote(icon: "iphone",
+                          tint: VColor.info,
+                          text: "Keep Vesper in the foreground. The screen stays awake while Terminus works — downloading the kernelcache can take a minute on a slow connection.")
+            }
+
             ActionButton(
                 title: accessButtonTitle,
                 icon: access.isReady ? "checkmark.shield.fill" : "bolt.fill",
                 tint: access.isReady ? VColor.signal : VColor.copper,
                 enabled: !access.isReady && !access.isPreparing && access.supported
             ) {
-                access.prepare()
+                showPrepareConfirm = true
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 Button {
                     withAnimation(.easeOut(duration: 0.22)) { showLog.toggle() }
                 } label: {
@@ -114,11 +149,30 @@ struct ContentView: View {
                             .font(.vsMono(11, weight: .medium))
                     }
                     .foregroundStyle(VColor.muted)
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
 
                 Spacer()
+
+                if !access.logs.isEmpty {
+                    Button {
+                        copyDiagnostics()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: logCopied ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 10, weight: .bold))
+                            Text(logCopied ? "Copied" : "Copy log")
+                                .font(.vsMono(11, weight: .medium))
+                        }
+                        .foregroundStyle(logCopied ? VColor.signal : VColor.copper)
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Copy diagnostics and log to clipboard")
+                }
 
                 if access.lastError != nil {
                     Button("Reset attempts") {
@@ -171,6 +225,14 @@ struct ContentView: View {
         return "Prepare Access"
     }
 
+    private func copyDiagnostics() {
+        UIPasteboard.general.string = access.diagnosticsText()
+        withAnimation(.easeOut(duration: 0.16)) { logCopied = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+            withAnimation(.easeOut(duration: 0.2)) { logCopied = false }
+        }
+    }
+
     // MARK: - Offsets
 
     private var offsetsPanel: some View {
@@ -181,20 +243,33 @@ struct ContentView: View {
                     .tracking(1.8)
                     .foregroundStyle(VColor.muted)
                 Spacer()
-                TagPill(text: access.profileIsStatic ? "Built-in" : "Kernelcache KPF",
-                        tint: access.profileIsStatic ? VColor.info : VColor.copper)
+                TagPill(text: profileTagText, tint: profileTagTint)
             }
             VStack(spacing: 9) {
                 KeyRow(label: "DEVICE", value: "\(access.machine) · iOS \(access.osVersion)")
                 KeyRow(label: "BUILD", value: access.build)
-                KeyRow(label: "PROFILE", value: access.profileSummary, tint: VColor.copper)
+                KeyRow(label: "PROFILE", value: access.profileSummary,
+                       tint: access.supported ? VColor.copper : VColor.danger)
+                KeyRow(label: "TOKENS",
+                       value: access.tokensCached ? "Cached for this boot" : "None",
+                       tint: access.tokensCached ? VColor.signal : VColor.muted)
             }
-            Text("The profile is selected from hw.machine + kern.osversion. Builds without a built-in row are derived on-device from the exact kernelcache — no offsets to enter by hand.")
+            Text("The profile is selected from hw.machine + kern.osversion. Builds without a built-in row are derived on-device from the exact kernelcache — no offsets to enter by hand. Tokens are issued once per boot and re-used on relaunch.")
                 .font(.system(size: 12.5))
                 .foregroundStyle(VColor.muted)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .panel()
+    }
+
+    private var profileTagText: String {
+        if !access.supported { return "Unsupported" }
+        return access.profileIsStatic ? "Built-in" : "Kernelcache KPF"
+    }
+
+    private var profileTagTint: Color {
+        if !access.supported { return VColor.danger }
+        return access.profileIsStatic ? VColor.info : VColor.copper
     }
 
     // MARK: - Blacklist
@@ -218,7 +293,7 @@ struct ContentView: View {
             if !access.isReady {
                 InsetNote(icon: "lock.fill",
                           tint: VColor.copper,
-                          text: "Prepare access first — MobileIdentityData lives outside the app sandbox.")
+                          text: "Prepare access first. Until then the sandbox hides the MobileIdentityData files, so they read as absent.")
             }
 
             if let banner = blacklist.banner {
@@ -229,7 +304,9 @@ struct ContentView: View {
 
             VStack(spacing: 0) {
                 ForEach(blacklist.entries) { entry in
-                    BlacklistRow(entry: entry, expanded: expandedID == entry.id) {
+                    BlacklistRow(entry: entry,
+                                 locked: !access.isReady,
+                                 expanded: expandedID == entry.id) {
                         withAnimation(.easeOut(duration: 0.2)) {
                             expandedID = expandedID == entry.id ? nil : entry.id
                         }
@@ -244,21 +321,25 @@ struct ContentView: View {
             .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(VColor.inset))
             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
 
-            HStack(spacing: 10) {
-                ActionButton(
-                    title: blacklist.isBusy ? "Working…" : "Clear blacklist",
-                    icon: "trash.fill",
-                    tint: VColor.danger,
-                    enabled: access.isReady && !blacklist.isBusy && blacklist.hasExistingFiles
-                ) {
-                    showClearConfirm = true
-                }
+            ActionButton(
+                title: blacklist.isBusy ? "Working…" : "Clear blacklist",
+                icon: "trash.fill",
+                tint: VColor.danger,
+                enabled: access.isReady && !blacklist.isBusy && blacklist.hasExistingFiles
+            ) {
+                showClearConfirm = true
+            }
 
-                IconButton(icon: "arrow.clockwise",
-                           enabled: !blacklist.isBusy,
-                           label: "Refresh blacklist files") {
+            HStack(spacing: 10) {
+                Button {
                     blacklist.refresh()
+                } label: {
+                    SecondaryLabel(icon: "arrow.clockwise", title: "Refresh")
                 }
+                .buttonStyle(PressStyle())
+                .disabled(blacklist.isBusy)
+                .opacity(blacklist.isBusy ? 0.38 : 1)
+                .accessibilityLabel("Refresh blacklist files")
 
                 Menu {
                     if blacklist.backups.isEmpty {
@@ -269,18 +350,24 @@ struct ContentView: View {
                                 blacklist.restore(from: backup)
                             }
                         }
+                        Divider()
+                        Button(role: .destructive) {
+                            showDeleteBackupsConfirm = true
+                        } label: {
+                            Label("Delete all backups", systemImage: "trash")
+                        }
                     }
                 } label: {
-                    Image(systemName: "clock.arrow.circlepath")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(VColor.text)
-                        .frame(width: 46, height: 46)
-                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.raised))
-                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+                    SecondaryLabel(icon: "clock.arrow.circlepath",
+                                   title: "Backups",
+                                   badge: blacklist.backups.isEmpty ? nil : "\(blacklist.backups.count)")
                 }
+                .frame(maxWidth: .infinity)
                 .disabled(blacklist.isBusy || !access.isReady || blacklist.backups.isEmpty)
                 .opacity(blacklist.isBusy || !access.isReady || blacklist.backups.isEmpty ? 0.38 : 1)
-                .accessibilityLabel("Restore blacklist backup")
+                .accessibilityLabel(blacklist.backups.isEmpty
+                    ? "Restore blacklist backup — no backups yet"
+                    : "Restore or delete \(blacklist.backups.count) blacklist backups")
             }
         }
         .panel()
@@ -290,7 +377,7 @@ struct ContentView: View {
 
     private var footer: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text("TERMINUS ANE PRIMITIVE · GPL-3.0 · CREDITS IN README")
+            Text("VESPER \(AccessModel.appVersion) · TERMINUS ANE PRIMITIVE · GPL-3.0")
             Text("Exploit runs in-app only. Tokens and backups stay in this app's Documents folder.")
         }
         .font(.vsMono(10))
@@ -365,30 +452,38 @@ struct InsetNote: View {
     }
 }
 
-struct IconButton: View {
+struct SecondaryLabel: View {
     let icon: String
-    var enabled: Bool = true
-    let label: String
-    let action: () -> Void
+    let title: String
+    var badge: String? = nil
 
     var body: some View {
-        Button(action: action) {
+        HStack(spacing: 7) {
             Image(systemName: icon)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(VColor.text)
-                .frame(width: 46, height: 46)
-                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.raised))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+                .font(.system(size: 13, weight: .semibold))
+            Text(title)
+                .font(.system(size: 14, weight: .semibold, design: .rounded))
+            if let badge {
+                Text(badge)
+                    .font(.vsMono(10, weight: .semibold))
+                    .foregroundStyle(VColor.copper)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(VColor.copper.opacity(0.14)))
+            }
         }
-        .buttonStyle(PressStyle())
-        .disabled(!enabled)
-        .opacity(enabled ? 1 : 0.38)
-        .accessibilityLabel(label)
+        .foregroundStyle(VColor.text)
+        .frame(maxWidth: .infinity)
+        .frame(height: 46)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.raised))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+        .contentShape(Rectangle())
     }
 }
 
 struct BlacklistRow: View {
     let entry: BlacklistEntry
+    let locked: Bool
     let expanded: Bool
     let toggle: () -> Void
 
@@ -413,7 +508,7 @@ struct BlacklistRow: View {
                         .foregroundStyle(VColor.muted)
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 12)
+                .padding(.vertical, 13)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -421,15 +516,20 @@ struct BlacklistRow: View {
 
             if expanded {
                 ScrollView {
-                    Text(entry.preview.isEmpty ? "(no content to preview)" : entry.preview)
-                        .font(.vsMono(10))
-                        .foregroundStyle(VColor.muted)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 12)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(entry.path)
+                            .font(.vsMono(9.5))
+                            .foregroundStyle(VColor.muted.opacity(0.75))
+                        Text(entry.preview.isEmpty ? "(no content to preview)" : entry.preview)
+                            .font(.vsMono(10))
+                            .foregroundStyle(VColor.muted)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 12)
                 }
-                .frame(maxHeight: 150)
+                .frame(maxHeight: 160)
                 .transition(.opacity)
             }
         }
@@ -443,7 +543,9 @@ struct BlacklistRow: View {
 
     private var subtitle: String {
         if let error = entry.readError { return "unreadable · \(error)" }
-        if !entry.exists { return "not present on this build" }
+        if !entry.exists {
+            return locked ? "hidden until access is prepared" : "not present on this build"
+        }
         if entry.entryCount == 0 { return "empty · \(formattedBytes)" }
         return "\(entry.entryCount) \(entry.entryCount == 1 ? "entry" : "entries") · \(formattedBytes)"
     }

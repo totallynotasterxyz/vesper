@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import SwiftUI
+import UIKit
 
 @MainActor
 final class AccessModel: ObservableObject {
@@ -10,6 +11,7 @@ final class AccessModel: ObservableObject {
     @Published private(set) var statusLine = "Sandbox is closed. Nothing has been touched."
     @Published private(set) var logs: [String] = []
     @Published private(set) var lastError: String?
+    @Published private(set) var tokensCached = false
 
     let machine: String
     let build: String
@@ -19,6 +21,7 @@ final class AccessModel: ObservableObject {
     let profileIsStatic: Bool
 
     private static let maxLogLines = 220
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
     init() {
         let info = ProcessInfo.processInfo.operatingSystemVersion
@@ -34,6 +37,7 @@ final class AccessModel: ObservableObject {
         supported = versionOK && bridgeOK
         profileSummary = vesper_target_summary()
         profileIsStatic = vesper_profile_is_static()
+        tokensCached = vesper_tokens_cached_for_boot()
 
         vesper_set_log_handler { [weak self] line in
             DispatchQueue.main.async {
@@ -54,10 +58,12 @@ final class AccessModel: ObservableObject {
     /// Silently re-consume tokens cached for this boot so a relaunch is immediate.
     func restoreCachedIfPossible() {
         guard !isReady, !isPreparing, supported else { return }
+        tokensCached = vesper_tokens_cached_for_boot()
         if vesper_has_sandbox_access() || vesper_consume_cached_tokens() {
             isReady = true
             progress = 1
             statusLine = "Access ready — sandbox tokens restored for this boot."
+            tokensCached = vesper_tokens_cached_for_boot()
         }
     }
 
@@ -71,6 +77,7 @@ final class AccessModel: ObservableObject {
             isReady = true
             progress = 1
             statusLine = "Access ready — sandbox tokens are live."
+            tokensCached = vesper_tokens_cached_for_boot()
             return
         }
 
@@ -80,6 +87,7 @@ final class AccessModel: ObservableObject {
         logs.removeAll(keepingCapacity: true)
         statusLine = "Starting Terminus for this exact build…"
         ingest("— prepare \(machine) · iOS \(osVersion) (\(build)) —")
+        beginKeepAlive()
 
         DispatchQueue.global(qos: .userInitiated).async {
             let cached = vesper_consume_cached_tokens()
@@ -111,14 +119,62 @@ final class AccessModel: ObservableObject {
         statusLine = "Attempt counters cleared. Reboot before retrying if the device restarted mid-run."
     }
 
+    /// Log + device state for sharing diagnostics.
+    func diagnosticsText() -> String {
+        var lines: [String] = []
+        lines.append("Vesper \(AccessModel.appVersion) diagnostics")
+        lines.append("Device: \(deviceLine)")
+        lines.append("Profile: \(profileSummary) (\(profileIsStatic ? "built-in" : "KPF auto"))")
+        lines.append("Supported: \(supported ? "yes" : "no")")
+        lines.append("Access ready: \(isReady ? "yes" : "no")")
+        lines.append("Token cache: \(tokensCached ? "present for this boot" : "empty")")
+        lines.append("Status: \(statusLine)")
+        lines.append("--- log (\(logs.count) lines) ---")
+        lines.append(contentsOf: logs)
+        return lines.joined(separator: "\n")
+    }
+
+    nonisolated static var appVersion: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return "\(short) (\(build))"
+    }
+
     private func finish(success: Bool, message: String) {
+        endKeepAlive()
         isPreparing = false
         isReady = success
         lastError = success ? nil : message
         statusLine = message
+        tokensCached = vesper_tokens_cached_for_boot()
         if success { progress = 1 }
         ingest(success ? "— access ready —" : "— failed: \(message) —")
+        UINotificationFeedbackGenerator().notificationOccurred(success ? .success : .error)
     }
+
+    // MARK: - Keeping the exploit alive
+
+    /// The kernelcache download and ANE bring-up must not be interrupted by
+    /// the screen locking or the app being suspended right away.
+    private func beginKeepAlive() {
+        UIApplication.shared.isIdleTimerDisabled = true
+        guard backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Terminus") { [weak self] in
+            DispatchQueue.main.async {
+                self?.ingest("— background time expired; iOS may pause Vesper —")
+                self?.endKeepAlive()
+            }
+        }
+    }
+
+    private func endKeepAlive() {
+        UIApplication.shared.isIdleTimerDisabled = false
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
+
+    // MARK: - Log
 
     private func ingest(_ rawLine: String) {
         let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -129,7 +185,9 @@ final class AccessModel: ObservableObject {
         }
 
         let lower = line.lowercased()
-        if lower.contains("kernelcache downloading") {
+        if lower.contains("waiting") && lower.contains("settle") {
+            bump(0.06, "Waiting for the system to settle after boot…")
+        } else if lower.contains("kernelcache downloading") {
             bump(0.10, "Downloading the exact-build kernelcache from Apple…")
         } else if lower.contains("kernelcache downloaded") || lower.contains("cache hit") {
             bump(0.30, "Kernelcache ready — matching it against this device…")

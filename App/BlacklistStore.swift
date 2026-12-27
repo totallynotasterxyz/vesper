@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import SwiftUI
+import UIKit
 
 struct BlacklistEntry: Identifiable, Sendable {
     let id: String
@@ -12,7 +13,6 @@ struct BlacklistEntry: Identifiable, Sendable {
     var preview: String = ""
     var readError: String?
 }
-
 
 enum BlacklistFiles {
     static let all: [BlacklistEntry] = [
@@ -94,10 +94,7 @@ final class BlacklistStore: ObservableObject {
             let result = BlacklistStore.performClear()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.isBusy = false
-                self.banner = result.message
-                self.bannerIsError = !result.ok
-                self.refresh()
+                self.apply(result)
             }
         }
     }
@@ -107,6 +104,10 @@ final class BlacklistStore: ObservableObject {
         let existing = BlacklistFiles.all.filter { fm.fileExists(atPath: $0.path) }
         guard !existing.isEmpty else {
             return (false, "No blacklist files exist at /private/var/db/MobileIdentityData.")
+        }
+
+        guard let empty = emptyPlistData() else {
+            return (false, "Could not build the empty plist.")
         }
 
         let stamp = backupStamp()
@@ -128,18 +129,12 @@ final class BlacklistStore: ObservableObject {
                 continue
             }
 
-            guard let empty = emptyPlistData() else {
-                failed.append("\(def.name) (could not build empty plist)")
-                continue
-            }
             if let error = overwriteInPlace(path: def.path, data: empty) {
                 failed.append("\(def.name) (\(error))")
                 continue
             }
             // Verify by reading back and parsing.
-            if let verify = try? Data(contentsOf: URL(fileURLWithPath: def.path)),
-               let plist = try? PropertyListSerialization.propertyList(from: verify, options: [], format: nil),
-               let dict = plist as? NSDictionary, dict.count == 0 {
+            if verifyEmptyPlist(atPath: def.path) {
                 cleared.append(def.name)
             } else {
                 failed.append("\(def.name) (read-back did not verify)")
@@ -149,9 +144,11 @@ final class BlacklistStore: ObservableObject {
         if cleared.isEmpty {
             return (false, "Nothing was cleared. " + failed.joined(separator: "; "))
         }
-        var message = "Cleared \(cleared.count) of \(existing.count) blacklist file(s). Backup: Documents/BlacklistBackups/\(stamp)."
+        var message = "Cleared \(cleared.count) of \(existing.count) blacklist file(s). Backup saved to Documents/BlacklistBackups/\(stamp)."
         if !failed.isEmpty {
             message += " Failed: " + failed.joined(separator: "; ")
+        } else {
+            message += " If a blocked app still refuses to open, relaunch it or reboot."
         }
         return (failed.isEmpty, message)
     }
@@ -166,10 +163,7 @@ final class BlacklistStore: ObservableObject {
             let result = BlacklistStore.performRestore(from: backup)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.isBusy = false
-                self.banner = result.message
-                self.bannerIsError = !result.ok
-                self.refresh()
+                self.apply(result)
             }
         }
     }
@@ -184,11 +178,13 @@ final class BlacklistStore: ObservableObject {
             guard fm.fileExists(atPath: source.path) else { continue }
             do {
                 let data = try Data(contentsOf: source)
-                guard fm.fileExists(atPath: def.path) else {
-                    failed.append("\(def.name) (destination missing)")
+                // Never overwrite a live list with a truncated or corrupt backup.
+                guard (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) != nil else {
+                    failed.append("\(def.name) (backup is not a valid plist)")
                     continue
                 }
-                if let error = overwriteInPlace(path: def.path, data: data) {
+                // Recreate the destination if iOS (or a reset) removed it while cleared.
+                if let error = overwriteInPlace(path: def.path, data: data, createIfMissing: true) {
                     failed.append("\(def.name) (\(error))")
                 } else {
                     restored.append(def.name)
@@ -204,6 +200,47 @@ final class BlacklistStore: ObservableObject {
                 : "Restore failed: " + failed.joined(separator: "; "))
         }
         var message = "Restored \(restored.count) file(s) from \(backup.lastPathComponent)."
+        if !failed.isEmpty {
+            message += " Failed: " + failed.joined(separator: "; ")
+        }
+        return (failed.isEmpty, message)
+    }
+
+    // MARK: - Delete backups
+
+    func deleteAllBackups() {
+        guard !isBusy else { return }
+        isBusy = true
+        banner = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = BlacklistStore.performDeleteAllBackups()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.apply(result)
+            }
+        }
+    }
+
+    nonisolated static func performDeleteAllBackups() -> (ok: Bool, message: String) {
+        let fm = FileManager.default
+        let existing = listBackups()
+        guard !existing.isEmpty else {
+            return (false, "There are no backups to delete.")
+        }
+        var removed = 0
+        var failed: [String] = []
+        for backup in existing {
+            do {
+                try fm.removeItem(at: backup)
+                removed += 1
+            } catch {
+                failed.append("\(backup.lastPathComponent) (\(error.localizedDescription))")
+            }
+        }
+        if removed == 0 {
+            return (false, "No backups were deleted. " + failed.joined(separator: "; "))
+        }
+        var message = "Deleted \(removed) backup folder(s)."
         if !failed.isEmpty {
             message += " Failed: " + failed.joined(separator: "; ")
         }
@@ -246,10 +283,22 @@ final class BlacklistStore: ObservableObject {
         )
     }
 
+    nonisolated static func verifyEmptyPlist(atPath path: String) -> Bool {
+        guard let verify = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let plist = try? PropertyListSerialization.propertyList(from: verify, options: [], format: nil),
+              let dict = plist as? NSDictionary else { return false }
+        return dict.count == 0
+    }
+
     /// In-place overwrite keeps the existing inode and ownership; no temp file
-    /// is created in a directory we may not be allowed to modify.
-    nonisolated static func overwriteInPlace(path: String, data: Data) -> String? {
-        let fd = open(path, O_WRONLY | O_TRUNC)
+    /// is created in a directory we may not be allowed to modify. When the
+    /// destination was removed while the list was empty, `createIfMissing`
+    /// lets a restore put the file back in the same directory.
+    nonisolated static func overwriteInPlace(path: String, data: Data,
+                                             createIfMissing: Bool = false) -> String? {
+        var flags = O_WRONLY | O_TRUNC
+        if createIfMissing { flags |= O_CREAT }
+        let fd = open(path, flags, 0o600)
         if fd < 0 {
             return "open: \(String(cString: strerror(errno)))"
         }
@@ -277,5 +326,15 @@ final class BlacklistStore: ObservableObject {
             fsync(fd)
         }
         return failure
+    }
+
+    // MARK: - Completion
+
+    private func apply(_ result: (ok: Bool, message: String)) {
+        isBusy = false
+        banner = result.message
+        bannerIsError = !result.ok
+        refresh()
+        UINotificationFeedbackGenerator().notificationOccurred(result.ok ? .success : .error)
     }
 }

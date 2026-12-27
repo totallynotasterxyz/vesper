@@ -1,0 +1,868 @@
+import SwiftUI
+
+// MARK: - Root mods list
+
+struct ModsSheet: View {
+    @EnvironmentObject private var access: AccessModel
+    @EnvironmentObject private var misdb: MisDBStore
+    @EnvironmentObject private var prefs: PrefsStore
+    @EnvironmentObject private var launchd: LaunchdStore
+    @EnvironmentObject private var appLimit: AppLimitStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                VBackground()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        Text("Mods")
+                            .font(.system(size: 34, weight: .semibold, design: .serif))
+                            .foregroundStyle(VColor.text)
+                        Text("Tweaks that run through the sandbox escape alone — no VFS or kernel patching required. Every edit saves the original to Documents/ModBackups first.")
+                            .font(.system(size: 13))
+                            .foregroundStyle(VColor.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if !access.isReady {
+                            InsetNote(icon: "lock.fill",
+                                      tint: VColor.copper,
+                                      text: "Prepare access first. Reads show as locked and edits stay disabled until the sandbox escape is live.")
+                        }
+
+                        section("Signing & Revocation") {
+                            NavigationLink {
+                                MisDBView()
+                            } label: {
+                                ModRow(icon: "externaldrive.badge.checkmark",
+                                       title: "Mis.db bypass",
+                                       detail: "Revoke and expiry triggers in mis.db (MissedRevoke for iOS 26+).",
+                                       badge: misBadgeText, badgeTint: misBadgeTint,
+                                       locked: !access.isReady)
+                            }
+                            .buttonStyle(.plain)
+
+                            NavigationLink {
+                                AppLimitView()
+                            } label: {
+                                ModRow(icon: "square.stack.3d.up",
+                                       title: "App install limit",
+                                       detail: "Remove the free-profile validation xattr from sideloaded apps (3-app bypass).",
+                                       badge: appLimitBadgeText, badgeTint: appLimitBadgeTint,
+                                       locked: !access.isReady)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        section("SpringBoard & UI") {
+                            ForEach(PrefFiles.uiFiles) { file in
+                                NavigationLink {
+                                    PrefsFileView(fileID: file.id)
+                                } label: {
+                                    ModRow(icon: file.icon,
+                                           title: file.title,
+                                           detail: file.subtitle,
+                                           badge: prefBadge(for: file),
+                                           badgeTint: prefBadgeTint(for: file),
+                                           locked: !access.isReady)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        section("Device") {
+                            NavigationLink {
+                                PrefsFileView(fileID: PrefFiles.mobileGestalt.id)
+                            } label: {
+                                ModRow(icon: PrefFiles.mobileGestalt.icon,
+                                       title: "MobileGestalt tweaks",
+                                       detail: "Dynamic Island, Always On Display, Apple Intelligence, region and internal flags.",
+                                       badge: "Risky", badgeTint: VColor.danger,
+                                       locked: !access.isReady)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        section("System") {
+                            NavigationLink {
+                                LaunchdView()
+                            } label: {
+                                ModRow(icon: "gearshape.2",
+                                       title: "OTA & Screen Time",
+                                       detail: "Disable update daemons or Screen Time through launchd's disabled.plist.",
+                                       badge: launchdBadgeText, badgeTint: launchdBadgeTint,
+                                       locked: !access.isReady)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Text("New to Vesper? The Mods list mirrors lara-f2's file-based tweaks: Liquid Glass, MobileGestalt, hidden icons, OTA, Screen Time, 3-app bypass and unblacklist — plus Mis.db triggers for iOS 27.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(VColor.muted.opacity(0.85))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 2)
+                    }
+                    .padding(.horizontal, VMetric.gutter)
+                    .padding(.top, 12)
+                    .padding(.bottom, 40)
+                }
+                .scrollIndicators(.hidden)
+            }
+            .navigationTitle("Mods")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .font(.system(size: 15, weight: .semibold, design: .rounded))
+                        .foregroundStyle(VColor.copper)
+                        .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                }
+            }
+            .toolbarBackground(VColor.ink, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+        }
+        .preferredColorScheme(.dark)
+        .onAppear {
+            misdb.refresh()
+            prefs.refresh()
+            launchd.refresh()
+            appLimit.refresh()
+        }
+        .onChange(of: access.isReady) { _, _ in
+            misdb.refresh()
+            prefs.refresh()
+            launchd.refresh()
+            appLimit.refresh()
+        }
+    }
+
+    @ViewBuilder
+    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title.uppercased())
+                .font(.vsMono(10, weight: .semibold))
+                .tracking(1.8)
+                .foregroundStyle(VColor.muted)
+                .padding(.leading, 4)
+            VStack(spacing: 8) {
+                content()
+            }
+        }
+    }
+
+    private var misBadgeText: String {
+        if !access.isReady { return "Locked" }
+        if misdb.status.bypassInstalled { return "Active" }
+        if misdb.status.exists { return "Ready" }
+        return "Not found"
+    }
+
+    private var misBadgeTint: Color {
+        if !access.isReady { return VColor.muted }
+        if misdb.status.bypassInstalled { return VColor.signal }
+        return misdb.status.exists ? VColor.copper : VColor.muted
+    }
+
+    private var appLimitBadgeText: String {
+        if !access.isReady { return "Locked" }
+        if !appLimit.scanned { return "…" }
+        return appLimit.markedCount > 0 ? "\(appLimit.markedCount) marked" : "Clean"
+    }
+
+    private var appLimitBadgeTint: Color {
+        if !access.isReady { return VColor.muted }
+        return appLimit.markedCount > 0 ? VColor.copper : VColor.signal
+    }
+
+    private var launchdBadgeText: String {
+        if !access.isReady { return "Locked" }
+        if launchd.status.otaDisabled && launchd.status.screenTimeDisabled { return "Both off" }
+        if launchd.status.otaDisabled { return "OTA off" }
+        if launchd.status.screenTimeDisabled { return "SC off" }
+        return "Default"
+    }
+
+    private var launchdBadgeTint: Color {
+        if !access.isReady { return VColor.muted }
+        return (launchd.status.otaDisabled || launchd.status.screenTimeDisabled) ? VColor.copper : VColor.muted
+    }
+
+    private func prefBadge(for file: PrefFileDef) -> String? {
+        if !access.isReady { return "Locked" }
+        guard let state = prefs.states[file.id], state.loaded else { return nil }
+        if state.loadError != nil { return "Error" }
+        let active = state.values.values.filter { $0 }.count
+        return active > 0 ? "\(active) on" : "Default"
+    }
+
+    private func prefBadgeTint(for file: PrefFileDef) -> Color {
+        if !access.isReady { return VColor.muted }
+        guard let state = prefs.states[file.id], state.loaded else { return VColor.muted }
+        if state.loadError != nil { return VColor.danger }
+        return state.values.values.contains(true) ? VColor.copper : VColor.muted
+    }
+}
+
+struct ModRow: View {
+    let icon: String
+    let title: String
+    let detail: String
+    var badge: String? = nil
+    var badgeTint: Color = VColor.copper
+    var locked: Bool = false
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(VColor.raised)
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(locked ? VColor.muted : VColor.copper)
+            }
+            .frame(width: 36, height: 36)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .foregroundStyle(VColor.text)
+                Text(detail)
+                    .font(.system(size: 12))
+                    .foregroundStyle(VColor.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
+            }
+            Spacer(minLength: 0)
+            if let badge {
+                Text(badge)
+                    .font(.vsMono(9.5, weight: .semibold))
+                    .foregroundStyle(badgeTint)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(badgeTint.opacity(0.13)))
+                    .overlay(Capsule().strokeBorder(badgeTint.opacity(0.35), lineWidth: 1))
+            }
+            Image(systemName: "chevron.right")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(VColor.muted.opacity(0.7))
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(VColor.panel))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+        .contentShape(Rectangle())
+    }
+}
+
+struct ModBanner: View {
+    let message: String?
+    let isError: Bool
+
+    var body: some View {
+        if let message {
+            InsetNote(icon: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+                      tint: isError ? VColor.danger : VColor.signal,
+                      text: message)
+        }
+    }
+}
+
+struct ModHeaderText: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 13))
+            .foregroundStyle(VColor.muted)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+// MARK: - Preference plist editor
+
+struct PrefsFileView: View {
+    let fileID: String
+    @EnvironmentObject private var access: AccessModel
+    @EnvironmentObject private var prefs: PrefsStore
+    @State private var showApplyConfirm = false
+
+    var body: some View {
+        if let def = PrefFiles.byID[fileID] {
+            content(def)
+        } else {
+            Text("Unknown mod")
+                .foregroundStyle(VColor.muted)
+        }
+    }
+
+    @ViewBuilder
+    private func content(_ def: PrefFileDef) -> some View {
+        let st = prefs.states[fileID] ?? PrefFileState()
+        ZStack {
+            VBackground()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(def.title)
+                        .font(.system(size: 28, weight: .semibold, design: .serif))
+                        .foregroundStyle(VColor.text)
+                    ModHeaderText(text: def.subtitle)
+
+                    if !access.isReady {
+                        InsetNote(icon: "lock.fill", tint: VColor.copper,
+                                  text: "Prepare access first. This plist is hidden from the sandbox until then.")
+                    }
+                    if def.risky {
+                        InsetNote(icon: "exclamationmark.triangle.fill", tint: VColor.danger,
+                                  text: "Risky tweak. MobileGestalt drives hardware and eligibility checks. Change only what you need, reboot after applying, and use Restore original if something breaks.")
+                    }
+                    if !st.loaded {
+                        InsetNote(icon: "hourglass", tint: VColor.info, text: "Reading the plist…")
+                    }
+                    if let loadError = st.loadError {
+                        InsetNote(icon: "xmark.octagon.fill", tint: VColor.danger, text: loadError)
+                    }
+                    if st.loadError == nil && st.loaded && !st.available && def.rootKey == nil {
+                        InsetNote(icon: "doc.badge.plus", tint: VColor.info,
+                                  text: "This plist does not exist on the device yet. Applying will create it in place.")
+                    }
+
+                    ModBanner(message: st.message, isError: st.messageIsError)
+
+                    ForEach(def.groups) { group in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(group.title.uppercased())
+                                .font(.vsMono(10, weight: .semibold))
+                                .tracking(1.6)
+                                .foregroundStyle(VColor.muted)
+                                .padding(.leading, 4)
+                            VStack(spacing: 0) {
+                                ForEach(Array(group.toggles.enumerated()), id: \.element.id) { index, toggle in
+                                    PrefToggleRow(
+                                        toggle: toggle,
+                                        isOn: Binding(
+                                            get: { prefs.states[fileID]?.values[toggle.id] ?? false },
+                                            set: { prefs.setDraft(fileID: fileID, toggleID: toggle.id, enabled: $0) }
+                                        ),
+                                        disabled: !access.isReady || st.loadError != nil || st.isBusy || !st.loaded
+                                    )
+                                    if index < group.toggles.count - 1 {
+                                        Rectangle().fill(VColor.stroke).frame(height: 1)
+                                    }
+                                }
+                            }
+                            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(VColor.inset))
+                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+                        }
+                    }
+
+                    ActionButton(
+                        title: st.isBusy ? "Applying…" : "Apply changes",
+                        icon: "checkmark.seal.fill",
+                        tint: VColor.copper,
+                        enabled: access.isReady && !st.isBusy && st.loaded
+                            && st.dirty && st.loadError == nil
+                    ) {
+                        if def.risky {
+                            showApplyConfirm = true
+                        } else {
+                            prefs.apply(fileID: fileID)
+                        }
+                    }
+
+                    Button {
+                        prefs.restore(fileID: fileID)
+                    } label: {
+                        SecondaryLabel(icon: "arrow.uturn.backward", title: "Restore original")
+                    }
+                    .buttonStyle(PressStyle())
+                    .disabled(!access.isReady || st.isBusy || !(st.backupExists || st.backupWasMissing))
+                    .opacity(!access.isReady || st.isBusy || !(st.backupExists || st.backupWasMissing) ? 0.38 : 1)
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(def.path)
+                            .font(.vsMono(9.5))
+                            .foregroundStyle(VColor.muted.opacity(0.75))
+                            .textSelection(.enabled)
+                        Text("Edits overwrite the plist in place. The original is kept in Documents/ModBackups/Prefs. Reboot the device after applying.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(VColor.muted.opacity(0.85))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.top, 2)
+                }
+                .padding(.horizontal, VMetric.gutter)
+                .padding(.top, 8)
+                .padding(.bottom, 36)
+            }
+            .scrollIndicators(.hidden)
+        }
+        .navigationTitle(def.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(VColor.ink, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
+        .onAppear {
+            prefs.refresh(fileID: fileID)
+        }
+        .alert("Apply risky MobileGestalt changes?", isPresented: $showApplyConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button("Apply", role: .destructive) {
+                prefs.apply(fileID: fileID)
+            }
+        } message: {
+            Text("MobileGestalt controls hardware capabilities. A wrong combination can cause bootloops or break Face ID. Vesper saves the original plist first, and Restore original puts it back.")
+        }
+    }
+}
+
+struct PrefToggleRow: View {
+    let toggle: PrefToggleDef
+    @Binding var isOn: Bool
+    let disabled: Bool
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(toggle.title)
+                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                        .foregroundStyle(VColor.text)
+                    if toggle.risky {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(VColor.danger)
+                    }
+                }
+                Text(toggle.detail)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(VColor.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Toggle("", isOn: $isOn)
+                .labelsHidden()
+                .tint(VColor.copper)
+                .disabled(disabled)
+                .accessibilityLabel(toggle.title)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .opacity(disabled ? 0.55 : 1)
+    }
+}
+
+// MARK: - Mis.db bypass
+
+struct MisDBView: View {
+    @EnvironmentObject private var access: AccessModel
+    @EnvironmentObject private var misdb: MisDBStore
+    @State private var showInstallConfirm = false
+    @State private var showCleanConfirm = false
+    @State private var showRemoveConfirm = false
+
+    private var canEdit: Bool {
+        access.isReady && misdb.status.accessible && !misdb.isBusy
+    }
+
+    var body: some View {
+        ZStack {
+            VBackground()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Mis.db bypass")
+                        .font(.system(size: 28, weight: .semibold, design: .serif))
+                        .foregroundStyle(VColor.text)
+                    ModHeaderText(text: "Since iOS 26, revocation and expiry live in mis.db instead of the MobileIdentityData plists. Vesper installs SQLite triggers that ignore ban inserts, keep online_auth trusted and stop expired profiles from being deleted.")
+
+                    if !access.isReady {
+                        InsetNote(icon: "lock.fill", tint: VColor.copper,
+                                  text: "Prepare access first. mis.db is inside /private/var and is locked until Terminus opens the sandbox.")
+                    }
+
+                    if let error = misdb.status.error {
+                        InsetNote(icon: "xmark.octagon.fill", tint: VColor.danger, text: error)
+                    } else if misdb.status.checked && !misdb.status.exists && access.isReady {
+                        InsetNote(icon: "questionmark.folder", tint: VColor.copper,
+                                  text: "mis.db was not found at \(MisDBSQL.dbPath) on this device.")
+                    }
+
+                    ModBanner(message: misdb.banner, isError: misdb.bannerIsError)
+
+                    VStack(spacing: 9) {
+                        KeyRow(label: "DB", value: dbState, tint: misdb.status.bypassInstalled ? VColor.signal : VColor.text)
+                        KeyRow(label: "BYPASS",
+                               value: misdb.status.bypassInstalled ? "Installed (8 triggers)" : "Not installed",
+                               tint: misdb.status.bypassInstalled ? VColor.signal : VColor.copper)
+                        KeyRow(label: "SCHEMA", value: misdb.status.schemaVersion.map { "v\($0)" } ?? "—")
+                        KeyRow(label: "PROFILES", value: "\(misdb.status.profileCount) profile(s) · \(misdb.status.onlineAuthCount) auth row(s)")
+                        KeyRow(label: "REJECTED", value: "\(misdb.status.rejectedCount) rejected auth row(s)",
+                               tint: misdb.status.rejectedCount > 0 ? VColor.danger : VColor.signal)
+                        KeyRow(label: "BANNED", value: "\(misdb.status.bannedUUIDCount) UUID(s) · \(misdb.status.bannedHashCount) hash(es)",
+                               tint: (misdb.status.bannedUUIDCount + misdb.status.bannedHashCount) > 0 ? VColor.danger : VColor.signal)
+                        KeyRow(label: "TRIGGERS", value: misdb.status.triggers.isEmpty ? "None" : "\(misdb.status.triggers.count) total", tint: VColor.muted)
+                    }
+                    .panel(padding: 14)
+
+                    if !misdb.status.triggers.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("TRIGGERS IN MIS.DB")
+                                .font(.vsMono(9.5, weight: .semibold))
+                                .tracking(1.4)
+                                .foregroundStyle(VColor.muted)
+                            ForEach(misdb.status.triggers.prefix(24), id: \.self) { name in
+                                Text("· \(name)")
+                                    .font(.vsMono(10))
+                                    .foregroundStyle(MisDBSQL.managedTriggers.contains(name) ? VColor.signal : VColor.muted)
+                            }
+                            if misdb.status.triggers.count > 24 {
+                                Text("+ \(misdb.status.triggers.count - 24) more")
+                                    .font(.vsMono(10))
+                                    .foregroundStyle(VColor.muted)
+                            }
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.inset))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+                    }
+
+                    ActionButton(
+                        title: misdb.isBusy ? "Working…" : (misdb.status.bypassInstalled ? "Reinstall bypass triggers" : "Install bypass triggers"),
+                        icon: "lock.open.fill",
+                        tint: VColor.copper,
+                        enabled: canEdit
+                    ) {
+                        showInstallConfirm = true
+                    }
+
+                    ActionButton(
+                        title: "Clear rejections & reinstall",
+                        icon: "trash.fill",
+                        tint: VColor.danger,
+                        enabled: canEdit
+                    ) {
+                        showCleanConfirm = true
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            misdb.backupNow()
+                        } label: {
+                            SecondaryLabel(icon: "square.and.arrow.down", title: "Backup now")
+                        }
+                        .buttonStyle(PressStyle())
+                        .disabled(!canEdit)
+                        .opacity(canEdit ? 1 : 0.38)
+
+                        Menu {
+                            ForEach(misdb.backups) { backup in
+                                Button("Restore \(backup.name) · \(backup.label)") {
+                                    misdb.restore(from: backup.url)
+                                }
+                            }
+                        } label: {
+                            SecondaryLabel(icon: "clock.arrow.circlepath", title: "Restore",
+                                           badge: misdb.backups.isEmpty ? nil : "\(misdb.backups.count)")
+                        }
+                        .frame(maxWidth: .infinity)
+                        .disabled(!canEdit || misdb.backups.isEmpty)
+                        .opacity(!canEdit || misdb.backups.isEmpty ? 0.38 : 1)
+                    }
+
+                    Button {
+                        showRemoveConfirm = true
+                    } label: {
+                        SecondaryLabel(icon: "xmark.circle", title: "Remove bypass triggers")
+                    }
+                    .buttonStyle(PressStyle())
+                    .frame(maxWidth: .infinity)
+                    .disabled(!canEdit || !misdb.status.bypassInstalled)
+                    .opacity(!canEdit || !misdb.status.bypassInstalled ? 0.38 : 1)
+
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("NOTES")
+                            .font(.vsMono(9.5, weight: .semibold))
+                            .tracking(1.4)
+                            .foregroundStyle(VColor.muted)
+                        ModHeaderText(text: "• Installing or clearing always backs up mis.db first with SQLite's online backup API; older copies stay under Documents/ModBackups/MisDB.")
+                        ModHeaderText(text: "• For an already expired certificate, set the date back before installing or launching the app, then restore the date. The triggers stop iOS from deleting those profiles later.")
+                        ModHeaderText(text: "• This does not bypass OCSP blacklists. Pair it with Remove Blacklist on the main screen. Enterprise certs are not auto-trusted.")
+                        ModHeaderText(text: "• Trigger set adapted from khanhduytran0's MissedRevoke (iOS 26+), with the guarded online_auth delete trigger from LiveSimBooter's notes so profile replacement does not hit a foreign key error.")
+                        Text(MisDBSQL.dbPath)
+                            .font(.vsMono(9.5))
+                            .foregroundStyle(VColor.muted.opacity(0.75))
+                            .textSelection(.enabled)
+                    }
+                    .padding(.top, 2)
+                }
+                .padding(.horizontal, VMetric.gutter)
+                .padding(.top, 8)
+                .padding(.bottom, 36)
+            }
+            .scrollIndicators(.hidden)
+        }
+        .navigationTitle("Mis.db bypass")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(VColor.ink, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
+        .onAppear { misdb.refresh() }
+        .onChange(of: access.isReady) { _, _ in misdb.refresh() }
+        .alert("Install mis.db bypass?", isPresented: $showInstallConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button("Install", role: .destructive) {
+                misdb.installBypass(cleanRejections: false)
+            }
+        } message: {
+            Text("Vesper backs up mis.db first, then creates (or replaces) 8 SQLite triggers. Existing profiles and ban rows are not deleted.")
+        }
+        .alert("Clear existing rejections?", isPresented: $showCleanConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button("Clear & install", role: .destructive) {
+                misdb.installBypass(cleanRejections: true)
+            }
+        } message: {
+            Text("Vesper backs up mis.db first, then removes banned UUID/hash rows and rejected online_auth rows, resets the auth timers, and installs the 8 bypass triggers.")
+        }
+        .alert("Remove bypass triggers?", isPresented: $showRemoveConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button("Remove", role: .destructive) {
+                misdb.removeBypass()
+            }
+        } message: {
+            Text("Drops the 8 Vesper triggers. Existing profiles, bans and auth rows are untouched; the latest backup stays in Documents.")
+        }
+    }
+
+    private var dbState: String {
+        if !access.isReady && !misdb.status.accessible { return "Locked" }
+        if !misdb.status.exists { return "Not found" }
+        if misdb.status.error != nil { return "Error" }
+        return "Found · readable"
+    }
+}
+
+// MARK: - OTA & Screen Time
+
+struct LaunchdView: View {
+    @EnvironmentObject private var access: AccessModel
+    @EnvironmentObject private var launchd: LaunchdStore
+    @State private var showScreenTimeConfirm = false
+
+    private var canEdit: Bool { access.isReady && !launchd.isBusy }
+
+    var body: some View {
+        ZStack {
+            VBackground()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("OTA & Screen Time")
+                        .font(.system(size: 28, weight: .semibold, design: .serif))
+                        .foregroundStyle(VColor.text)
+                    ModHeaderText(text: "Adds daemon labels to launchd's disabled.plist. launchd reads the list at boot, so a reboot is required for either switch to take effect.")
+
+                    if !access.isReady {
+                        InsetNote(icon: "lock.fill", tint: VColor.copper,
+                                  text: "Prepare access first. launchd's disabled.plist is outside the sandbox until then.")
+                    }
+                    if let error = launchd.status.error {
+                        InsetNote(icon: "xmark.octagon.fill", tint: VColor.danger, text: error)
+                    }
+
+                    ModBanner(message: launchd.banner, isError: launchd.bannerIsError)
+
+                    VStack(spacing: 9) {
+                        KeyRow(label: "OTA", value: launchd.status.otaDisabled ? "Disabled" : "Enabled",
+                               tint: launchd.status.otaDisabled ? VColor.copper : VColor.signal)
+                        KeyRow(label: "SCREEN TIME", value: launchd.status.screenTimeDisabled ? "Disabled" : "Enabled",
+                               tint: launchd.status.screenTimeDisabled ? VColor.copper : VColor.signal)
+                        KeyRow(label: "PREFS", value: launchd.status.screenTimePrefsExists ? "ScreenTimeAgent.plist present" : "ScreenTimeAgent.plist absent",
+                               tint: VColor.muted)
+                        KeyRow(label: "BACKUP", value: launchd.status.backupExists ? "disabled.plist saved" : "Not saved yet",
+                               tint: launchd.status.backupExists ? VColor.signal : VColor.muted)
+                    }
+                    .panel(padding: 14)
+
+                    ActionButton(
+                        title: launchd.status.otaDisabled ? "Re-enable OTA updates" : "Disable OTA updates",
+                        icon: launchd.status.otaDisabled ? "arrow.clockwise" : "arrow.down.circle.fill",
+                        tint: launchd.status.otaDisabled ? VColor.signal : VColor.copper,
+                        enabled: canEdit
+                    ) {
+                        launchd.setOTA(!launchd.status.otaDisabled)
+                    }
+
+                    ActionButton(
+                        title: launchd.status.screenTimeDisabled ? "Re-enable Screen Time" : "Disable Screen Time",
+                        icon: launchd.status.screenTimeDisabled ? "arrow.clockwise" : "hourglass.badge.minus",
+                        tint: launchd.status.screenTimeDisabled ? VColor.signal : VColor.copper,
+                        enabled: canEdit
+                    ) {
+                        if launchd.status.screenTimeDisabled {
+                            launchd.setScreenTime(false)
+                        } else {
+                            showScreenTimeConfirm = true
+                        }
+                    }
+
+                    Button {
+                        launchd.restoreDisabledBackup()
+                    } label: {
+                        SecondaryLabel(icon: "arrow.uturn.backward", title: "Restore original disabled.plist")
+                    }
+                    .buttonStyle(PressStyle())
+                    .frame(maxWidth: .infinity)
+                    .disabled(!canEdit || !launchd.status.backupExists)
+                    .opacity(!canEdit || !launchd.status.backupExists ? 0.38 : 1)
+
+                    VStack(alignment: .leading, spacing: 7) {
+                        ModHeaderText(text: "OTA disables com.apple.mobile.softwareupdated, com.apple.OTATaskingAgent, com.apple.softwareupdateservicesd and com.apple.mobile.NRDUpdated.")
+                        ModHeaderText(text: "Screen Time disables com.apple.ScreenTimeAgent and com.apple.UsageTrackingAgent, and moves ScreenTimeAgent.plist aside to .bak. Re-enabling restores the plist and removes the labels.")
+                        Text(LaunchdOps.disabledPath)
+                            .font(.vsMono(9.5))
+                            .foregroundStyle(VColor.muted.opacity(0.75))
+                            .textSelection(.enabled)
+                        Text("Original plist saved to Documents/ModBackups/Launchd.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(VColor.muted.opacity(0.85))
+                    }
+                    .padding(.top, 2)
+                }
+                .padding(.horizontal, VMetric.gutter)
+                .padding(.top, 8)
+                .padding(.bottom, 36)
+            }
+            .scrollIndicators(.hidden)
+        }
+        .navigationTitle("OTA & Screen Time")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(VColor.ink, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
+        .onAppear { launchd.refresh() }
+        .onChange(of: access.isReady) { _, _ in launchd.refresh() }
+        .alert("Disable Screen Time?", isPresented: $showScreenTimeConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button("Disable", role: .destructive) {
+                launchd.setScreenTime(true)
+            }
+        } message: {
+            Text("Vesper disables the ScreenTimeAgent and UsageTrackingAgent launchd labels and removes com.apple.ScreenTimeAgent.plist after saving it as .bak. Reboot to apply.")
+        }
+    }
+}
+
+// MARK: - App install limit (3-app bypass)
+
+struct AppLimitView: View {
+    @EnvironmentObject private var access: AccessModel
+    @EnvironmentObject private var appLimit: AppLimitStore
+    @State private var showBypassConfirm = false
+
+    var body: some View {
+        ZStack {
+            VBackground()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("App install limit")
+                        .font(.system(size: 28, weight: .semibold, design: .serif))
+                        .foregroundStyle(VColor.text)
+                    ModHeaderText(text: "Sideloaded apps signed with a free profile get the extended attribute com.apple.installd.validatedByFreeProfile. iOS counts those apps against the 3-app limit. Removing the attribute is lara's 3-App Bypass, done here through the sandbox escape.")
+
+                    if !access.isReady {
+                        InsetNote(icon: "lock.fill", tint: VColor.copper,
+                                  text: "Prepare access first. Installed app bundles are hidden from the sandbox until then.")
+                    }
+
+                    ModBanner(message: appLimit.banner, isError: appLimit.bannerIsError)
+
+                    VStack(spacing: 9) {
+                        KeyRow(label: "SIDELOADED", value: appLimit.scanned ? "\(appLimit.apps.count) app(s) with a profile" : "Scanning…")
+                        KeyRow(label: "MARKED", value: "\(appLimit.markedCount) app(s) count against the limit",
+                               tint: appLimit.markedCount > 0 ? VColor.copper : VColor.signal)
+                    }
+                    .panel(padding: 14)
+
+                    if !appLimit.apps.isEmpty {
+                        VStack(spacing: 0) {
+                            ForEach(Array(appLimit.apps.enumerated()), id: \.element.id) { index, app in
+                                HStack(alignment: .center, spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(app.name)
+                                            .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                            .foregroundStyle(VColor.text)
+                                        Text(app.bundleID)
+                                            .font(.vsMono(10.5))
+                                            .foregroundStyle(VColor.muted)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 0)
+                                    Text(app.error != nil ? "Error"
+                                         : (app.hasValidationXattr ? "Marked" : "Clean"))
+                                        .font(.vsMono(9.5, weight: .semibold))
+                                        .foregroundStyle(app.error != nil ? VColor.danger
+                                                         : (app.hasValidationXattr ? VColor.copper : VColor.signal))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 4)
+                                        .background(Capsule().fill((app.error != nil ? VColor.danger
+                                                                    : (app.hasValidationXattr ? VColor.copper : VColor.signal)).opacity(0.13)))
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 11)
+                                if index < appLimit.apps.count - 1 {
+                                    Rectangle().fill(VColor.stroke).frame(height: 1)
+                                }
+                            }
+                        }
+                        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(VColor.inset))
+                        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+                    } else if appLimit.scanned && access.isReady {
+                        InsetNote(icon: "info.circle", tint: VColor.info,
+                                  text: "No sideloaded app bundles with an embedded.mobileprovision were found.")
+                    }
+
+                    ActionButton(
+                        title: appLimit.isBusy ? "Working…" : "Remove marker from all apps",
+                        icon: "wand.and.stars",
+                        tint: VColor.copper,
+                        enabled: access.isReady && appLimit.scanned && !appLimit.isBusy && appLimit.markedCount > 0
+                    ) {
+                        showBypassConfirm = true
+                    }
+
+                    Button {
+                        appLimit.refresh()
+                    } label: {
+                        SecondaryLabel(icon: "arrow.clockwise", title: "Rescan apps")
+                    }
+                    .buttonStyle(PressStyle())
+                    .frame(maxWidth: .infinity)
+                    .disabled(!access.isReady || appLimit.isBusy)
+                    .opacity(!access.isReady || appLimit.isBusy ? 0.38 : 1)
+
+                    ModHeaderText(text: "Reinstalling or refreshing an app can add the marker back, so rescan and run this again after a refresh. No app files are modified.")
+                        .padding(.top, 2)
+                }
+                .padding(.horizontal, VMetric.gutter)
+                .padding(.top, 8)
+                .padding(.bottom, 36)
+            }
+            .scrollIndicators(.hidden)
+        }
+        .navigationTitle("App install limit")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(VColor.ink, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
+        .onAppear {
+            if access.isReady { appLimit.refresh() }
+        }
+        .onChange(of: access.isReady) { _, ready in
+            if ready { appLimit.refresh() }
+        }
+        .alert("Remove validation marker?", isPresented: $showBypassConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button("Remove", role: .destructive) {
+                appLimit.bypassAll()
+            }
+        } message: {
+            Text("Removes com.apple.installd.validatedByFreeProfile from \(appLimit.markedCount) sideloaded app bundle(s). App contents are not changed and the marker is re-added on reinstall or refresh.")
+        }
+    }
+}

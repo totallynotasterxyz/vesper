@@ -5,7 +5,12 @@ import UIKit
 struct ContentView: View {
     @EnvironmentObject private var access: AccessModel
     @EnvironmentObject private var blacklist: BlacklistStore
+    @EnvironmentObject private var misdb: MisDBStore
+    @EnvironmentObject private var prefs: PrefsStore
+    @EnvironmentObject private var launchd: LaunchdStore
+    @EnvironmentObject private var appLimit: AppLimitStore
     @State private var showClearConfirm = false
+    @State private var showMods = false
     @State private var showDeleteBackupsConfirm = false
     @State private var showPrepareConfirm = false
     @State private var showLog = false
@@ -21,6 +26,7 @@ struct ContentView: View {
                     header
                     accessPanel
                     offsetsPanel
+                    modsPanel
                     blacklistPanel
                     footer
                 }
@@ -34,11 +40,15 @@ struct ContentView: View {
         .onAppear {
             access.restoreCachedIfPossible()
             blacklist.refresh()
+            refreshModStates()
         }
         .onChange(of: access.isReady) { _, ready in
-            // The sandbox hides MobileIdentityData until access is live, so
-            // re-read the three lists the moment it opens.
-            if ready { blacklist.refresh() }
+            // The sandbox hides MobileIdentityData and /private/var until
+            // access is live, so re-read lists and mod state the moment it opens.
+            if ready {
+                blacklist.refresh()
+                refreshModStates()
+            }
         }
         .alert("Run Terminus?", isPresented: $showPrepareConfirm) {
             Button("Run Terminus", role: .destructive) {
@@ -77,6 +87,30 @@ struct ContentView: View {
                 .environmentObject(access)
                 .environmentObject(blacklist)
         }
+        .sheet(isPresented: $showMods, onDismiss: refreshModStates) {
+            ModsSheet()
+                .environmentObject(access)
+                .environmentObject(misdb)
+                .environmentObject(prefs)
+                .environmentObject(launchd)
+                .environmentObject(appLimit)
+        }
+    }
+
+    private func refreshModStates() {
+        misdb.refresh()
+        prefs.refresh()
+        launchd.refresh()
+        if access.isReady { appLimit.refresh() }
+    }
+
+    private var modsActiveCount: Int {
+        var count = 0
+        if misdb.status.bypassInstalled { count += 1 }
+        count += prefs.states.values.filter { $0.loaded && $0.values.values.contains(true) }.count
+        if launchd.status.otaDisabled { count += 1 }
+        if launchd.status.screenTimeDisabled { count += 1 }
+        return count
     }
 
     // MARK: - Header
@@ -319,6 +353,54 @@ struct ContentView: View {
     private var profileTagTint: Color {
         if !access.supported { return VColor.danger }
         return access.profileIsStatic ? VColor.info : VColor.copper
+    }
+
+    // MARK: - Mods
+
+    private var modsPanel: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Mods & tweaks")
+                    .font(.system(size: 22, weight: .semibold, design: .serif))
+                    .foregroundStyle(VColor.text)
+                Spacer()
+                TagPill(text: modsActiveCount > 0 ? "\(modsActiveCount) active" : "Ready",
+                        tint: modsActiveCount > 0 ? VColor.signal : VColor.muted)
+            }
+
+            Text("Mis.db revoke and expiry bypass, Liquid Glass, MobileGestalt, hidden icons, OTA, Screen Time and the 3-app limit — all through the sandbox escape, with the original copied to Documents/ModBackups first.")
+                .font(.system(size: 13))
+                .foregroundStyle(VColor.muted)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 6) {
+                miniTag("Mis.db")
+                miniTag("Liquid Glass")
+                miniTag("Gestalt")
+                miniTag("3-app")
+            }
+
+            ActionButton(
+                title: "Open Mods",
+                icon: "slider.horizontal.3",
+                tint: VColor.copper,
+                enabled: true
+            ) {
+                showMods = true
+            }
+        }
+        .panel()
+    }
+
+    private func miniTag(_ text: String) -> some View {
+        Text(text)
+            .font(.vsMono(9.5, weight: .medium))
+            .foregroundStyle(VColor.muted)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Capsule().fill(VColor.inset))
+            .overlay(Capsule().strokeBorder(VColor.stroke, lineWidth: 1))
+            .lineLimit(1)
     }
 
     // MARK: - Blacklist

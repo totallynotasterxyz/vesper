@@ -17,7 +17,7 @@ settings:
     CODE_SIGN_IDENTITY: ""
     CLANG_ENABLE_MODULES: YES
     CLANG_ENABLE_OBJC_ARC: YES
-    OTHER_LDFLAGS: '$(inherited) -lcompression -lz'
+    OTHER_LDFLAGS: '$(inherited) -lcompression -lz -lsqlite3'
     HEADER_SEARCH_PATHS: '$(inherited) $(SRCROOT)/App $(SRCROOT)/Vendor/Terminus/krw $(SRCROOT)/Vendor/Terminus/kaslr $(SRCROOT)/Vendor/Terminus/kpf $(SRCROOT)/Vendor/Terminus/libgrabkernel2/include $(SRCROOT)/Vendor/Terminus/partial/include'
 
 targets:
@@ -41,8 +41,8 @@ targets:
         INFOPLIST_FILE: App/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         SWIFT_OBJC_BRIDGING_HEADER: App/BridgingHeader.h
-        MARKETING_VERSION: 1.2.0
-        CURRENT_PROJECT_VERSION: 3
+        MARKETING_VERSION: 1.3.0
+        CURRENT_PROJECT_VERSION: 4
         SWIFT_STRICT_CONCURRENCY: minimal
         SUPPORTS_MACCATALYST: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

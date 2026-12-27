@@ -1,10 +1,17 @@
 # Vesper
 
-A small iOS 27 toolbox for **Terminus** (ANE kernel R/W) with one job done properly: **Remove Blacklist**.
+A compact iOS 27 customization toolbox built on **Terminus** (ANE kernel R/W): remove the revocation blacklist, bypass the iOS 26+ `mis.db` expiry/revocation rules, and unlock the file-based tweaks from lara-f2 in one app.
 
 - **Prepare Access** — asks for confirmation first, keeps the screen awake and takes a short background-task assertion while it works, then downloads the exact-build kernelcache (if there is no static profile), derives the ANE geometry with the in-tree KPF patchfinder, resolves the KASLR slide, runs the Terminus ANE primitive, and consumes sandbox extensions for `/` and `/private/var`. Tokens are cached per boot: relaunching the app restores access instantly without re-running the exploit.
 - **Remove Blacklist** — lists the three `MobileIdentityData` revocation plists (`Rejections.plist`, `AuthListBannedUpps.plist`, `AuthListBannedCdHashes.plist`), shows entry counts, file paths and plist previews (refreshing automatically as soon as access opens). Clearing writes a verified copy of each original into a unique `Documents/BlacklistBackups/<timestamp>/` folder, overwrites the live list in place with an empty XML plist, and verifies the read-back. If the overwrite or verification fails, the original bytes are rolled back immediately and the failure is reported. Backups show their file count in the Backups menu, restore validates the plist and recreates a missing destination, and all backups can be deleted. Clearing is disabled until sandbox access is live.
-- **Device checks** — a read-only Checks sheet verifies the support gate, interrupted-run counter, a live sandbox write test, the boot token cache, readability/emptiness of the three lists, backups, free storage for the kernelcache and the last recorded run.
+- **Mods sheet** — a scrollable hub of on-device tweaks that only need the sandbox escape (`/` and `/private/var`), each with a verified first-time backup in `Documents/ModBackups`:
+  - **Mis.db bypass** — installs/removes SQLite triggers in `/private/var/MobileDevice/ProvisioningProfiles/mis.db` that ignore ban inserts, keep `online_auth` rows trusted, block expiry and profile deletion, and auto-trust non-enterprise teams. Can also clear existing banned UUID/hash rows and rejected `online_auth` rows. Backups use SQLite's online backup API (safe on a live WAL database), restores verify `quick_check`, and the guarded delete trigger from LiveSimBooter's notes avoids the foreign-key failure on profile replacement. Notes cover the remaining time-rollback requirement for already-expired certs and the OCSP blacklist limitation.
+  - **App install limit (3-app bypass)** — scans sideloaded bundles under `/private/var/containers/Bundle/Application` and removes `com.apple.installd.validatedByFreeProfile` from every marked app.
+  - **Liquid Glass & Global Preferences** — Solarium fallback, disable Liquid Glass, specular motion, outer refraction, build-check ignore, Lock Screen clock and Dock glass, hidden icons (`SBIconVisibility`), status bar build number, RTL, keyboard flick, Metal HUD and diagnostics flags.
+  - **SpringBoard / Pasteboard / App Store / Notes / BackBoard** — hidden UI and debug switches from the same preference files lara writes.
+  - **MobileGestalt** — Dynamic Island, Always On Display/vibrancy, Charge Limit, Boot Chime, Liquid Glass LPM, Camera Control, Action Button, Crash Detection, PWM, Tap to Wake, Security Research Device UI, region restrictions, Apple Intelligence, iPadOS apps, Apple Pencil, Stage Manager, internal flags — with a risk confirmation, binary plist validation, deep-copy edits and a one-tap restore.
+  - **OTA & Screen Time** — toggles launchd's `disabled.plist` labels for OTA daemons and for Screen Time (saving/restoring `ScreenTimeAgent.plist` to `.bak`), with a restore-original button.
+- **Device checks** — a read-only Checks sheet verifies the support gate, interrupted-run counter, a live sandbox write test, the boot token cache, readability/emptiness of the three lists, blacklist and mod backups, mis.db bypass state, free storage for the kernelcache and the last recorded run.
 - **Persistent state** — the last status line is saved to `Documents/terminus_status.txt` (visible in Files) and shown after a relaunch, and an interrupted-run lockout is surfaced at launch instead of only after tapping Prepare.
 - **Diagnostics** — the log drawer shows live Terminus output, and **Copy log** puts the device/build/profile/attempt state plus every log line on the clipboard for bug reports.
 - **Settings are automatic** — the device (`hw.machine`), build (`kern.osversion`), offset profile and per-boot token cache are detected on launch. Builds without a built-in row get their geometry derived on-device from the downloaded kernelcache; there are no offsets to enter by hand.
@@ -24,7 +31,9 @@ On-device, `Vesper.app` must be compiled with the arm64e ABI and the entitlement
 ## Safety
 
 - The exploit touches kernel memory and can panic the device. After two interrupted runs in a row, Vesper disables itself; reboot, wait for the counter to be reset with **Reset attempts**, then retry.
-- Backups stay in the app container. Clearing the blacklist is reversible from the app as long as the container is not deleted.
+- Backups stay in the app container. Clearing the blacklist and every mod edit is reversible from the app as long as the container is not deleted.
+- MobileGestalt changes are the riskiest part of Vesper: wrong combinations can bootloop or break Face ID. Vesper refuses empty/zero-byte plists, validates the binary output, writes in place, and keeps the original for restore.
+- `mis.db` is backed up before every install/clear/restore. The bypass does not bypass OCSP blacklists, does not auto-trust enterprise certificates, and already-expired certs still need the system date set back to install or launch them (per MissedRevoke's notes).
 - Blacklist files are identified by path; if a future iOS build moves them, the UI shows "not present on this build" rather than guessing.
 
 ## Credits and licenses
@@ -35,6 +44,8 @@ This project is **GPL-3.0** (`LICENSE`). It vendors and adapts work from:
 - **FilzaJailed27** by 34306 (GPL-3.0) — Terminus bring-up bridge structure, panic/failure attempt gating, launch-time token cache.
 - **L1ght** by jaycetheog081-ux (AGPL-3.0) — packaging of the vendored Terminus tree (`VENDORED.md`).
 - **libgrabkernel2** by Alfie CG (MIT) and **partial** by Dhinak G (MIT) — kernelcache download and partial ZIP reads.
-- **lara-f2** (AGPL-3.0) and **lara** by rooootdev — the Remove Blacklist workflow this app reimplements with backups, verification and restore.
+- **lara-f2** (AGPL-3.0) and **lara** by rooootdev — the Remove Blacklist workflow and the file formats/keys for the Liquid Glass, MobileGestalt, hidden icons, 3-app bypass, OTA, Screen Time and preference tweaks; Vesper reimplements them in its own code with backups, verification and restore.
+- **MissedRevoke** by khanhduytran0 (gist `e3ae92673a1acfe85ce5a50b59d28361`) — the mis.db SQL trigger approach for iOS 26+ revoke/expiry bypass.
+- **LiveSimBooter** by khanhduytran0 — the guarded `online_auth` delete trigger that keeps profile replacement from failing a foreign-key check.
 
 See `Vendor/Terminus/VENDORED.md`, `Vendor/Terminus/LICENSE.txt`, `Vendor/Terminus/partial/LICENSE` and `Vendor/Terminus/libgrabkernel2/LICENSE` for the full upstream notices.

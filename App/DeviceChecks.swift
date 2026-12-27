@@ -159,7 +159,56 @@ enum DeviceChecks {
                 status: .info))
         }
 
-        // 7. Free storage for the kernelcache download
+        // 7. Mis.db revocation / expiry state and Mod backups
+        let mis = MisDBSQL.status()
+        if !access.isReady && !mis.accessible {
+            items.append(CheckItem(
+                id: "misdb",
+                title: "Mis.db bypass",
+                detail: "Locked — prepare access to inspect /private/var/MobileDevice/ProvisioningProfiles/mis.db.",
+                status: .info))
+        } else if let error = mis.error {
+            items.append(CheckItem(
+                id: "misdb",
+                title: "Mis.db bypass",
+                detail: "mis.db could not be read: \(error)",
+                status: .fail))
+        } else if !mis.exists {
+            items.append(CheckItem(
+                id: "misdb",
+                title: "Mis.db bypass",
+                detail: "mis.db was not found at \(MisDBSQL.dbPath) on this build.",
+                status: .warn))
+        } else if mis.bypassInstalled {
+            items.append(CheckItem(
+                id: "misdb",
+                title: "Mis.db bypass",
+                detail: "\(mis.managedTriggerCount) triggers installed · \(mis.profileCount) profile(s), \(mis.onlineAuthCount) auth row(s), \(mis.rejectedCount) rejected, \(mis.bannedUUIDCount + mis.bannedHashCount) banned.",
+                status: .pass))
+        } else {
+            items.append(CheckItem(
+                id: "misdb",
+                title: "Mis.db bypass",
+                detail: "mis.db readable (schema \(mis.schemaVersion ?? "?"), \(mis.profileCount) profile(s), \(mis.rejectedCount) rejected). Bypass triggers are not installed.",
+                status: .warn))
+        }
+
+        let modBackups = (try? FileManager.default.contentsOfDirectory(atPath: FileTools.backupsRoot().path)) ?? []
+        if modBackups.isEmpty {
+            items.append(CheckItem(
+                id: "modbackups",
+                title: "Mod backups",
+                detail: "No mod backups yet — every mod saves the original plist or database to Documents/ModBackups before its first edit.",
+                status: .info))
+        } else {
+            items.append(CheckItem(
+                id: "modbackups",
+                title: "Mod backups",
+                detail: "\(modBackups.count) mod backup folder(s) in Documents/ModBackups: \(modBackups.sorted().joined(separator: ", ")).",
+                status: .pass))
+        }
+
+        // 8. Free storage for the kernelcache download
         var freeBytes: Int64 = 0
         if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first,
            let values = try? caches.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),

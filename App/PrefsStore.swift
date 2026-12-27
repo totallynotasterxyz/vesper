@@ -1,0 +1,680 @@
+import Foundation
+import UIKit
+
+enum PrefValue: Sendable {
+    case bool(Bool)
+    case int(Int)
+    case intArray([Int])
+    case strings([String: String])
+}
+
+struct PrefToggleDef: Identifiable, Sendable {
+    let id: String
+    let title: String
+    let detail: String
+    let keys: [String]
+    let on: PrefValue
+    let risky: Bool
+
+    init(title: String, detail: String, keys: [String], on: PrefValue, risky: Bool = false) {
+        self.id = keys.joined(separator: "+")
+        self.title = title
+        self.detail = detail
+        self.keys = keys
+        self.on = on
+        self.risky = risky
+    }
+}
+
+struct PrefGroupDef: Identifiable, Sendable {
+    let id: String
+    let title: String
+    let toggles: [PrefToggleDef]
+}
+
+struct PrefFileDef: Identifiable, Sendable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let icon: String
+    let path: String
+    let rootKey: String?
+    let risky: Bool
+    let groups: [PrefGroupDef]
+
+    var allToggles: [PrefToggleDef] { groups.flatMap(\.toggles) }
+}
+
+enum PrefFiles {
+    static let globalTitle = "Global Preferences"
+    static let springBoardTitle = "SpringBoard"
+    static let gestaltTitle = "MobileGestalt"
+
+    private static let managed = "/private/var/Managed Preferences/mobile/"
+
+    private static func boolToggle(_ key: String, _ title: String, _ detail: String,
+                                   risky: Bool = false) -> PrefToggleDef {
+        PrefToggleDef(title: title, detail: detail, keys: [key], on: .bool(true), risky: risky)
+    }
+
+    private static func boolOffToggle(_ key: String, _ title: String, _ detail: String,
+                                      risky: Bool = false) -> PrefToggleDef {
+        PrefToggleDef(title: title, detail: detail, keys: [key], on: .bool(false), risky: risky)
+    }
+
+    private static func intToggle(_ keys: [String], _ title: String, _ detail: String,
+                                  risky: Bool = false) -> PrefToggleDef {
+        PrefToggleDef(title: title, detail: detail, keys: keys, on: .int(1), risky: risky)
+    }
+
+    static let global = PrefFileDef(
+        id: "global",
+        title: "Liquid Glass & Global UI",
+        subtitle: "SpringBoard and system-wide preferences. Reboot to apply.",
+        icon: "square.on.square.intersection.dashed",
+        path: managed + ".GlobalPreferences.plist",
+        rootKey: nil,
+        risky: false,
+        groups: [
+            PrefGroupDef(id: "liquid-glass", title: "Liquid Glass", toggles: [
+                boolToggle("SolariumForceFallback", "Enable Solarium fallback",
+                           "Gives Liquid Glass elements a gray background instead."),
+                boolToggle("com.apple.SwiftUI.DisableSolarium", "Disable Liquid Glass",
+                           "Returns to the iOS 18 look. Control Center and some sheets show visual bugs."),
+                boolToggle("SBDisableSpecularEverywhereUsingLSSAssertion", "Disable specular motion",
+                           "Turns off the moving highlight on Liquid Glass controls."),
+                boolToggle("SolariumDisableOuterRefraction", "Disable outer refraction",
+                           "Stops the glass edge refraction effect."),
+                boolToggle("com.apple.SwiftUI.IgnoreSolariumLinkedOnCheck", "Ignore app build check",
+                           "Lets apps built before iOS 26 keep the Liquid Glass appearance."),
+                boolToggle("SBDisallowGlassTime", "Disable glass on Lock Screen clock",
+                           "Uses a plain clock instead of Liquid Glass."),
+                boolToggle("SBDisableGlassDock", "Disable glass on Dock",
+                           "Uses an opaque Dock background."),
+                boolOffToggle("SolariumAllowHDR", "Disable Solarium HDR",
+                              "Turns off HDR highlights in Liquid Glass elements.")
+            ]),
+            PrefGroupDef(id: "home", title: "Home Screen", toggles: [
+                boolToggle("SBIconVisibility", "Show hidden icons",
+                           "Shows hidden apps on the Home Screen. If nothing changes, reboot the device.")
+            ]),
+            PrefGroupDef(id: "status", title: "Status Bar & Input", toggles: [
+                boolToggle("UIStatusBarShowBuildVersion", "Show build version",
+                           "Displays the iOS build number in the status bar."),
+                boolToggle("NSForceRightToLeftWritingDirection", "Force RTL layout",
+                           "Forces a right-to-left system layout."),
+                boolToggle("GesturesEnabled", "Keyboard character flick",
+                           "Enables the keyboard character flick gesture."),
+                boolToggle("MetalForceHudEnabled", "Metal HUD",
+                           "Shows Metal performance HUD in graphics apps.")
+            ]),
+            PrefGroupDef(id: "diagnostics", title: "Diagnostics", toggles: [
+                boolToggle("iMessageDiagnosticsEnabled", "iMessage diagnostics", "Adds Messages diagnostic logging."),
+                boolToggle("IDSDiagnosticsEnabled", "IDS diagnostics", "Adds iMessage service diagnostic logging."),
+                boolToggle("VCDiagnosticsEnabled", "FaceTime diagnostics", "Adds FaceTime diagnostic logging."),
+                boolToggle("AccessoryDeveloperEnabled", "Accessory developer mode", "Shows accessory developer options.")
+            ])
+        ]
+    )
+
+    static let springBoard = PrefFileDef(
+        id: "springboard",
+        title: "SpringBoard",
+        subtitle: "SpringBoard-only switches kept in com.apple.springboard.plist.",
+        icon: "house",
+        path: managed + "com.apple.springboard.plist",
+        rootKey: nil,
+        risky: false,
+        groups: [
+            PrefGroupDef(id: "springboard", title: "SpringBoard", toggles: [
+                boolToggle("SBSuppressDynamicIslandCompletely", "Hide Dynamic Island",
+                           "Suppresses the Dynamic Island cutout completely."),
+                boolToggle("SBShowAuthenticationEngineeringUI", "Authentication debug line",
+                           "Shows the Face ID / Touch ID engineering UI."),
+                boolToggle("SBNeverBreadcrumb", "Disable Breadcrumbs",
+                           "Removes the back-to-app breadcrumb button."),
+                boolToggle("SBDontLockAfterCrash", "Don't lock after respring",
+                           "Skips the passcode screen after a crash or respring."),
+                boolToggle("SBHideLowPowerAlerts", "Disable low battery alerts",
+                           "Hides the Low Power Mode alerts."),
+                boolToggle("SBAlwaysShowSystemApertureInSnapshots", "Dynamic Island in screenshots",
+                           "Always includes the Dynamic Island in screenshots.")
+            ])
+        ]
+    )
+
+    static let pasteboard = PrefFileDef(
+        id: "pasteboard",
+        title: "Pasteboard",
+        subtitle: "Paste sounds and notification behaviour.",
+        icon: "doc.on.clipboard",
+        path: managed + "com.apple.Pasteboard.plist",
+        rootKey: nil,
+        risky: false,
+        groups: [
+            PrefGroupDef(id: "pasteboard", title: "Pasteboard", toggles: [
+                boolToggle("PlaySoundOnPaste", "Play sound on paste", "Plays a sound when text is pasted."),
+                boolToggle("AnnounceAllPastes", "System paste notifications",
+                           "Shows the system paste notification for every paste.")
+            ])
+        ]
+    )
+
+    static let appStore = PrefFileDef(
+        id: "appstore",
+        title: "App Store",
+        subtitle: "Hidden App Store debug switches.",
+        icon: "bag",
+        path: managed + "com.apple.AppStore.plist",
+        rootKey: nil,
+        risky: false,
+        groups: [
+            PrefGroupDef(id: "appstore", title: "Debug", toggles: [
+                boolToggle("debugGestureEnabled", "App Store debug gesture",
+                           "Enables the App Store debug gesture menu.")
+            ])
+        ]
+    )
+
+    static let notes = PrefFileDef(
+        id: "notes",
+        title: "Notes",
+        subtitle: "Hidden Notes debug switches.",
+        icon: "note.text",
+        path: managed + "com.apple.mobilenotes.plist",
+        rootKey: nil,
+        risky: false,
+        groups: [
+            PrefGroupDef(id: "notes", title: "Debug", toggles: [
+                boolToggle("DebugModeEnabled", "Notes debug mode", "Enables the Notes debug menu.")
+            ])
+        ]
+    )
+
+    static let backboardd = PrefFileDef(
+        id: "backboardd",
+        title: "BackBoard",
+        subtitle: "Touch and input debugging.",
+        icon: "hand.point.up.left",
+        path: managed + "com.apple.backboardd.plist",
+        rootKey: nil,
+        risky: false,
+        groups: [
+            PrefGroupDef(id: "backboardd", title: "Debug", toggles: [
+                boolToggle("BKDigitizerVisualizeTouches", "Show touches",
+                           "Draws a marker wherever the screen is touched.")
+            ])
+        ]
+    )
+
+    static let mobileGestalt = PrefFileDef(
+        id: "gestalt",
+        title: "MobileGestalt",
+        subtitle: "Device capabilities stored in the MobileGestalt cache. Risky: back up before applying and reboot after.",
+        icon: "iphone.gen3",
+        path: "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
+        rootKey: "CacheExtra",
+        risky: true,
+        groups: [
+            PrefGroupDef(id: "device", title: "Device Features", toggles: [
+                intToggle(["YlEtTtHlNesRBMal1CqRaA"], "Dynamic Island",
+                          "Enables Dynamic Island on devices that hide it."),
+                intToggle(["j8/Omm6s1lsmTDFsXjsBfA", "2OOJf1VhaM7NxfRok3HbWQ"], "Always On Display",
+                          "Enables Always On Display capability."),
+                intToggle(["ykpu7qyhqFweVMKtxNylWA"], "AOD Vibrancy", "Enables AOD vibrancy."),
+                intToggle(["37NVydb//GP/GrhuTN+exg"], "Charge Limit", "Enables the 80% charge limit feature."),
+                intToggle(["QHxt+hGLaBPbQJbXiUJX3w"], "Boot Chime", "Plays the startup chime."),
+                intToggle(["SAGvsp6O6kAQ4fEfDJpC4Q"], "Liquid Glass LPM", "Enables the Liquid Glass Low Power Mode effect."),
+                intToggle(["CwvKxM2cEogD3p+HYgaW0Q", "oOV1jhJbdV3AddkcCg0AEA"], "Camera Control",
+                          "Enables Camera Control capability."),
+                intToggle(["cT44WE1EohiwRzhsZ8xEsw"], "Action Button", "Enables the Action Button."),
+                intToggle(["HCzWusHQwZDea6nNhaKndw"], "Crash Detection", "Enables crash detection."),
+                intToggle(["6IejgN+1Fmu5/QrZFOIeNw"], "Pulse Width Modulation", "Enables PWM dimming."),
+                intToggle(["yZf3GTRMGTuwSV/lD7Cagw"], "Tap to Wake", "Enables tap-to-wake on home-button devices.")
+            ]),
+            PrefGroupDef(id: "eligibility", title: "Eligibility", toggles: [
+                intToggle(["XYlJKKkj2hztRP1NWWnhlw"], "Security Research Device UI",
+                          "Shows the Security Research Device UI."),
+                PrefToggleDef(title: "Disable region restrictions",
+                              detail: "Reports the device region as US / LL/A so region-gated features unlock.",
+                              keys: ["h63QSdBCiT/z0WU6rdQv6Q", "zHeENZu+wbg7PUprwNwBWg"],
+                              on: .strings(["h63QSdBCiT/z0WU6rdQv6Q": "US",
+                                            "zHeENZu+wbg7PUprwNwBWg": "LL/A"])),
+                intToggle(["A62OafQ85EJAiiqKn4agtg"], "Apple Intelligence",
+                          "Enables Apple Intelligence eligibility."),
+                PrefToggleDef(title: "Allow installing iPadOS apps",
+                              detail: "Lets an iPhone install iPadOS apps.",
+                              keys: ["9MZ5AdH43csAUajl/dU+IQ"], on: .intArray([1, 2])),
+                intToggle(["yhHcB0iH0d1XzPO/CFd3ow"], "Apple Pencil settings",
+                          "Shows Apple Pencil settings."),
+                intToggle(["qeaj75wk3HF4DwQ8qbIi7g"], "Stage Manager",
+                          "Enables Stage Manager on iPad.")
+            ]),
+            PrefGroupDef(id: "internal", title: "Internal", toggles: [
+                intToggle(["LBJfwOEzExRxzlAnSuI7eg"], "Internal storage", "Shows internal storage settings."),
+                intToggle(["EqrsVvjcYDdxHBiQmGhAWw"], "Metal HUD in all apps",
+                          "Force-enables the Metal HUD in every app.")
+            ])
+        ]
+    )
+
+    static let all: [PrefFileDef] = [
+        global, springBoard, pasteboard, appStore, notes, backboardd, mobileGestalt
+    ]
+
+    static let byID: [String: PrefFileDef] = Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0) })
+
+    /// Files shown together in the SpringBoard & UI section of the Mods list.
+    static let uiFiles: [PrefFileDef] = [global, springBoard, pasteboard, appStore, notes, backboardd]
+}
+
+// MARK: - Plist operations
+
+enum PrefsOps {
+    static func deepMutableCopy(_ value: Any) -> Any {
+        if let dict = value as? NSDictionary {
+            let out = NSMutableDictionary(capacity: dict.count)
+            for (key, item) in dict {
+                out[key] = deepMutableCopy(item)
+            }
+            return out
+        }
+        if let array = value as? NSArray {
+            let out = NSMutableArray(capacity: array.count)
+            for item in array {
+                out.add(deepMutableCopy(item))
+            }
+            return out
+        }
+        if let data = value as? NSData {
+            return NSMutableData(data: data as Data)
+        }
+        return value
+    }
+
+    static func root(from container: NSMutableDictionary, rootKey: String?) -> NSMutableDictionary? {
+        guard let rootKey else { return container }
+        return container[rootKey] as? NSMutableDictionary
+    }
+
+    static func isOn(_ toggle: PrefToggleDef, in dict: NSDictionary) -> Bool {
+        switch toggle.on {
+        case .bool(let expected):
+            guard let key = toggle.keys.first, let number = dict[key] as? NSNumber else { return false }
+            // boolValue also accepts 1 from a plist stored as an integer.
+            return number.boolValue == expected
+        case .int(let expected):
+            guard let key = toggle.keys.first, let number = dict[key] as? NSNumber else { return false }
+            return number.intValue == expected
+        case .intArray(let expected):
+            guard let key = toggle.keys.first, let array = dict[key] as? [Int] else { return false }
+            return array == expected
+        case .strings(let expected):
+            return toggle.keys.allSatisfy { key in
+                (dict[key] as? String) == expected[key]
+            }
+        }
+    }
+
+    static func apply(_ toggle: PrefToggleDef, on: Bool, to dict: NSMutableDictionary) {
+        guard on else {
+            for key in toggle.keys {
+                dict.removeObject(forKey: key)
+            }
+            return
+        }
+        switch toggle.on {
+        case .bool(let value):
+            for key in toggle.keys { dict[key] = value }
+        case .int(let value):
+            for key in toggle.keys { dict[key] = value }
+        case .intArray(let value):
+            for key in toggle.keys { dict[key] = value }
+        case .strings(let values):
+            for (key, value) in values { dict[key] = value }
+        }
+    }
+
+    static func readValues(for def: PrefFileDef, container: NSMutableDictionary) -> [String: Bool] {
+        let root = root(from: container, rootKey: def.rootKey)
+        var values: [String: Bool] = [:]
+        for toggle in def.allToggles {
+            values[toggle.id] = root.map { isOn(toggle, in: $0) } ?? false
+        }
+        return values
+    }
+}
+
+// MARK: - Store
+
+struct PrefFileState: Equatable {
+    var loaded = false
+    var available = false
+    var values: [String: Bool] = [:]
+    var changed: Set<String> = []
+    var backupExists = false
+    var backupWasMissing = false
+    var isBusy = false
+    var message: String?
+    var messageIsError = false
+    var loadError: String?
+
+    var dirty: Bool { !changed.isEmpty }
+}
+
+@MainActor
+final class PrefsStore: ObservableObject {
+    @Published private(set) var states: [String: PrefFileState] = [:]
+    private var containers: [String: NSMutableDictionary] = [:]
+
+    private nonisolated static func backupDirectory() -> URL {
+        FileTools.backupFolder(for: "Prefs")
+    }
+
+    private nonisolated static func backupURL(for def: PrefFileDef) -> URL {
+        backupDirectory().appendingPathComponent("\(def.id).plist")
+    }
+
+    private nonisolated static func missingMarkerURL(for def: PrefFileDef) -> URL {
+        backupDirectory().appendingPathComponent("\(def.id).missing")
+    }
+
+    private nonisolated static func loadOne(_ def: PrefFileDef) -> (state: PrefFileState, container: NSMutableDictionary?) {
+        var st = PrefFileState()
+        st.loaded = true
+        let fm = FileManager.default
+        let exists = fm.fileExists(atPath: def.path)
+        st.available = exists
+        st.backupExists = fm.fileExists(atPath: backupURL(for: def).path)
+        st.backupWasMissing = fm.fileExists(atPath: missingMarkerURL(for: def).path)
+
+        let container: NSMutableDictionary
+        if exists {
+            guard let plist = FileTools.readMutablePlist(def.path) else {
+                st.loadError = "Could not parse the plist at \(def.path)."
+                return (st, nil)
+            }
+            container = plist.dict
+        } else {
+            container = NSMutableDictionary()
+        }
+
+        if def.rootKey != nil && PrefsOps.root(from: container, rootKey: def.rootKey) == nil {
+            st.loadError = "The plist has no \(def.rootKey ?? "root") dictionary; refusing to edit it."
+            return (st, nil)
+        }
+        st.values = PrefsOps.readValues(for: def, container: container)
+        return (st, container)
+    }
+
+    func refresh() {
+        let defs = PrefFiles.all
+        DispatchQueue.global(qos: .userInitiated).async {
+            var loaded: [String: (PrefFileState, NSMutableDictionary?)] = [:]
+            for def in defs {
+                let result = PrefsStore.loadOne(def)
+                loaded[def.id] = (result.state, result.container)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                for (id, item) in loaded {
+                    self.states[id] = item.0
+                    if let container = item.1 {
+                        self.containers[id] = container
+                    } else {
+                        self.containers.removeValue(forKey: id)
+                    }
+                }
+            }
+        }
+    }
+
+    func refresh(fileID: String) {
+        guard let def = PrefFiles.byID[fileID] else { return }
+        let existingMessage = states[fileID]?.message
+        let existingMessageIsError = states[fileID]?.messageIsError ?? false
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = PrefsStore.loadOne(def)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                var state = result.state
+                // Keep a completion banner visible while reloading the same screen.
+                if state.message == nil {
+                    state.message = existingMessage
+                    state.messageIsError = existingMessageIsError
+                }
+                self.states[fileID] = state
+                if let container = result.container {
+                    self.containers[fileID] = container
+                } else {
+                    self.containers.removeValue(forKey: fileID)
+                }
+            }
+        }
+    }
+
+    func setDraft(fileID: String, toggleID: String, enabled: Bool) {
+        guard let def = PrefFiles.byID[fileID],
+              let toggle = def.allToggles.first(where: { $0.id == toggleID }),
+              var state = states[fileID], state.loaded else { return }
+        let original: Bool
+        if let container = containers[fileID],
+           let root = PrefsOps.root(from: container, rootKey: def.rootKey) {
+            original = PrefsOps.isOn(toggle, in: root)
+        } else {
+            original = false
+        }
+        state.values[toggleID] = enabled
+        if enabled == original {
+            state.changed.remove(toggleID)
+        } else {
+            state.changed.insert(toggleID)
+        }
+        state.message = nil
+        states[fileID] = state
+    }
+
+    func apply(fileID: String) {
+        guard let def = PrefFiles.byID[fileID],
+              var state = states[fileID],
+              state.loaded, !state.isBusy, state.dirty,
+              let container = containers[fileID] else { return }
+
+        guard let working = PrefsOps.deepMutableCopy(container) as? NSMutableDictionary else {
+            state.message = "Could not copy the plist in memory."
+            state.messageIsError = true
+            states[fileID] = state
+            return
+        }
+        guard let root = PrefsOps.root(from: working, rootKey: def.rootKey) else {
+            state.message = "The \(def.rootKey ?? "root") dictionary is missing; refusing to edit."
+            state.messageIsError = true
+            states[fileID] = state
+            return
+        }
+
+        for toggle in def.allToggles where state.changed.contains(toggle.id) {
+            PrefsOps.apply(toggle, on: state.values[toggle.id] ?? false, to: root)
+        }
+
+        if def.rootKey != nil && root.count == 0 {
+            state.message = "Refusing to write an empty \(def.rootKey ?? "root") dictionary."
+            state.messageIsError = true
+            states[fileID] = state
+            return
+        }
+
+        let newData: Data
+        switch FileTools.serializeBinaryPlist(working) {
+        case .success(let data):
+            newData = data
+        case .failure(let error):
+            state.message = error
+            state.messageIsError = true
+            states[fileID] = state
+            return
+        }
+
+        state.isBusy = true
+        state.message = nil
+        states[fileID] = state
+
+        let target = def.path
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fm = FileManager.default
+            let liveData = fm.fileExists(atPath: target) ? FileTools.readData(target) : nil
+            if fm.fileExists(atPath: target) && (liveData?.isEmpty ?? true) {
+                DispatchQueue.main.async { [weak self] in
+                    self?.finishApply(fileID: fileID, def: def, working: nil,
+                                      ok: false, message: "\(target) is 0 bytes; refusing to overwrite it.")
+                }
+                return
+            }
+
+            if let error = FileTools.ensureDirectory(PrefsStore.backupDirectory()) {
+                DispatchQueue.main.async { [weak self] in
+                    self?.finishApply(fileID: fileID, def: def, working: nil,
+                                      ok: false, message: "Could not create the backup folder: \(error)")
+                }
+                return
+            }
+
+            let backupURL = PrefsStore.backupURL(for: def)
+            let markerURL = PrefsStore.missingMarkerURL(for: def)
+            let hasBackup = fm.fileExists(atPath: backupURL.path) || fm.fileExists(atPath: markerURL.path)
+            if !hasBackup {
+                if let liveData {
+                    let error = FileTools.overwriteInPlace(path: backupURL.path, data: liveData,
+                                                           createIfMissing: true, mode: 0o600)
+                    if error != nil || FileTools.readData(backupURL.path) != liveData {
+                        try? fm.removeItem(atPath: backupURL.path)
+                        let reason = error ?? "read-back mismatch"
+                        DispatchQueue.main.async { [weak self] in
+                            self?.finishApply(fileID: fileID, def: def, working: nil,
+                                              ok: false, message: "Could not save the original plist (\(reason)); nothing was changed.")
+                        }
+                        return
+                    }
+                } else {
+                    _ = FileTools.overwriteInPlace(path: markerURL.path, data: Data("created by Vesper".utf8),
+                                                   createIfMissing: true, mode: 0o600)
+                }
+            }
+
+            if let error = FileTools.overwriteInPlace(path: target, data: newData,
+                                                      createIfMissing: true, mode: 0o644) {
+                let rolledBack = PrefsStore.rollback(target: target, original: liveData)
+                let note = rolledBack ? " Original restored." : ""
+                DispatchQueue.main.async { [weak self] in
+                    self?.finishApply(fileID: fileID, def: def, working: nil,
+                                      ok: false, message: "Write failed: \(error).\(note)")
+                }
+                return
+            }
+
+            guard FileTools.readData(target) == newData else {
+                let rolledBack = PrefsStore.rollback(target: target, original: liveData)
+                let note = rolledBack ? " Original restored." : " RESTORE FROM BACKUP."
+                DispatchQueue.main.async { [weak self] in
+                    self?.finishApply(fileID: fileID, def: def, working: nil,
+                                      ok: false, message: "Read-back did not match.\(note)")
+                }
+                return
+            }
+
+            DispatchQueue.main.async { [weak self] in
+                self?.finishApply(fileID: fileID, def: def, working: working,
+                                  ok: true, message: "Applied. Reboot the device to load the new preferences.")
+            }
+        }
+    }
+
+    private nonisolated static func rollback(target: String, original: Data?) -> Bool {
+        if let original {
+            return FileTools.overwriteInPlace(path: target, data: original) == nil
+        }
+        try? FileManager.default.removeItem(atPath: target)
+        return !FileManager.default.fileExists(atPath: target)
+    }
+
+    private func finishApply(fileID: String, def: PrefFileDef, working: NSMutableDictionary?,
+                             ok: Bool, message: String) {
+        guard var state = states[fileID] else { return }
+        state.isBusy = false
+        state.message = message
+        state.messageIsError = !ok
+        if ok, let working {
+            containers[fileID] = working
+            state.values = PrefsOps.readValues(for: def, container: working)
+            state.changed.removeAll()
+            state.available = true
+            state.backupExists = FileManager.default.fileExists(atPath: PrefsStore.backupURL(for: def).path)
+            state.backupWasMissing = FileManager.default.fileExists(atPath: PrefsStore.missingMarkerURL(for: def).path)
+        }
+        states[fileID] = state
+        UINotificationFeedbackGenerator().notificationOccurred(ok ? .success : .error)
+    }
+
+    func restore(fileID: String) {
+        guard let def = PrefFiles.byID[fileID],
+              var state = states[fileID], !state.isBusy else { return }
+        state.isBusy = true
+        state.message = nil
+        states[fileID] = state
+
+        let target = def.path
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fm = FileManager.default
+            let backupURL = PrefsStore.backupURL(for: def)
+            let markerURL = PrefsStore.missingMarkerURL(for: def)
+            var ok = false
+            var message = ""
+
+            if fm.fileExists(atPath: markerURL.path) {
+                if fm.fileExists(atPath: target) {
+                    do {
+                        try fm.removeItem(atPath: target)
+                        ok = true
+                        message = "Removed \(target) because it did not exist before Vesper created it."
+                    } catch {
+                        message = "Could not remove the created file: \(error.localizedDescription)"
+                    }
+                } else {
+                    ok = true
+                    message = "The file is already absent (it did not exist before Vesper)."
+                }
+            } else if fm.fileExists(atPath: backupURL.path) {
+                if let backupData = FileTools.readData(backupURL.path) {
+                    if let error = FileTools.overwriteInPlace(path: target, data: backupData,
+                                                              createIfMissing: true, mode: 0o644) {
+                        message = "Restore failed: \(error)"
+                    } else if FileTools.readData(target) != backupData {
+                        message = "Restore read-back did not verify."
+                    } else {
+                        ok = true
+                        message = "Restored the original \(target) from Vesper's backup."
+                    }
+                } else {
+                    message = "The backup file could not be read."
+                }
+            } else {
+                message = "There is no original backup for this file yet."
+            }
+
+            let reloaded = PrefsStore.loadOne(def)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                var newState = reloaded.state
+                newState.message = message
+                newState.messageIsError = !ok
+                self.states[fileID] = newState
+                if let container = reloaded.container {
+                    self.containers[fileID] = container
+                } else {
+                    self.containers.removeValue(forKey: fileID)
+                }
+                UINotificationFeedbackGenerator().notificationOccurred(ok ? .success : .error)
+            }
+        }
+    }
+}

@@ -347,42 +347,10 @@ final class BlacklistStore: ObservableObject {
         return dict.count == 0
     }
 
-    /// In-place overwrite keeps the existing inode and ownership; no temp file
-    /// is created in a directory we may not be allowed to modify. When the
-    /// destination was removed while the list was empty, `createIfMissing`
-    /// lets a restore put the file back in the same directory.
     nonisolated static func overwriteInPlace(path: String, data: Data,
                                              createIfMissing: Bool = false) -> String? {
-        var flags = O_WRONLY | O_TRUNC
-        if createIfMissing { flags |= O_CREAT }
-        let fd = open(path, flags, 0o600)
-        if fd < 0 {
-            return "open: \(String(cString: strerror(errno)))"
-        }
-        defer { close(fd) }
-
-        var failure: String?
-        data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            var offset = 0
-            while offset < raw.count {
-                let written = write(fd, base.advanced(by: offset), raw.count - offset)
-                if written < 0 {
-                    if errno == EINTR { continue }
-                    failure = "write: \(String(cString: strerror(errno)))"
-                    break
-                }
-                if written == 0 {
-                    failure = "write: short write"
-                    break
-                }
-                offset += written
-            }
-        }
-        if failure == nil {
-            fsync(fd)
-        }
-        return failure
+        FileTools.overwriteInPlace(path: path, data: data,
+                                   createIfMissing: createIfMissing, mode: 0o600)
     }
 
     // MARK: - Completion

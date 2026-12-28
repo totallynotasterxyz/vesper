@@ -103,8 +103,15 @@ enum PrefFiles {
                            "Displays the iOS build number in the status bar."),
                 boolToggle("NSForceRightToLeftWritingDirection", "Force RTL layout",
                            "Forces a right-to-left system layout."),
+                boolToggle("NSForceLeftToRightWritingDirection", "Force LTR layout",
+                           "Forces a left-to-right system layout."),
                 boolToggle("GesturesEnabled", "Keyboard character flick",
                            "Enables the keyboard character flick gesture."),
+                boolToggle("SBDisableClockIconSecondsHand", "Hide Clock seconds hand",
+                           "Hides the seconds hand on the Clock app icon."),
+                boolToggle("SBHardwareButtonHintDropletsAlwaysVisibleInSnapshots",
+                           "Hardware button hints in snapshots",
+                           "Keeps the hardware-button hint droplets visible in snapshots."),
                 boolToggle("MetalForceHudEnabled", "Metal HUD",
                            "Shows Metal performance HUD in graphics apps.")
             ]),
@@ -138,7 +145,16 @@ enum PrefFiles {
                 boolToggle("SBHideLowPowerAlerts", "Disable low battery alerts",
                            "Hides the Low Power Mode alerts."),
                 boolToggle("SBAlwaysShowSystemApertureInSnapshots", "Dynamic Island in screenshots",
-                           "Always includes the Dynamic Island in screenshots.")
+                           "Always includes the Dynamic Island in screenshots."),
+                boolToggle("SBShowSupervisionTextOnLockScreen", "Supervision text on Lock Screen",
+                           "Shows \"Supervised\" text on the Lock Screen when supervision is active."),
+                boolToggle("SBDontDimOrLockOnAC", "Don't dim or lock on power",
+                           "Skips auto-dim and auto-lock while connected to power."),
+                boolToggle("SBHideACPower", "Hide AC power indicator",
+                           "Hides the charging indicator in the status bar."),
+                boolToggle("SBExtendedDisplayOverrideSupportForAirPlayAndDontFileRadars",
+                           "Extended display support",
+                           "Allows extended-display mode with AirPlay and skips related radars.")
             ])
         ]
     )
@@ -202,7 +218,41 @@ enum PrefFiles {
         groups: [
             PrefGroupDef(id: "backboardd", title: "Debug", toggles: [
                 boolToggle("BKDigitizerVisualizeTouches", "Show touches",
-                           "Draws a marker wherever the screen is touched.")
+                           "Draws a marker wherever the screen is touched."),
+                boolToggle("BKHideAppleLogoOnLaunch", "Hide Apple logo on boot",
+                           "Hides the Apple logo while booting.")
+            ])
+        ]
+    )
+
+    static let coreMotion = PrefFileDef(
+        id: "coremotion",
+        title: "CoreMotion",
+        subtitle: "Wake-gesture feedback switch in com.apple.CoreMotion.plist.",
+        icon: "gyroscope",
+        path: managed + "com.apple.CoreMotion.plist",
+        rootKey: nil,
+        risky: false,
+        groups: [
+            PrefGroupDef(id: "coremotion", title: "Wake Gesture", toggles: [
+                boolToggle("EnableWakeGestureHaptic", "Wake-gesture haptic",
+                           "Plays a haptic tap when the wake gesture is recognized.")
+            ])
+        ]
+    )
+
+    static let sharingd = PrefFileDef(
+        id: "sharingd",
+        title: "AirDrop & Sharing",
+        subtitle: "Sharing behaviour switches in com.apple.sharingd.plist.",
+        icon: "square.and.arrow.up",
+        path: managed + "com.apple.sharingd.plist",
+        rootKey: nil,
+        risky: false,
+        groups: [
+            PrefGroupDef(id: "sharingd", title: "AirDrop", toggles: [
+                boolToggle("OverrideTimeLimitEveryoneMode", "Everyone mode time limit override",
+                           "Removes the 10-minute time limit for AirDrop's Everyone mode.")
             ])
         ]
     )
@@ -248,10 +298,15 @@ enum PrefFiles {
                 intToggle(["yhHcB0iH0d1XzPO/CFd3ow"], "Apple Pencil settings",
                           "Shows Apple Pencil settings."),
                 intToggle(["qeaj75wk3HF4DwQ8qbIi7g"], "Stage Manager",
-                          "Enables Stage Manager on iPad.")
+                          "Enables Stage Manager on iPad."),
+                PrefToggleDef(title: "Disable wallpaper parallax",
+                              detail: "Sets UIParallaxCapability to 0 so the Home Screen wallpaper stops shifting with motion.",
+                              keys: ["UIParallaxCapability"], on: .int(0))
             ]),
             PrefGroupDef(id: "internal", title: "Internal", toggles: [
                 intToggle(["LBJfwOEzExRxzlAnSuI7eg"], "Internal storage", "Shows internal storage settings."),
+                intToggle(["Oji6HRoPi7rH7HPdWVakuw"], "Internal settings bundle",
+                          "Shows the internal Settings bundle."),
                 intToggle(["EqrsVvjcYDdxHBiQmGhAWw"], "Metal HUD in all apps",
                           "Force-enables the Metal HUD in every app.")
             ])
@@ -259,13 +314,13 @@ enum PrefFiles {
     )
 
     static let all: [PrefFileDef] = [
-        global, springBoard, pasteboard, appStore, notes, backboardd, mobileGestalt
+        global, springBoard, pasteboard, appStore, notes, backboardd, coreMotion, sharingd, mobileGestalt
     ]
 
     static let byID: [String: PrefFileDef] = Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0) })
 
     /// Files shown together in the SpringBoard & UI section of the Mods list.
-    static let uiFiles: [PrefFileDef] = [global, springBoard, pasteboard, appStore, notes, backboardd]
+    static let uiFiles: [PrefFileDef] = [global, springBoard, pasteboard, appStore, notes, backboardd, coreMotion, sharingd]
 }
 
 // MARK: - Plist operations

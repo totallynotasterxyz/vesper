@@ -12,6 +12,8 @@ struct ModsSheet: View {
     @EnvironmentObject private var cardOverwrite: CardOverwriteStore
     @EnvironmentObject private var varClean: VarCleanStore
     @EnvironmentObject private var systemTweaks: SystemTweaksStore
+    @EnvironmentObject private var daemonManager: DaemonManagerStore
+    @EnvironmentObject private var cacheCleaner: CacheCleanerStore
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -135,6 +137,28 @@ struct ModsSheet: View {
                             .buttonStyle(.plain)
 
                             NavigationLink {
+                                DaemonManagerView()
+                            } label: {
+                                ModRow(icon: "list.bullet.rectangle.portrait",
+                                       title: "Daemon Manager",
+                                       detail: "Disable curated launchd service groups in disabled.plist, from Software Updates to Siri and Thermal Monitor.",
+                                       badge: daemonBadgeText, badgeTint: daemonBadgeTint,
+                                       locked: !access.isReady)
+                            }
+                            .buttonStyle(.plain)
+
+                            NavigationLink {
+                                CacheCleanerView()
+                            } label: {
+                                ModRow(icon: "internaldrive",
+                                       title: "Cache Cleaner",
+                                       detail: "Clear third-party app Library/Caches folders and delete .ips/.crash logs after backing nothing up — deletion is confirmed first.",
+                                       badge: cacheBadgeText, badgeTint: cacheBadgeTint,
+                                       locked: !access.isReady)
+                            }
+                            .buttonStyle(.plain)
+
+                            NavigationLink {
                                 VarCleanView()
                             } label: {
                                 ModRow(icon: "sparkles",
@@ -146,7 +170,7 @@ struct ModsSheet: View {
                             .buttonStyle(.plain)
                         }
 
-                        Text("New to Vesper? The Mods list mirrors lara-f2's file-based tweaks: Liquid Glass, MobileGestalt, hidden icons, OTA, Screen Time, 3-app bypass, unblacklist, Passcode Theme, Card Overwrite, Supervision, Watch Pairing, Lock Screen Duration and VarClean — plus Mis.db triggers for iOS 27.")
+                        Text("New to Vesper? The Mods list mirrors lara-f2's file-based tweaks: Liquid Glass, MobileGestalt, hidden icons, OTA, Screen Time, 3-app bypass, unblacklist, Passcode Theme, Card Overwrite, Supervision, Watch Pairing, Lock Screen Duration, Daemon Manager, Cache Cleaner and VarClean — plus Mis.db triggers for iOS 27.")
                             .font(.system(size: 12))
                             .foregroundStyle(VColor.muted.opacity(0.85))
                             .fixedSize(horizontal: false, vertical: true)
@@ -180,6 +204,8 @@ struct ModsSheet: View {
             if access.isReady { passcodeTheme.refresh() }
             if access.isReady { cardOverwrite.refresh() }
             systemTweaks.refresh()
+            if access.isReady { daemonManager.refresh() }
+            cacheCleaner.refresh()
             varClean.refresh()
         }
         .onChange(of: access.isReady) { _, _ in
@@ -190,8 +216,34 @@ struct ModsSheet: View {
             if access.isReady { passcodeTheme.refresh() }
             if access.isReady { cardOverwrite.refresh() }
             systemTweaks.refresh()
+            if access.isReady { daemonManager.refresh() }
+            cacheCleaner.refresh()
             varClean.refresh()
         }
+    }
+
+    private var cacheBadgeText: String? {
+        if !access.isReady { return "Locked" }
+        if !cacheCleaner.scanned { return "…" }
+        let total = cacheCleaner.totalBytes
+        if total <= 0 { return "Empty" }
+        return CacheCleanerStore.sizeText(total)
+    }
+
+    private var cacheBadgeTint: Color {
+        if !access.isReady { return VColor.muted }
+        return cacheCleaner.totalBytes > 0 ? VColor.copper : VColor.muted
+    }
+
+    private var daemonBadgeText: String {
+        if !access.isReady { return "Locked" }
+        let count = daemonManager.disabledGroupCount
+        return count > 0 ? "\(count) off" : "Default"
+    }
+
+    private var daemonBadgeTint: Color {
+        if !access.isReady { return VColor.muted }
+        return daemonManager.disabledGroupCount > 0 ? VColor.copper : VColor.muted
     }
 
     private var passcodeBadgeText: String {

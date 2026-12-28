@@ -191,10 +191,11 @@ enum SupervisionOps {
             return st
         }
         st.exists = true
-        guard let (dict, _) = read() else {
+        guard let loaded = read() else {
             st.error = "CloudConfigurationDetails.plist could not be parsed."
             return st
         }
+        let dict = loaded.dict
         st.supervised = (dict["IsSupervised"] as? Bool) == true
         st.organization = dict["OrganizationName"] as? String ?? ""
         return st
@@ -204,9 +205,11 @@ enum SupervisionOps {
         guard vesper_has_sandbox_access() else {
             return (false, "Prepare access first.")
         }
-        guard let (dict, format) = read() else {
+        guard let loaded = read() else {
             return (false, "Could not read CloudConfigurationDetails.plist.")
         }
+        let dict = loaded.dict
+        let format = loaded.format
         let supervised = (dict["IsSupervised"] as? Bool) == true
         let org = dict["OrganizationName"] as? String ?? ""
         if supervised && org != organization {

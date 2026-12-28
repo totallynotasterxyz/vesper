@@ -13,6 +13,8 @@ struct ContentView: View {
     @EnvironmentObject private var cardOverwrite: CardOverwriteStore
     @EnvironmentObject private var varClean: VarCleanStore
     @EnvironmentObject private var systemTweaks: SystemTweaksStore
+    @EnvironmentObject private var daemonManager: DaemonManagerStore
+    @EnvironmentObject private var cacheCleaner: CacheCleanerStore
     @State private var showClearConfirm = false
     @State private var showMods = false
     @State private var showDeleteBackupsConfirm = false
@@ -102,6 +104,8 @@ struct ContentView: View {
                 .environmentObject(cardOverwrite)
                 .environmentObject(varClean)
                 .environmentObject(systemTweaks)
+                .environmentObject(daemonManager)
+                .environmentObject(cacheCleaner)
         }
     }
 

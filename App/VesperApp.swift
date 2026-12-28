@@ -12,6 +12,8 @@ struct VesperApp: App {
     @StateObject private var cardOverwrite = CardOverwriteStore()
     @StateObject private var varClean = VarCleanStore()
     @StateObject private var systemTweaks = SystemTweaksStore()
+    @StateObject private var daemonManager = DaemonManagerStore()
+    @StateObject private var cacheCleaner = CacheCleanerStore()
 
     var body: some Scene {
         WindowGroup {
@@ -26,6 +28,8 @@ struct VesperApp: App {
                 .environmentObject(cardOverwrite)
                 .environmentObject(varClean)
                 .environmentObject(systemTweaks)
+                .environmentObject(daemonManager)
+                .environmentObject(cacheCleaner)
         }
     }
 }

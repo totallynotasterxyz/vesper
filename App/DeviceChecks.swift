@@ -15,7 +15,7 @@ struct CheckItem: Identifiable, Sendable {
 /// lists. Shown in the Checks sheet and safe to run at any time.
 enum DeviceChecks {
     @MainActor
-    static func run(access: AccessModel, misStatus: MisDBStatus? = nil) -> [CheckItem] {
+    static func run(access: AccessModel, misStatus: MisDBStatus? = nil, misStatuses: [MisDBStatus]? = nil) -> [CheckItem] {
         access.refreshAttemptState()
         var items: [CheckItem] = []
 
@@ -148,7 +148,7 @@ enum DeviceChecks {
                 items.append(CheckItem(
                     id: "lists",
                     title: "MobileIdentityData lists",
-                    detail: "None of the three files exist under /private/var/db/MobileIdentityData on this build.",
+                    detail: "None of the known or discovered blacklist plists exist under the MobileIdentityData directories on this build.",
                     status: .warn))
             } else {
                 items.append(CheckItem(
@@ -164,13 +164,13 @@ enum DeviceChecks {
                 items.append(CheckItem(
                     id: "lists",
                     title: "MobileIdentityData lists",
-                    detail: "\(present.count) of 3 files readable · all empty.\(missingNote)",
+                    detail: "\(present.count) of \(entries.count) files readable · all empty.\(missingNote)",
                     status: .pass))
             } else {
                 items.append(CheckItem(
                     id: "lists",
                     title: "MobileIdentityData lists",
-                    detail: "\(present.count) of 3 files readable · \(entryTotal) \(entryTotal == 1 ? "entry" : "entries") still listed. Clear the blacklist to empty them.\(missingNote)",
+                    detail: "\(present.count) of \(entries.count) files readable · \(entryTotal) \(entryTotal == 1 ? "entry" : "entries") still listed. Clear the blacklist to empty them.\(missingNote)",
                     status: .warn))
             }
         }
@@ -192,36 +192,61 @@ enum DeviceChecks {
         }
 
         // 7. Mis.db revocation / expiry state and Mod backups
-        let mis = misStatus ?? MisDBSQL.status()
-        if !access.isReady && !mis.accessible {
+        let misList: [MisDBStatus]
+        if let misStatuses {
+            misList = misStatuses
+        } else if let misStatus {
+            misList = [misStatus]
+        } else {
+            misList = MisDBSQL.statuses()
+        }
+        let existingMis = misList.filter { $0.exists }
+        let readableMis = existingMis.filter { $0.accessible }
+        let misErrors = misList.filter { ($0.error?.isEmpty == false) && ($0.exists || access.isReady) }
+        if !access.isReady && readableMis.isEmpty {
             items.append(CheckItem(
                 id: "misdb",
                 title: "Mis.db bypass",
-                detail: "Locked — prepare access to inspect /private/var/MobileDevice/ProvisioningProfiles/mis.db.",
+                detail: "Locked — prepare access to inspect \(MisDBSQL.dbPath) and alternate locations.",
                 status: .info))
-        } else if let error = mis.error {
+        } else if existingMis.isEmpty {
+            if let firstError = misErrors.first, let error = firstError.error {
+                items.append(CheckItem(
+                    id: "misdb",
+                    title: "Mis.db bypass",
+                    detail: "mis.db could not be read: \(error)",
+                    status: .fail))
+            } else {
+                items.append(CheckItem(
+                    id: "misdb",
+                    title: "Mis.db bypass",
+                    detail: "No mis.db was found at \(MisDBSQL.dbPath) or any alternate known location on this build.",
+                    status: .warn))
+            }
+        } else if let firstError = readableMis.first(where: { $0.error != nil }) ?? existingMis.first(where: { $0.error != nil }) {
             items.append(CheckItem(
                 id: "misdb",
                 title: "Mis.db bypass",
-                detail: "mis.db could not be read: \(error)",
+                detail: "\(firstError.label) mis.db could not be read: \(firstError.error ?? "unknown error")",
                 status: .fail))
-        } else if !mis.exists {
+        } else if readableMis.count == existingMis.count && readableMis.allSatisfy(\.bypassInstalled) {
+            let summaries = readableMis.map { st in
+                "\(st.label): \(st.validTriggers.count)/\(st.expectedTriggerCount) triggers, \(st.profileCount) profile(s), \(st.rejectedCount) rejected, \(st.bannedUUIDCount + st.bannedHashCount) banned"
+            }
             items.append(CheckItem(
                 id: "misdb",
                 title: "Mis.db bypass",
-                detail: "mis.db was not found at \(MisDBSQL.dbPath) on this build.",
-                status: .warn))
-        } else if mis.bypassInstalled {
-            items.append(CheckItem(
-                id: "misdb",
-                title: "Mis.db bypass",
-                detail: "\(mis.managedTriggerCount) triggers installed · \(mis.profileCount) profile(s), \(mis.onlineAuthCount) auth row(s), \(mis.rejectedCount) rejected, \(mis.bannedUUIDCount + mis.bannedHashCount) banned.",
+                detail: "Hardened \(readableMis.count) location(s) · " + summaries.joined(separator: " · "),
                 status: .pass))
         } else {
+            let summaries = existingMis.map { st -> String in
+                let state = st.accessible ? (st.bypassInstalled ? "hardened" : "not hardened") : "unreadable"
+                return "\(st.label): \(state) (\(st.validTriggers.count)/\(st.expectedTriggerCount) triggers, schema \(st.schemaVersion ?? "?"))"
+            }
             items.append(CheckItem(
                 id: "misdb",
                 title: "Mis.db bypass",
-                detail: "mis.db readable (schema \(mis.schemaVersion ?? "?"), \(mis.profileCount) profile(s), \(mis.rejectedCount) rejected). Bypass triggers are not installed.",
+                detail: "mis.db status · " + summaries.joined(separator: " · "),
                 status: .warn))
         }
 

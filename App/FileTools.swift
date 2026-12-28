@@ -312,6 +312,8 @@ enum FileOwnership {
 
     private static func normalized(_ raw: String) -> String {
         var path = raw
+        if path == "/var" { path = "/private/var" }
+        else if path.hasPrefix("/var/") { path = "/private" + path }
         while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
         return path
     }
@@ -348,17 +350,44 @@ enum FileOwnership {
         return (String(cString: resolvedParent) as NSString).appendingPathComponent(name)
     }
 
-    private static func isSystemPath(_ path: String) -> Bool {
-        if path == "/System" || path.hasPrefix("/System/") { return true }
-        if path == "/private/preboot" || path.hasPrefix("/private/preboot/") { return true }
-        return false
+    /// Only these protected subtrees may ever be handed to the current user.
+    /// Critical system ancestors (/private/var, /private/var/db,
+    /// /private/var/mobile, /private/var/MobileDevice, ...) are never eligible.
+    private static let ownershipRoots: [String] = [
+        "/private/var/MobileDevice/ProvisioningProfiles",
+        "/private/var/mobile/Library/MobileDevice/ProvisioningProfiles",
+        "/private/var/root/Library/MobileDevice/ProvisioningProfiles",
+        "/private/var/db/MobileIdentityData",
+        "/private/var/mobile/Library/MobileIdentityData",
+        "/private/var/root/Library/MobileIdentityData",
+        "/private/var/db/com.apple.xpc.launchd",
+        "/private/var/mobile/Library/Preferences",
+        "/private/var/Managed Preferences/mobile",
+        "/private/var/containers/Shared/SystemGroup",
+        "/private/var/mobile/Library/Passes",
+        "/private/var/mobile/Library/Logs/CrashReporter",
+        "/private/var/logs/CrashReporter",
+        "/private/var/containers/Bundle/Application",
+        "/private/var/mobile/Containers/Data/Application",
+        "/private/var/mobile/Library/Caches",
+        "/private/var/mobile/Library/CallServices",
+        "/private/var/mobile/Library/FrontBoard"
+    ]
+
+    private static func underOwnershipRoot(_ path: String) -> Bool {
+        ownershipRoots.contains { root in
+            path == root || path.hasPrefix(root + "/")
+        }
     }
 
-    private static func eligible(_ path: String) -> Bool {
-        guard path.hasPrefix("/"), path != "/" else { return false }
+    private static func eligible(_ rawPath: String) -> Bool {
+        let path = normalized(rawPath)
+        guard path.hasPrefix("/private/var/"), path != "/" else { return false }
         if path.contains("/../") || path.hasSuffix("/..") { return false }
-        if isSystemPath(path) { return false }
-        if let resolved = resolvedPath(path), isSystemPath(resolved) { return false }
+        guard underOwnershipRoot(path) else { return false }
+        if let resolved = resolvedPath(path) {
+            guard underOwnershipRoot(resolved) else { return false }
+        }
         let home = NSHomeDirectory()
         if path == home || path.hasPrefix(home + "/") { return false }
         if path.contains("/_CodeSignature") || path.contains("/SC_Info") { return false }
@@ -408,9 +437,10 @@ enum FileOwnership {
         }
         let current = st.st_mode & 0o7777
         if (current & wanted) != wanted {
-            if fchmod(fd, current | wanted) != 0 && failure == nil {
+            if fchmod(fd, current | wanted) != 0 {
                 let code = errno
-                failure = "could not fix permissions on \(path): \(String(cString: strerror(code)))"
+                let modeFailure = "could not fix permissions on \(path): \(String(cString: strerror(code)))"
+                failure = failure.map { "\($0); \(modeFailure)" } ?? modeFailure
             }
         }
         return failure
@@ -418,13 +448,18 @@ enum FileOwnership {
 
     private static func repairByPath(_ path: String, _ initial: stat,
                                      wantWrite: Bool) -> String? {
-        var st = initial
+        func stillSameInode() -> stat? {
+            guard let current = statPath(path), !isSymlink(current.st_mode),
+                  current.st_dev == initial.st_dev, current.st_ino == initial.st_ino else { return nil }
+            return current
+        }
+        guard var st = stillSameInode() else { return "path changed during permission repair" }
         var failure: String?
         let clear = st.st_flags & userImmutableFlags
         if clear != 0 {
-            if chflags(path, st.st_flags & ~clear) != 0 && errno != ENOTSUP {
+            if lchflags(path, st.st_flags & ~clear) != 0 && errno != ENOTSUP {
                 failure = "could not clear flags on \(path): \(String(cString: strerror(errno)))"
-            } else if let updated = statPath(path) {
+            } else if let updated = stillSameInode() {
                 st = updated
             }
         }
@@ -432,8 +467,12 @@ enum FileOwnership {
         let wanted: mode_t = wantWrite ? (dir ? 0o700 : 0o600) : (dir ? 0o500 : 0o400)
         let current = st.st_mode & 0o7777
         if (current & wanted) != wanted {
-            if chmod(path, current | wanted) != 0 && failure == nil {
-                failure = "could not fix permissions on \(path): \(String(cString: strerror(errno)))"
+            guard stillSameInode() != nil else {
+                return failure ?? "path changed during permission repair"
+            }
+            if chmod(path, current | wanted) != 0 {
+                let modeFailure = "could not fix permissions on \(path): \(String(cString: strerror(errno)))"
+                failure = failure.map { "\($0); \(modeFailure)" } ?? modeFailure
             }
         }
         return failure
@@ -544,7 +583,7 @@ enum FileOwnership {
                 candidates.insert(path)
             } else {
                 errno = 0
-                if access(path, W_OK) != 0 { candidates.insert(path) }
+                if access(path, W_OK) != 0 && errno == EACCES { candidates.insert(path) }
                 if (st.st_flags & userImmutableFlags) != 0 { candidates.insert(path) }
             }
             addAncestors(of: path, to: &candidates)
@@ -556,7 +595,7 @@ enum FileOwnership {
                     candidates.insert(path)
                 } else {
                     errno = 0
-                    if access(path, W_OK | X_OK) != 0 { candidates.insert(path) }
+                    if access(path, W_OK | X_OK) != 0 && errno == EACCES { candidates.insert(path) }
                     if (st.st_flags & userImmutableFlags) != 0 { candidates.insert(path) }
                 }
                 addAncestors(of: path, to: &candidates)

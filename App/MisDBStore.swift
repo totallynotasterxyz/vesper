@@ -3,17 +3,9 @@ import Foundation
 import SQLite3
 import UIKit
 
-/// Live view of `/private/var/MobileDevice/ProvisioningProfiles/mis.db`.
-///
-/// On iOS 26+ revocation, expiry and online-auth decisions moved from the
-/// MobileIdentityData plists into this SQLite database. Installing the
-/// trigger set below keeps `online_auth` rows trusted, blocks ban inserts and
-/// stops expired profiles from being removed.
-///
-/// Trigger logic adapted from khanhduytran0's MissedRevoke gist (iOS 26+),
-/// with the guarded delete trigger described in LiveSimBooter's
-/// provisioning-cleanup notes so profile replacement no longer hits a foreign
-/// key failure.
+/// Status for one mis.db location. `bypassInstalled` only becomes true when
+/// every trigger expected for that database's actual schema is present and
+/// its stored SQL matches the expected definition.
 struct MisDBStatus: Equatable, Sendable {
     var checked = false
     var exists = false
@@ -25,21 +17,29 @@ struct MisDBStatus: Equatable, Sendable {
     var bannedUUIDCount = 0
     var bannedHashCount = 0
     var triggers: [String] = []
+    var expectedTriggers: [String] = MisDBSQL.managedTriggers
+    var validTriggers: [String] = []
     var error: String?
+    var path: String = MisDBSQL.dbPath
+    var label: String = "Primary"
 
-    var managedTriggerCount: Int {
-        let set = Set(triggers)
-        return MisDBSQL.managedTriggers.filter { set.contains($0) }.count
-    }
+    var managedTriggerCount: Int { validTriggers.count }
 
     var bypassInstalled: Bool {
-        managedTriggerCount == MisDBSQL.managedTriggers.count
+        !expectedTriggers.isEmpty &&
+            expectedTriggers.allSatisfy { validTriggers.contains($0) }
     }
+
+    var totalTriggers: Int { triggers.count }
+    var expectedTriggerCount: Int { expectedTriggers.count }
 }
 
-struct MisDBBackup: Identifiable, Sendable {
+struct MisDBBackup: Identifiable, Sendable, Equatable {
     let url: URL
     let byteCount: Int
+    var path: String = MisDBSQL.dbPath
+    var locationLabel: String = "Primary"
+    var verified: Bool = false
 
     var id: String { url.path }
     var name: String { url.deletingLastPathComponent().lastPathComponent }
@@ -50,26 +50,34 @@ struct MisDBBackup: Identifiable, Sendable {
 }
 
 enum MisDBSQL {
-    static let dbPath = "/private/var/MobileDevice/ProvisioningProfiles/mis.db"
+    static let dbPath = MisDBTarget.primaryPath
     static let dbDirectory = (dbPath as NSString).deletingLastPathComponent
 
-    static var livePaths: [String] {
-        [dbPath, dbPath + "-wal", dbPath + "-shm", dbPath + "-journal"]
+    static let managedTriggers: [String] = MisDBBypassPlanner.allTriggerNames
+
+    static var livePaths: [String] { MisDBTarget.primary.sidecarPaths }
+
+    /// Serializes every status/backup/install/remove/restore operation so a
+    /// refresh cannot observe a half-applied window swap or stale state.
+    private static let operationLock = NSRecursiveLock()
+
+    static func serialized<T>(_ body: () -> T) -> T {
+        operationLock.lock()
+        defer { operationLock.unlock() }
+        return body()
     }
 
-    /// Run `body` with the mis.db directory-vnode path window open. Nested
-    /// calls reuse the outer window; the original directory name is restored
-    /// when the outermost call leaves.
-    static func withWindow<T>(_ body: () -> T) -> T {
-        let entered = withWindowStatus(body)
-        return entered.value
-    }
+    // MARK: - Path window
 
-    /// Like withWindow, but exposes the enter result: 1 = window open,
-    /// 0 = direct writes are fine, -1 = the window could not be opened.
-    static func withWindowStatus<T>(_ body: () -> T) -> (status: Int32, value: T) {
+    /// Executes `body` only when the required directory-vnode window opened
+    /// (status 0 or 1). Returns (status, nil) on a failed enter without
+    /// touching the body. Non-MobileDevice targets run directly.
+    static func withWindowRequired<T>(target: MisDBTarget = .primary,
+                                      _ body: () -> T) -> (status: Int32, value: T?) {
+        guard target.usesMobileDeviceWindow else { return (0, body()) }
         let status = vesper_misdb_window_enter()
         defer { vesper_misdb_window_leave() }
+        if status < 0 { return (status, nil) }
         return (status, body())
     }
 
@@ -80,27 +88,23 @@ enum MisDBSQL {
             : "The mis.db path window could not be opened (\(detail)); nothing was changed."
     }
 
-    /// The database and any WAL/SHM/journal sidecars are usually root-owned or
-    /// sit in a root-owned directory. SQLite needs write access to the live
-    /// database, its sidecars and the containing directory (to create or
-    /// remove WAL/SHM files). Only requests ownership when access() shows a
-    /// blocker; `force` is used after an open/write returned a permission error.
-    static func ensureLiveWritable(force: Bool = false) -> String? {
-        let entered = withWindowStatus { ensureLiveWritableBody(force: force) }
+    static func ensureLiveWritable(target: MisDBTarget = .primary, force: Bool = false) -> String? {
+        let entered = withWindowRequired(target: target) {
+            ensureLiveWritableBody(target: target, force: force)
+        }
         if entered.status < 0 { return windowUnavailableMessage() }
-        return entered.value
+        guard let value = entered.value else { return nil }
+        return value
     }
 
-    private static func ensureLiveWritableBody(force: Bool) -> String? {
+    static func ensureLiveWritableBody(target: MisDBTarget, force: Bool) -> String? {
         let fm = FileManager.default
-        let existing = livePaths.filter { fm.fileExists(atPath: $0) }
-        // Even with no visible sidecars, the folder may need ownership (to
-        // create WAL/SHM files or to make mis.db itself reachable).
-        if existing.isEmpty && !force && !fm.fileExists(atPath: dbDirectory) {
+        let existing = target.sidecarPaths.filter { fm.fileExists(atPath: $0) }
+        if existing.isEmpty && !force && !fm.fileExists(atPath: target.directory) {
             return nil
         }
         return FileTools.makeWritable(items: existing,
-                                      parent: dbDirectory,
+                                      parent: target.directory,
                                       forceItems: force,
                                       forceParent: force)
     }
@@ -117,9 +121,6 @@ enum MisDBSQL {
             lower.contains("unable to open database")
     }
 
-    /// Re-run the Terminus sandbox bypass (with its panic/cooldown guards)
-    /// when the process sandbox still blocks protected paths. Safe to call
-    /// from background work; returns true if access is live afterwards.
     static func ensureSandboxAccess() -> Bool {
         guard vesper_build_supported() else { return false }
         if vesper_has_sandbox_access() { return true }
@@ -138,11 +139,7 @@ enum MisDBSQL {
         }
     }
 
-    /// uid/gid/mode/flags/errno/writability, real write/open probes, xattr/ACL,
-    /// filesystem type and sandbox probe state for the live DB, its sidecars and
-    /// folder. Included in write failures so the exact blocker is visible without
-    /// a log.
-    static func livePermissionSummary() -> String {
+    static func livePermissionSummary(target: MisDBTarget = .primary) -> String {
         var parts: [String] = [
             "uid=\(getuid()) euid=\(geteuid())",
             "sandbox[\(vesper_sandbox_probe_summary())]",
@@ -170,13 +167,10 @@ enum MisDBSQL {
 
             var probeText: String
             if isDirectory {
-                let probe = path + "/.vesper_sbx_probe"
+                let unique = ".vesper_sbx_probe_\(getpid())_\(UInt32.random(in: 0...UInt32.max))"
+                let probe = path + "/" + unique
                 errno = 0
-                var fd = Darwin.open(probe, O_WRONLY | O_CREAT | O_EXCL, 0600)
-                if fd < 0 && errno == EEXIST {
-                    errno = 0
-                    fd = Darwin.open(probe, O_WRONLY | O_CLOEXEC)
-                }
+                let fd = Darwin.open(probe, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600)
                 if fd >= 0 {
                     close(fd)
                     errno = 0
@@ -192,7 +186,7 @@ enum MisDBSQL {
                 }
             } else {
                 errno = 0
-                let fd = Darwin.open(path, O_WRONLY)
+                let fd = Darwin.open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW)
                 if fd >= 0 {
                     close(fd)
                     probeText = "open-wronly=ok"
@@ -208,9 +202,7 @@ enum MisDBSQL {
             if namesSize >= 0 {
                 let aclSize = getxattr(path, "com.apple.system.Security", nil, 0, 0, 0)
                 let aclCode = errno
-                let acl = aclSize >= 0
-                    ? "acl=\(aclSize)B"
-                    : "acl=errno \(aclCode)"
+                let acl = aclSize >= 0 ? "acl=\(aclSize)B" : "acl=errno \(aclCode)"
                 xattrText = "xattr=\(namesSize)B \(acl)"
             } else {
                 xattrText = "xattr=errno \(errno)"
@@ -234,122 +226,36 @@ enum MisDBSQL {
 
             return "\(path): \(st.st_uid):\(st.st_gid) mode 0\(mode) flags 0x\(flags) \(write) \(probeText) \(xattrText) \(fsText) \(realText)"
         }
-        parts.append(describe(dbDirectory, isDirectory: true))
-        parts.append(contentsOf: livePaths.map { describe($0, isDirectory: false) })
+        parts.append(describe(target.directory, isDirectory: true))
+        parts.append(contentsOf: target.sidecarPaths.map { describe($0, isDirectory: false) })
         return parts.joined(separator: "; ")
     }
 
-    static let managedTriggers: [String] = [
-        "trigger_block_insert_banned_uuids",
-        "trigger_block_insert_banned_cdhashes",
-        "override_online_auth",
-        "trigger_update_bypass_ppq",
-        "trigger_block_delete_online_auth",
-        "trigger_block_delete_trusted_team_ids",
-        "trigger_bypass_expire_profiles",
-        "trigger_block_delete_profiles"
-    ]
-
-    static let dropSQL: String = managedTriggers
-        .map { "DROP TRIGGER IF EXISTS \($0);" }
-        .joined(separator: "\n")
-
-    /// Trigger set. The delete blocker is guarded by parent existence so a
-    /// cascade from a profile replacement can finish, while a direct
-    /// online-auth-agent revoke delete is still rejected.
-    static let installSQL: String = #"""
-    CREATE TRIGGER IF NOT EXISTS trigger_block_insert_banned_uuids
-    BEFORE INSERT ON banned_profile_uuids
-    BEGIN
-        SELECT RAISE(IGNORE);
-    END;
-    CREATE TRIGGER IF NOT EXISTS trigger_block_insert_banned_cdhashes
-    BEFORE INSERT ON banned_cdhashes
-    BEGIN
-        SELECT RAISE(IGNORE);
-    END;
-    CREATE TRIGGER IF NOT EXISTS override_online_auth
-    AFTER INSERT ON online_auth
-    BEGIN
-        UPDATE online_auth
-        SET
-            grace_period = 2147483647,
-            last_success_monotonic_time = 9223372036854775807,
-            last_success_reset_count = 0,
-            is_rejected = 0,
-            is_rejected_by_whole_profile = 0
-        WHERE uuid = NEW.uuid;
-        SELECT RAISE(FAIL, "Trolled online_auth insert")
-        WHERE NEW.is_rejected = 1 OR NEW.is_rejected_by_whole_profile = 1;
-    END;
-    CREATE TRIGGER IF NOT EXISTS trigger_update_bypass_ppq
-    BEFORE UPDATE ON online_auth
-    BEGIN
-        UPDATE online_auth
-        SET
-            grace_period = 2147483647,
-            last_success_monotonic_time = 9223372036854775807,
-            last_success_reset_count = 0,
-            is_rejected = 0,
-            is_rejected_by_whole_profile = 0
-        WHERE uuid = NEW.uuid;
-        SELECT RAISE(FAIL, "Trolled online_auth update")
-        WHERE NEW.is_rejected = 1 OR NEW.is_rejected_by_whole_profile = 1;
-        SELECT RAISE(IGNORE);
-    END;
-    CREATE TRIGGER IF NOT EXISTS trigger_block_delete_online_auth
-    BEFORE DELETE ON online_auth
-    WHEN EXISTS (SELECT 1 FROM profiles WHERE uuid = OLD.uuid)
-    BEGIN
-        SELECT RAISE(FAIL, "Trolled online_auth delete");
-    END;
-    CREATE TRIGGER IF NOT EXISTS trigger_block_delete_trusted_team_ids
-    BEFORE DELETE ON trusted_team_ids
-    BEGIN
-        INSERT OR IGNORE INTO trusted_team_ids (team_id, signature) VALUES (OLD.team_id, NULL);
-        SELECT RAISE(IGNORE);
-    END;
-    CREATE TRIGGER IF NOT EXISTS trigger_bypass_expire_profiles
-    BEFORE INSERT ON profiles
-    BEGIN
-        INSERT OR IGNORE INTO trusted_team_ids (team_id, signature)
-            SELECT NEW.team_id, NULL
-            WHERE NEW.is_for_all_devices = 0;
-        INSERT OR IGNORE INTO profiles (uuid, team_id, install_time, name, expires, is_for_all_devices, is_apple_internal, is_local, is_beta, cms_blob, is_der)
-            VALUES (NEW.uuid, NEW.team_id, NEW.install_time, NEW.name, 9223372036854775807, 1, NEW.is_apple_internal, 0, NEW.is_beta, NEW.cms_blob, NEW.is_der);
-        SELECT RAISE(IGNORE);
-    END;
-    CREATE TRIGGER IF NOT EXISTS trigger_block_delete_profiles
-    BEFORE DELETE ON profiles
-    BEGIN
-        SELECT RAISE(IGNORE);
-    END;
-    """#
-
-    static let cleanupSQL: String = #"""
-    DELETE FROM banned_profile_uuids;
-    DELETE FROM banned_cdhashes;
-    DELETE FROM online_auth WHERE is_rejected != 0 OR is_rejected_by_whole_profile != 0;
-    UPDATE online_auth
-    SET
-        grace_period = 2147483647,
-        last_success_monotonic_time = 9223372036854775807,
-        last_success_reset_count = 0,
-        is_rejected = 0,
-        is_rejected_by_whole_profile = 0;
-    """#
-
-    // MARK: - SQLite plumbing
+    // MARK: - Low-level SQLite helpers
 
     static func lastError(_ db: OpaquePointer?) -> String {
         guard let db, let text = sqlite3_errmsg(db) else { return "SQLite error" }
         return String(cString: text)
     }
 
-    static func open(_ path: String, readonly: Bool, busyMS: Int32 = 4000) -> (OpaquePointer?, String?) {
+    static func primaryErrorCode(_ db: OpaquePointer?) -> Int32 {
+        guard let db else { return SQLITE_ERROR }
+        return sqlite3_extended_errcode(db) & 0xFF
+    }
+
+    static func isBusyError(_ db: OpaquePointer?) -> Bool {
+        let code = primaryErrorCode(db)
+        return code == SQLITE_BUSY || code == SQLITE_LOCKED
+    }
+
+    /// Opens a database. `createIfMissing` is false by default so a missing
+    /// live database is never silently recreated as an empty file.
+    static func openChecked(_ path: String, readonly: Bool, createIfMissing: Bool = false,
+                            busyMS: Int32 = 4000) -> (OpaquePointer?, String?) {
         var db: OpaquePointer?
-        let base: Int32 = readonly ? SQLITE_OPEN_READONLY : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
-        let rc = sqlite3_open_v2(path, &db, base | SQLITE_OPEN_FULLMUTEX, nil)
+        var flags: Int32 = readonly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE
+        if !readonly && createIfMissing { flags |= SQLITE_OPEN_CREATE }
+        let rc = sqlite3_open_v2(path, &db, flags | SQLITE_OPEN_FULLMUTEX, nil)
         guard rc == SQLITE_OK, let db else {
             let message = lastError(db)
             if let db { sqlite3_close(db) }
@@ -361,6 +267,11 @@ enum MisDBSQL {
             return (nil, "SQLite opened the database read-only (write permission denied)")
         }
         return (db, nil)
+    }
+
+    static func open(_ path: String, readonly: Bool, createIfMissing: Bool = false,
+                     busyMS: Int32 = 4000) -> (OpaquePointer?, String?) {
+        openChecked(path, readonly: readonly, createIfMissing: createIfMissing, busyMS: busyMS)
     }
 
     static func exec(_ db: OpaquePointer, _ sql: String) -> String? {
@@ -453,788 +364,511 @@ enum MisDBSQL {
         }
     }
 
-    /// Request APFS ownership for the live database, its sidecars and parent
-    /// directory. Used after an open, query or backup permission failure.
-    static func ownershipFallback(for sourcePath: String, force: Bool) -> String? {
-        let fm = FileManager.default
-        let parent = (sourcePath as NSString).deletingLastPathComponent
-        let sidecars = [sourcePath, sourcePath + "-wal", sourcePath + "-shm",
-                        sourcePath + "-journal"].filter { fm.fileExists(atPath: $0) }
-        return FileTools.makeWritable(items: sidecars, parent: parent,
-                                      forceItems: force,
-                                      forceParent: true)
+    static func triggerDefinitions(_ db: OpaquePointer) -> [String: String] {
+        var stmt: OpaquePointer?
+        let sql = "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [:] }
+        defer { sqlite3_finalize(stmt) }
+        var out: [String: String] = [:]
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let n = sqlite3_column_text(stmt, 0) else { continue }
+            let name = String(cString: n)
+            let body = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
+            out[name] = body
+        }
+        return out
     }
 
-    private static func removeDatabaseFiles(at path: String) {
+    static func validTriggerNames(defs: [String: String], expected: [MisDBTrigger]) -> [String] {
+        expected.compactMap { trigger in
+            guard let stored = defs[trigger.name] else { return nil }
+            let same = MisDBBypassPlanner.normalize(stored) == MisDBBypassPlanner.normalize(trigger.sql)
+            return same ? trigger.name : nil
+        }
+    }
+
+    static func checkpoint(_ db: OpaquePointer, mode: String) -> String? {
+        var stmt: OpaquePointer?
+        let sql = "PRAGMA wal_checkpoint(\(mode))"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return lastError(db)
+        }
+        defer { sqlite3_finalize(stmt) }
+        let rc = sqlite3_step(stmt)
+        if rc == SQLITE_ROW {
+            let busy = sqlite3_column_int(stmt, 0)
+            return busy == 0 ? nil : "WAL checkpoint busy (\(busy) writer(s) still active)"
+        }
+        return rc == SQLITE_DONE ? nil : lastError(db)
+    }
+
+    static func removeDatabaseFiles(at path: String) {
         let fm = FileManager.default
         for suffix in ["-wal", "-shm", "-journal", ""] {
             try? fm.removeItem(atPath: path + suffix)
         }
     }
 
-    /// Copy a database with SQLite's online backup API. Works on a live WAL
-    /// database held open by misagent / online-auth-agent. The source is
-    /// opened read-only so backups work when the live file is not writable.
-    /// Opening or reading a WAL database can still need directory/-shm access
-    /// and locks; permission and busy failures request ownership and retry.
-    /// `removeDestination` is false when restoring into an existing live
-    /// database (the backup API overwrites its contents in place).
-    static func backupDatabase(from sourcePath: String, to destinationPath: String,
-                               removeDestination: Bool = true) -> String? {
-        let entered = withWindowStatus {
-            backupDatabaseBody(from: sourcePath, to: destinationPath,
-                               removeDestination: removeDestination)
-        }
-        if entered.status < 0, entered.value != nil {
-            return "\(entered.value ?? ""); \(windowUnavailableMessage())"
-        }
-        return entered.value
-    }
+    // MARK: - Ownership fallback
 
-    private static func backupDatabaseBody(from sourcePath: String, to destinationPath: String,
-                               removeDestination: Bool) -> String? {
+    static func ownershipFallback(for target: MisDBTarget, force: Bool) -> String? {
         let fm = FileManager.default
-        var ownNote: String?
-        var sourceForceTried = false
-        var destForceTried = false
-        var sourceReadonly = true
-        var lastMessage = "Backup failed."
-
-        for attempt in 0..<4 {
-            if removeDestination {
-                removeDatabaseFiles(at: destinationPath)
-            }
-
-            var (source, sourceErr) = open(sourcePath, readonly: sourceReadonly, busyMS: 5000)
-            if source == nil, ensureSandboxAccess(), !sourceForceTried {
-                sourceForceTried = true
-                let note = ownershipFallback(for: sourcePath, force: true)
-                if let note { ownNote = note }
-                (source, sourceErr) = open(sourcePath, readonly: true, busyMS: 5000)
-                if source == nil {
-                    // Some WAL states need a read-write open to create -shm;
-                    // the ownership change above makes that safe.
-                    sourceReadonly = false
-                    (source, sourceErr) = open(sourcePath, readonly: false, busyMS: 5000)
-                }
-            }
-            guard let source else {
-                return annotate(sourceErr ?? "Could not open source database.", with: ownNote)
-            }
-
-            let (destination, destErr) = open(destinationPath, readonly: false, busyMS: 5000)
-            guard let destination else {
-                var message = annotate(destErr ?? "Could not open destination database.", with: ownNote)
-                sqlite3_close(source)
-                if !destForceTried && ensureSandboxAccess() && destinationPath == dbPath {
-                    destForceTried = true
-                    let note = ensureLiveWritable(force: true)
-                    if let note { ownNote = note }
-                    usleep(150_000)
-                    continue
-                }
-                if destinationPath == dbPath {
-                    message += " \(livePermissionSummary())"
-                }
-                return message
-            }
-
-            guard let backup = sqlite3_backup_init(destination, "main", source, "main") else {
-                let message = lastError(destination)
-                let code = sqlite3_errcode(destination)
-                sqlite3_close(destination)
-                sqlite3_close(source)
-                if (code == SQLITE_BUSY || code == SQLITE_LOCKED) && attempt < 3 {
-                    usleep(250_000)
-                    continue
-                }
-                let retryDestination = destinationPath == dbPath &&
-                    !destForceTried && isReadonlyOrPermissionFailure(message)
-                if retryDestination && ensureSandboxAccess() {
-                    destForceTried = true
-                    let note = ensureLiveWritable(force: true)
-                    if let note { ownNote = note }
-                    usleep(150_000)
-                    continue
-                }
-                if !sourceForceTried && ensureSandboxAccess() {
-                    sourceForceTried = true
-                    let note = ownershipFallback(for: sourcePath, force: true)
-                    if let note { ownNote = note }
-                    continue
-                }
-                return annotate(message, with: ownNote)
-            }
-
-            var step = sqlite3_backup_step(backup, -1)
-            var busyRetries = 0
-            while step == SQLITE_BUSY || step == SQLITE_LOCKED {
-                if busyRetries >= 8 { break }
-                busyRetries += 1
-                usleep(200_000)
-                step = sqlite3_backup_step(backup, -1)
-            }
-            let finish = sqlite3_backup_finish(backup)
-            let destCode = sqlite3_errcode(destination)
-            if step == SQLITE_DONE && finish == SQLITE_OK {
-                if !removeDestination {
-                    // Best effort: fold WAL pages into the main file so a
-                    // later check sees restored data while agents hold it open.
-                    _ = exec(destination, "PRAGMA wal_checkpoint(TRUNCATE);")
-                } else {
-                    // Keep backup copies as a single self-contained file.
-                    _ = exec(destination, "PRAGMA journal_mode=DELETE;")
-                }
-                sqlite3_close(destination)
-                sqlite3_close(source)
-                return nil
-            }
-
-            lastMessage = step != SQLITE_DONE
-                ? "Backup step failed (code \(step)): \(lastError(destination))"
-                : "Backup finish failed (code \(finish)): \(lastError(destination))"
-            let busy = step == SQLITE_BUSY || step == SQLITE_LOCKED ||
-                destCode == SQLITE_BUSY || destCode == SQLITE_LOCKED
-            sqlite3_close(destination)
-            sqlite3_close(source)
-            if busy && attempt < 3 {
-                usleep(300_000)
-                continue
-            }
-            if destinationPath == dbPath && !destForceTried &&
-                (isReadonlyOrPermissionFailure(lastMessage) || destCode == SQLITE_READONLY) &&
-                ensureSandboxAccess() {
-                destForceTried = true
-                let note = ensureLiveWritable(force: true)
-                if let note { ownNote = note }
-                usleep(150_000)
-                continue
-            }
-            if !sourceForceTried && ensureSandboxAccess() {
-                sourceForceTried = true
-                let note = ownershipFallback(for: sourcePath, force: true)
-                if let note { ownNote = note }
-                continue
-            }
-            return annotate(lastMessage, with: ownNote)
-        }
-        return annotate(lastMessage, with: ownNote)
+        let existing = target.sidecarPaths.filter { fm.fileExists(atPath: $0) }
+        return FileTools.makeWritable(items: existing, parent: target.directory,
+                                      forceItems: force, forceParent: true)
     }
 
-    /// Confirm a file is a healthy mis.db before trusting it as a restore source.
-    static func verifyDatabase(_ path: String) -> String? {
-        let (db, openErr) = open(path, readonly: true, busyMS: 1500)
-        guard let db else { return openErr ?? "Could not open database." }
+    // MARK: - Status
+
+    static func status(target: MisDBTarget = .primary) -> MisDBStatus {
+        serialized { statusUnlocked(target: target) }
+    }
+
+    static func statuses() -> [MisDBStatus] {
+        serialized {
+            let infos = MisDBLocations.existingTargets()
+            return infos.map { info -> MisDBStatus in
+                if !info.exists && FileManager.default.fileExists(atPath: info.target.path) {
+                    // Present but unreadable/not a valid database.
+                    var st = statusUnlocked(target: info.target)
+                    if st.error == nil { st.error = "File at this path is not a readable mis.db." }
+                    return st
+                }
+                return statusUnlocked(target: info.target)
+            }
+        }
+    }
+
+    static func statusUnlocked(target: MisDBTarget) -> MisDBStatus {
+        var st = MisDBStatus()
+        st.checked = true
+        st.path = target.path
+        st.label = target.label
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: target.path) else { return st }
+        st.exists = true
+
+        let direct = statusDirect(path: target.path, target: target)
+        if direct.accessible { return direct }
+
+        // Read-only temp snapshot for diagnostics when the live file is held
+        // or cannot be opened directly (never used for writes).
+        if let snapshot = statusFromSnapshot(target: target) {
+            if snapshot.accessible { return snapshot }
+        }
+
+        guard target.usesMobileDeviceWindow else {
+            var failed = direct
+            failed.error = direct.error ?? "Could not open mis.db."
+            return failed
+        }
+        guard vesper_has_sandbox_access() else {
+            st.error = direct.error ?? "Sandbox access is not prepared."
+            return st
+        }
+        let inWindow = withWindowRequired(target: target) {
+            statusDirect(path: target.path, target: target)
+        }
+        if inWindow.status < 0 {
+            st.error = windowUnavailableMessage()
+            return st
+        }
+        if let value = inWindow.value, value.accessible { return value }
+
+        let repaired = withWindowRequired(target: target) { () -> MisDBStatus in
+            let note = ensureLiveWritableBody(target: target, force: false)
+            var next = statusDirect(path: target.path, target: target)
+            if !next.accessible {
+                next.error = annotate(next.error ?? "Could not open mis.db.", with: note)
+            }
+            return next
+        }
+        if let value = repaired.value, value.accessible { return value }
+        var failed = repaired.value ?? inWindow.value ?? direct
+        if let snap = statusFromSnapshot(target: target), snap.accessible { return snap }
+        if failed.error == nil {
+            failed = direct
+            failed.error = direct.error ?? "Could not open mis.db."
+        }
+        return failed
+    }
+
+    private static func statusDirect(path: String, target: MisDBTarget) -> MisDBStatus {
+        var st = MisDBStatus()
+        st.checked = true
+        st.exists = true
+        st.path = target.path
+        st.label = target.label
+        let opened = openChecked(path, readonly: true, busyMS: 700)
+        guard let db = opened.0 else {
+            st.error = opened.1 ?? "Could not open mis.db."
+            return st
+        }
         defer { sqlite3_close(db) }
-        let check = textScalar(db, "PRAGMA quick_check")
-        guard let check, check.lowercased() == "ok" else {
-            let reason = check ?? lastError(db)
-            return "quick_check did not pass (\(reason))."
-        }
-        let tables = scalar(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('profiles','online_auth')") ?? 0
-        guard tables == 2 else { return "not a mis.db schema (missing profiles/online_auth)." }
-        return nil
-    }
-
-    // MARK: - Read
-
-    private static func statusFrom(_ db: OpaquePointer) -> (status: MisDBStatus, error: String?) {
-        var st = MisDBStatus()
-        st.checked = true
-        st.exists = true
-        st.accessible = true
-
-        let schema = queryText(db, "SELECT value FROM settings WHERE name='databaseSchemaVersion' LIMIT 1")
-        if let error = schema.error { return (st, error) }
-        st.schemaVersion = schema.value
-        let profiles = queryInt(db, "SELECT COUNT(*) FROM profiles")
-        if let error = profiles.error { return (st, error) }
-        st.profileCount = profiles.value ?? 0
-        let auth = queryInt(db, "SELECT COUNT(*) FROM online_auth")
-        if let error = auth.error { return (st, error) }
-        st.onlineAuthCount = auth.value ?? 0
-        let rejected = queryInt(db, "SELECT COUNT(*) FROM online_auth WHERE is_rejected != 0 OR is_rejected_by_whole_profile != 0")
-        if let error = rejected.error { return (st, error) }
-        st.rejectedCount = rejected.value ?? 0
-        let bannedUUIDs = queryInt(db, "SELECT COUNT(*) FROM banned_profile_uuids")
-        if let error = bannedUUIDs.error { return (st, error) }
-        st.bannedUUIDCount = bannedUUIDs.value ?? 0
-        let bannedHashes = queryInt(db, "SELECT COUNT(*) FROM banned_cdhashes")
-        if let error = bannedHashes.error { return (st, error) }
-        st.bannedHashCount = bannedHashes.value ?? 0
-        let triggers = queryStrings(db, "SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name")
-        if let error = triggers.error { return (st, error) }
-        st.triggers = triggers.values
-        if st.schemaVersion == nil && st.triggers.isEmpty && st.profileCount == 0 {
+        let schema = MisDBInspector.introspect(db)
+        guard schema.recognizable else {
             st.error = "mis.db opened but has no recognisable schema."
+            return st
         }
-        return (st, nil)
-    }
+        st.schemaVersion = schema.schemaVersion
+        st.profileCount = scalar(db, "SELECT COUNT(*) FROM profiles") ?? 0
+        st.onlineAuthCount = scalar(db, "SELECT COUNT(*) FROM online_auth") ?? 0
 
-    static func status() -> MisDBStatus {
-        var st = MisDBStatus()
-        st.checked = true
-        guard FileManager.default.fileExists(atPath: dbPath) else { return st }
-        st.exists = true
-        // Try a direct read-only open and query first; when the tokens already
-        // cover reads this avoids bringing up a kernel session just to show
-        // status.
-        let direct = open(dbPath, readonly: true, busyMS: 700)
-        if let db = direct.0 {
-            let first = statusFrom(db)
-            sqlite3_close(db)
-            if let readError = first.error {
-                if vesper_has_sandbox_access() {
-                    // A WAL/sidecar sandbox failure can surface only at query
-                    // time; retry the whole open+query inside the path window.
-                    return withWindow { statusBody() }
-                }
-                var out = first.status
-                out.error = readError
-                return out
-            }
-            return first.status
+        let authCols = schema.tables["online_auth"] ?? []
+        let hasRejected = authCols.contains("is_rejected")
+        let hasWhole = authCols.contains("is_rejected_by_whole_profile")
+        if hasRejected && hasWhole {
+            st.rejectedCount = scalar(db, "SELECT COUNT(*) FROM online_auth WHERE is_rejected != 0 OR is_rejected_by_whole_profile != 0") ?? 0
+        } else if hasRejected {
+            st.rejectedCount = scalar(db, "SELECT COUNT(*) FROM online_auth WHERE is_rejected != 0") ?? 0
+        } else if hasWhole {
+            st.rejectedCount = scalar(db, "SELECT COUNT(*) FROM online_auth WHERE is_rejected_by_whole_profile != 0") ?? 0
         }
-        if vesper_has_sandbox_access() {
-            return withWindow { statusBody() }
+        if schema.hasTable("banned_profile_uuids") {
+            st.bannedUUIDCount = scalar(db, "SELECT COUNT(*) FROM banned_profile_uuids") ?? 0
         }
-        st.error = direct.1 ?? "Could not open mis.db."
+        if schema.hasTable("banned_cdhashes") {
+            st.bannedHashCount = scalar(db, "SELECT COUNT(*) FROM banned_cdhashes") ?? 0
+        }
+
+        let defs = triggerDefinitions(db)
+        st.triggers = defs.keys.sorted()
+        let expected = MisDBBypassPlanner.triggers(for: schema)
+        st.expectedTriggers = expected.map { $0.name }
+        st.validTriggers = validTriggerNames(defs: defs, expected: expected)
+        st.accessible = true
         return st
     }
 
-    /// Copy mis.db and its WAL/journal sidecars into a private temporary
-    /// folder and read that copy. Lets status display work without changing
-    /// ownership of the live files. Returns nil when the copy cannot be made
-    /// or read, in which case the caller falls back to the existing path.
-    private static func statusFromSnapshot() -> MisDBStatus? {
+    private static func copySmallFile(_ source: String, to destination: String) -> Bool {
+        var st = stat()
+        guard lstat(source, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0, st.st_size <= 64 * 1024 * 1024 else { return false }
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: source)) else { return false }
+        return FileManager.default.createFile(atPath: destination, contents: data, attributes: [.posixPermissions: 0o600])
+    }
+
+    /// Read-only inspection copy used only when the live file cannot be opened
+    /// directly. Never treated as a backup.
+    private static func statusFromSnapshot(target: MisDBTarget) -> MisDBStatus? {
         let fm = FileManager.default
         let dir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("vesper-misdb-status-\(UUID().uuidString)", isDirectory: true)
-        guard (try? fm.createDirectory(at: dir, withIntermediateDirectories: true)) != nil else {
+        guard (try? fm.createDirectory(at: dir, withIntermediateDirectories: true)) != nil else { return nil }
+        defer { try? fm.removeItem(at: dir) }
+        let copy = dir.appendingPathComponent("mis.db").path
+        guard copySmallFile(target.path, to: copy) else { return nil }
+        for suffix in ["-wal", "-journal"] {
+            let src = target.path + suffix
+            if fm.fileExists(atPath: src) {
+                _ = copySmallFile(src, to: copy + suffix)
+            }
+        }
+        return statusDirect(path: copy, target: target)
+    }
+
+    // MARK: - Install / remove triggers
+
+    static func installBypass(cleanRejections: Bool, target: MisDBTarget = .primary) -> (ok: Bool, message: String) {
+        serialized { installBypassUnlocked(cleanRejections: cleanRejections, target: target) }
+    }
+
+    private static func installBypassUnlocked(cleanRejections: Bool, target: MisDBTarget) -> (ok: Bool, message: String) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: target.path) else {
+            return (false, "mis.db was not found at \(target.path).")
+        }
+        _ = ensureSandboxAccess()
+        let entered = withWindowRequired(target: target) { () -> (ok: Bool, message: String) in
+            installBody(cleanRejections: cleanRejections, target: target)
+        }
+        guard var result = entered.value else {
+            return (false, windowUnavailableMessage())
+        }
+        if entered.status < 0 && !result.ok {
+            result.message += " \(windowUnavailableMessage())"
+        }
+        return result
+    }
+
+    private static func installBody(cleanRejections: Bool, target: MisDBTarget) -> (ok: Bool, message: String) {
+        if let fileError = MisDBInspector.isRegularSafeFile(target.path) {
+            return (false, "Refusing to modify mis.db: \(fileError).")
+        }
+        _ = ensureSandboxAccess()
+        let writableNote = ensureLiveWritableBody(target: target, force: false)
+
+        // Always take a verified backup before any mutation.
+        let backupResult = backupLiveDetailedUnlocked(target: target)
+        guard let backup = backupResult.backup else {
+            let reason = backupResult.error ?? "unknown error"
+            return (false, "Could not create a verified mis.db backup on \(target.label) (\(reason)); nothing was changed.")
+        }
+
+        var lastError: String?
+        var lastPermissionFailure = false
+        for attempt in 0..<3 {
+            if attempt > 0 {
+                _ = ensureSandboxAccess()
+                _ = ensureLiveWritableBody(target: target, force: true)
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+            let opened = openChecked(target.path, readonly: false,
+                                     createIfMissing: false, busyMS: 4000)
+            guard let db = opened.0 else {
+                lastError = opened.1 ?? "Could not open mis.db."
+                lastPermissionFailure = isReadonlyOrPermissionFailure(lastError ?? "")
+                continue
+            }
+            defer { sqlite3_close(db) }
+
+            let result = installOn(db: db, cleanRejections: cleanRejections, target: target, backup: backup)
+            if result.ok { return result }
+            lastError = result.message
+            lastPermissionFailure = isReadonlyOrPermissionFailure(result.message)
+            if !lastPermissionFailure && !isBusyError(db) { break }
+        }
+        var message = "Could not install mis.db bypass triggers on \(target.label): \(lastError ?? "unknown error")."
+        if lastPermissionFailure { message += " \(livePermissionSummary(target: target))." }
+        message = annotate(message, with: writableNote)
+        message += " Backup: Documents/ModBackups/MisDB/\(backup.name)."
+        return (false, message)
+    }
+
+    private static func rollback(_ db: OpaquePointer) -> String? {
+        if sqlite3_get_autocommit(db) == 0 {
+            return exec(db, "ROLLBACK")
+        }
+        return nil
+    }
+
+    private static func beginImmediate(_ db: OpaquePointer) -> String? {
+        for attempt in 0..<5 {
+            if let error = exec(db, "BEGIN IMMEDIATE") {
+                if isBusyError(db) && attempt < 4 {
+                    Thread.sleep(forTimeInterval: 0.2)
+                    continue
+                }
+                return error
+            }
             return nil
         }
-        defer { try? fm.removeItem(at: dir) }
-        let copy = dir.appendingPathComponent("mis.db")
-        for suffix in ["-wal", "-journal"] {
-            let src = dbPath + suffix
-            if fm.fileExists(atPath: src) {
-                do { try fm.copyItem(atPath: src, toPath: copy.path + suffix) }
-                catch { return nil }
-            }
-        }
-        do { try fm.copyItem(atPath: dbPath, toPath: copy.path) }
-        catch { return nil }
-        let (snapshotDB, _) = open(copy.path, readonly: true, busyMS: 500)
-        guard let db = snapshotDB else { return nil }
-        let result = statusFrom(db)
-        sqlite3_close(db)
-        if result.error != nil { return nil }
-        return result.status
+        return lastError(db)
     }
 
-    /// Open and read mis.db. Must run inside `withWindow` so any ownership
-    /// fallback and the retried open/query all execute while a path window
-    /// (when one is needed) is open.
-    private static func statusBody() -> MisDBStatus {
-        var st = MisDBStatus()
-        st.checked = true
-        st.exists = true
-        var ownNote: String?
-
-        var (dbOpt, openErr) = open(dbPath, readonly: true, busyMS: 700)
-        if dbOpt == nil {
-            // Prefer reading a private snapshot over mutating ownership just
-            // to display status. Fall back to ownership only if copying fails.
-            if let snapshot = statusFromSnapshot() { return snapshot }
-            ownNote = ensureLiveWritable(force: false)
-            (dbOpt, openErr) = open(dbPath, readonly: true, busyMS: 700)
-            if dbOpt == nil {
-                (dbOpt, openErr) = open(dbPath, readonly: false, busyMS: 700)
-            }
+    private static func installOn(db: OpaquePointer, cleanRejections: Bool, target: MisDBTarget,
+                                  backup: MisDBBackup) -> (ok: Bool, message: String) {
+        if let error = exec(db, "PRAGMA foreign_keys = ON") {
+            return (false, "Could not enable foreign keys: \(error).")
         }
-        guard let db = dbOpt else {
-            st.error = annotate(openErr ?? "Could not open mis.db.", with: ownNote)
-            return st
+        guard scalar(db, "PRAGMA foreign_keys") == 1 else {
+            return (false, "PRAGMA foreign_keys could not be enabled.")
         }
-        let first = statusFrom(db)
-        sqlite3_close(db)
-        if let readError = first.error {
-            // A readonly connection can open a root-owned WAL database yet fail
-            // on the first query; try a non-mutating snapshot before forcing
-            // ownership/dir access and retrying once.
-            if let snapshot = statusFromSnapshot() { return snapshot }
-            let forceNote = ensureLiveWritable(force: true)
-            if let forceNote { ownNote = forceNote }
-            var (db2, err2) = open(dbPath, readonly: true, busyMS: 700)
-            if db2 == nil { (db2, err2) = open(dbPath, readonly: false, busyMS: 700) }
-            guard let db2 else {
-                var out = first.status
-                out.error = annotate(readError, with: ownNote)
-                return out
-            }
-            let second = statusFrom(db2)
-            sqlite3_close(db2)
-            if let secondError = second.error {
-                var out = second.status
-                out.error = annotate(secondError, with: ownNote)
-                return out
-            }
-            return second.status
+        let schema = MisDBInspector.introspect(db)
+        guard schema.recognizable else {
+            return (false, "mis.db opened but has no recognisable schema.")
         }
-        return first.status
-    }
-
-    // MARK: - Write
-
-    private struct WriteAttemptResult {
-        let ok: Bool
-        let message: String
-        let retryable: Bool
-    }
-
-    private static func installOn(_ db: OpaquePointer, cleanRejections: Bool,
-                                  backupName: String) -> WriteAttemptResult {
-        _ = exec(db, "PRAGMA foreign_keys = ON;")
-        if let error = exec(db, "BEGIN IMMEDIATE;") {
-            return WriteAttemptResult(ok: false,
-                message: "Could not lock mis.db (\(error)). Nothing was changed.",
-                retryable: isReadonlyOrPermissionFailure(error))
+        guard schema.usableSchema else {
+            return (false, "Unsupported mis.db schema version \(schema.schemaVersion ?? "missing").")
+        }
+        let triggers = MisDBBypassPlanner.triggers(for: schema)
+        guard !triggers.isEmpty else {
+            return (false, "No trigger could be generated for this schema.")
         }
 
-        func fail(_ reason: String) -> WriteAttemptResult {
-            _ = exec(db, "ROLLBACK;")
-            return WriteAttemptResult(ok: false,
-                message: reason + " Backup: Documents/ModBackups/MisDB/\(backupName).",
-                retryable: isReadonlyOrPermissionFailure(reason))
-        }
-
-        if let error = exec(db, dropSQL) {
-            return fail("Could not reset existing triggers: \(error).")
-        }
-
-        var cleared = ""
+        var clearedText = ""
         if cleanRejections {
-            let rejected = scalar(db, "SELECT COUNT(*) FROM online_auth WHERE is_rejected != 0 OR is_rejected_by_whole_profile != 0") ?? 0
-            let banned = (scalar(db, "SELECT COUNT(*) FROM banned_profile_uuids") ?? 0)
-                + (scalar(db, "SELECT COUNT(*) FROM banned_cdhashes") ?? 0)
-            if let error = exec(db, cleanupSQL) {
-                return fail("Could not clear existing rejections: \(error).")
+            let bannedUUIDs = schema.hasTable("banned_profile_uuids")
+                ? (scalar(db, "SELECT COUNT(*) FROM banned_profile_uuids") ?? 0) : 0
+            let bannedHashes = schema.hasTable("banned_cdhashes")
+                ? (scalar(db, "SELECT COUNT(*) FROM banned_cdhashes") ?? 0) : 0
+            let authCols = schema.tables["online_auth"] ?? []
+            let hasRejected = authCols.contains("is_rejected")
+            let hasWhole = authCols.contains("is_rejected_by_whole_profile")
+            var rejected = 0
+            if hasRejected && hasWhole {
+                rejected = scalar(db, "SELECT COUNT(*) FROM online_auth WHERE is_rejected != 0 OR is_rejected_by_whole_profile != 0") ?? 0
+            } else if hasRejected {
+                rejected = scalar(db, "SELECT COUNT(*) FROM online_auth WHERE is_rejected != 0") ?? 0
+            } else if hasWhole {
+                rejected = scalar(db, "SELECT COUNT(*) FROM online_auth WHERE is_rejected_by_whole_profile != 0") ?? 0
             }
-            cleared = " Cleared \(rejected) rejected auth row(s) and \(banned) ban row(s); reset auth timers."
+            clearedText = "Cleared \(rejected) rejected auth row(s) and \(bannedUUIDs + bannedHashes) ban row(s); reset auth timers. "
         }
 
-        if let error = exec(db, installSQL) {
-            return fail("Could not create the trigger set: \(error).")
+        if let error = beginImmediate(db) {
+            return (false, "Could not start transaction: \(error).")
         }
-
-        // Prove all eight triggers exist before committing.
-        let created = Set(stringList(db, "SELECT name FROM sqlite_master WHERE type='trigger'"))
-        let missing = managedTriggers.filter { !created.contains($0) }
-        guard missing.isEmpty else {
-            return fail("Trigger verification failed; missing: \(missing.joined(separator: ", ")).")
+        // Drop every known trigger name, including stale definitions.
+        if let error = exec(db, MisDBBypassPlanner.dropSQL(names: managedTriggers)) {
+            let rb = rollback(db)
+            return (false, "Could not drop old triggers: \(error)\(rb.map { " (rollback: \($0))" } ?? "").")
         }
-
-        if let error = exec(db, "COMMIT;") {
-            _ = exec(db, "ROLLBACK;")
-            return WriteAttemptResult(ok: false,
-                message: "Commit failed: \(error). Backup: Documents/ModBackups/MisDB/\(backupName).",
-                retryable: isReadonlyOrPermissionFailure(error))
+        if cleanRejections {
+            let cleanup = MisDBBypassPlanner.cleanupSQL(for: schema)
+            if !cleanup.isEmpty, let error = exec(db, cleanup) {
+                let rb = rollback(db)
+                return (false, "Could not clear bans/rejections: \(error)\(rb.map { " (rollback: \($0))" } ?? "").")
+            }
         }
-        return WriteAttemptResult(ok: true,
-            message: "Mis.db bypass installed (8 triggers).\(cleared) Backup: Documents/ModBackups/MisDB/\(backupName).",
-            retryable: false)
+        for trigger in triggers {
+            if let error = exec(db, trigger.sql) {
+                let rb = rollback(db)
+                return (false, "Could not create \(trigger.name): \(error)\(rb.map { " (rollback: \($0))" } ?? "").")
+            }
+        }
+        let defs = triggerDefinitions(db)
+        let valid = validTriggerNames(defs: defs, expected: triggers)
+        guard valid.count == triggers.count else {
+            let missing = triggers.map { $0.name }.filter { !valid.contains($0) }
+            let rb = rollback(db)
+            return (false, "Trigger verification failed (invalid: \(missing.joined(separator: ", ")))\(rb.map { " (rollback: \($0))" } ?? "").")
+        }
+        if let error = exec(db, "COMMIT") {
+            let rb = rollback(db)
+            return (false, "Could not commit trigger install: \(error)\(rb.map { " (rollback: \($0))" } ?? "").")
+        }
+        return (true, "Mis.db bypass installed (\(triggers.count) triggers on \(target.label)). \(clearedText)Backup: Documents/ModBackups/MisDB/\(backup.name).")
     }
 
-    static func installBypass(cleanRejections: Bool) -> (ok: Bool, message: String) {
-        guard FileManager.default.fileExists(atPath: dbPath) else {
-            return (false, "mis.db was not found at \(dbPath).")
-        }
-        _ = ensureSandboxAccess()
-        let entered = withWindowStatus {
-            installBypassBody(cleanRejections: cleanRejections)
-        }
-        if entered.status < 0, !entered.value.ok {
-            return (false, "\(entered.value.message) \(windowUnavailableMessage())")
-        }
-        return entered.value
+    static func removeBypass(target: MisDBTarget = .primary) -> (ok: Bool, message: String) {
+        serialized { removeBypassUnlocked(target: target) }
     }
 
-    private static func installBypassBody(cleanRejections: Bool) -> (ok: Bool, message: String) {
-        // Make mis.db (and its WAL/SHM/dir) writable before SQLite opens it.
-        _ = ensureSandboxAccess()
-        var ownNote = ensureLiveWritable(force: false)
-        // Always take a verified backup before changing the live database.
-        let backedUp = backupLiveDetailed()
-        guard let backup = backedUp.backup else {
-            let detail = backedUp.error ?? "unknown error"
-            return (false, "Could not create a verified mis.db backup (\(detail)); nothing was changed.")
+    private static func removeBypassUnlocked(target: MisDBTarget) -> (ok: Bool, message: String) {
+        guard FileManager.default.fileExists(atPath: target.path) else {
+            return (false, "mis.db was not found at \(target.path).")
         }
-        let backupName = backup.name
+        _ = ensureSandboxAccess()
+        let entered = withWindowRequired(target: target) { () -> (ok: Bool, message: String) in
+            removeBody(target: target)
+        }
+        guard var result = entered.value else {
+            return (false, windowUnavailableMessage())
+        }
+        if entered.status < 0 && !result.ok {
+            result.message += " \(windowUnavailableMessage())"
+        }
+        return result
+    }
 
-        // SQLite silently falls back to a read-only connection when O_RDWR is
-        // denied, which only surfaces later as "attempt to write a readonly
-        // database" at CREATE TRIGGER. open() rejects that connection now,
-        // and any read-only/permission error triggers a forced ownership
-        // retry (including files/sidecars recreated by a daemon).
+    private static func removeBody(target: MisDBTarget) -> (ok: Bool, message: String) {
+        if let fileError = MisDBInspector.isRegularSafeFile(target.path) {
+            return (false, "Refusing to modify mis.db: \(fileError).")
+        }
+        _ = ensureSandboxAccess()
+        let writableNote = ensureLiveWritableBody(target: target, force: false)
+
+        let backupResult = backupLiveDetailedUnlocked(target: target)
+        guard let backup = backupResult.backup else {
+            return (false, "Could not create a verified mis.db backup on \(target.label) (\(backupResult.error ?? "unknown error")); nothing was changed.")
+        }
+
+        var lastError: String?
+        var lastPermissionFailure = false
         for attempt in 0..<3 {
-            let (dbOpt, openErr) = open(dbPath, readonly: false, busyMS: 5000)
-            guard let db = dbOpt else {
-                if attempt < 2, ensureSandboxAccess() {
-                    let forced = ensureLiveWritable(force: true)
-                    if let forced { ownNote = forced }
-                    usleep(200_000)
-                    continue
-                }
-                let detail = "\(openErr ?? "unknown error"). \(livePermissionSummary())"
-                return (false, annotate("Could not open mis.db for writing: \(detail)", with: ownNote))
+            if attempt > 0 {
+                _ = ensureSandboxAccess()
+                _ = ensureLiveWritableBody(target: target, force: true)
+                Thread.sleep(forTimeInterval: 0.2)
             }
-            let result = installOn(db, cleanRejections: cleanRejections,
-                                   backupName: backupName)
-            sqlite3_close(db)
-            if result.ok { return (true, result.message) }
-            if result.retryable && attempt < 2 && ensureSandboxAccess() {
-                let forced = ensureLiveWritable(force: true)
-                if let forced { ownNote = forced }
-                usleep(200_000)
+            let opened = openChecked(target.path, readonly: false,
+                                     createIfMissing: false, busyMS: 4000)
+            guard let db = opened.0 else {
+                lastError = opened.1 ?? "Could not open mis.db."
+                lastPermissionFailure = isReadonlyOrPermissionFailure(lastError ?? "")
                 continue
             }
-            let suffix = result.retryable ? " \(livePermissionSummary())" : ""
-            return (false, annotate(result.message + suffix, with: ownNote))
-        }
-        return (false, annotate(
-            "Could not write mis.db after retrying ownership and permissions. \(livePermissionSummary())",
-            with: ownNote))
-    }
-
-    private static func removeOn(_ db: OpaquePointer) -> WriteAttemptResult {
-        let before = Set(stringList(db, "SELECT name FROM sqlite_master WHERE type='trigger'"))
-        let present = managedTriggers.filter { before.contains($0) }
-        guard !present.isEmpty else {
-            return WriteAttemptResult(ok: false,
-                message: "None of the Vesper bypass triggers are installed.",
-                retryable: false)
-        }
-        if let error = exec(db, "BEGIN IMMEDIATE;") {
-            return WriteAttemptResult(ok: false,
-                message: "Could not lock mis.db: \(error).",
-                retryable: isReadonlyOrPermissionFailure(error))
-        }
-        if let error = exec(db, dropSQL) {
-            _ = exec(db, "ROLLBACK;")
-            return WriteAttemptResult(ok: false,
-                message: "Could not drop triggers: \(error).",
-                retryable: isReadonlyOrPermissionFailure(error))
-        }
-        if let error = exec(db, "COMMIT;") {
-            _ = exec(db, "ROLLBACK;")
-            return WriteAttemptResult(ok: false,
-                message: "Commit failed: \(error).",
-                retryable: isReadonlyOrPermissionFailure(error))
-        }
-        return WriteAttemptResult(ok: true,
-            message: "Removed \(present.count) bypass trigger(s). The last backup is kept in Documents/ModBackups/MisDB.",
-            retryable: false)
-    }
-
-    static func removeBypass() -> (ok: Bool, message: String) {
-        guard FileManager.default.fileExists(atPath: dbPath) else {
-            return (false, "mis.db was not found at \(dbPath).")
-        }
-        _ = ensureSandboxAccess()
-        let entered = withWindowStatus { removeBypassBody() }
-        if entered.status < 0, !entered.value.ok {
-            return (false, "\(entered.value.message) \(windowUnavailableMessage())")
-        }
-        return entered.value
-    }
-
-    private static func removeBypassBody() -> (ok: Bool, message: String) {
-        _ = ensureSandboxAccess()
-        var ownNote = ensureLiveWritable(force: false)
-        for attempt in 0..<3 {
-            let (dbOpt, openErr) = open(dbPath, readonly: false, busyMS: 5000)
-            guard let db = dbOpt else {
-                if attempt < 2, ensureSandboxAccess() {
-                    let forced = ensureLiveWritable(force: true)
-                    if let forced { ownNote = forced }
-                    usleep(200_000)
-                    continue
-                }
-                let detail = "\(openErr ?? "unknown error"). \(livePermissionSummary())"
-                return (false, annotate("Could not open mis.db for writing: \(detail)", with: ownNote))
-            }
-            let result = removeOn(db)
-            sqlite3_close(db)
-            if result.ok { return (true, result.message) }
-            if result.retryable && attempt < 2 && ensureSandboxAccess() {
-                let forced = ensureLiveWritable(force: true)
-                if let forced { ownNote = forced }
-                usleep(200_000)
+            defer { sqlite3_close(db) }
+            if let error = beginImmediate(db) {
+                lastError = "Could not start transaction: \(error)."
+                lastPermissionFailure = isReadonlyOrPermissionFailure(lastError ?? "")
+                if !isBusyError(db) { break }
                 continue
             }
-            let suffix = result.retryable ? " \(livePermissionSummary())" : ""
-            return (false, annotate(result.message + suffix, with: ownNote))
-        }
-        return (false, annotate(
-            "Could not write mis.db after retrying ownership and permissions. \(livePermissionSummary())",
-            with: ownNote))
-    }
-
-    /// Last-resort snapshot: copy mis.db plus its WAL/journal sidecars and
-    /// verify the copy by opening it through SQLite. Replaying the WAL on the
-    /// verified copy yields a consistent database even if the online backup
-    /// API is blocked by locks or a read-only WAL connection.
-    static func rawSnapshotBackup(to dir: URL) -> String? {
-        let entered = withWindowStatus { rawSnapshotBackupBody(to: dir) }
-        if entered.status < 0 {
-            return entered.value.map { "\($0); \(windowUnavailableMessage())" }
-                ?? windowUnavailableMessage()
-        }
-        return entered.value
-    }
-
-    private static func rawSnapshotBackupBody(to dir: URL) -> String? {
-        let fm = FileManager.default
-        let destination = dir.appendingPathComponent("mis.db")
-        if ensureSandboxAccess() {
-            _ = FileTools.makeReadable([dbPath, dbPath + "-wal", dbPath + "-journal"])
-        }
-        var lastVerification = "copy failed"
-        for attempt in 0..<2 {
-            removeDatabaseFiles(at: destination.path)
-            do {
-                if fm.fileExists(atPath: dbPath + "-wal") {
-                    try fm.copyItem(atPath: dbPath + "-wal", toPath: destination.path + "-wal")
-                }
-                if fm.fileExists(atPath: dbPath + "-journal") {
-                    try fm.copyItem(atPath: dbPath + "-journal", toPath: destination.path + "-journal")
-                }
-                try fm.copyItem(atPath: dbPath, toPath: destination.path)
-            } catch {
-                return "raw snapshot copy failed: \(error.localizedDescription)"
+            let before = triggerDefinitions(db)
+            let installed = managedTriggers.filter { before[$0] != nil }
+            if installed.isEmpty {
+                _ = rollback(db)
+                return (false, "None of the Vesper bypass triggers are installed on \(target.label).")
             }
-            if let verifyError = verifyDatabase(destination.path) {
-                lastVerification = verifyError
-                if attempt == 0 { usleep(200_000) }
-            } else {
-                try? fm.removeItem(atPath: destination.path + "-shm")
-                return nil
+            if let error = exec(db, MisDBBypassPlanner.dropSQL(names: managedTriggers)) {
+                let rb = rollback(db)
+                lastError = "Could not drop triggers: \(error)\(rb.map { " (rollback: \($0))" } ?? "")."
+                break
             }
-        }
-        return "raw snapshot did not verify: \(lastVerification)"
-    }
-
-    static func backupLiveDetailed() -> (backup: MisDBBackup?, error: String?) {
-        guard FileManager.default.fileExists(atPath: dbPath) else {
-            return (nil, "mis.db was not found at \(dbPath).")
-        }
-        _ = ensureSandboxAccess()
-        let entered = withWindowStatus { backupLiveDetailedBody() }
-        if entered.status < 0 {
-            let earlier = entered.value.error.map { "\($0); " } ?? ""
-            return (nil, "\(earlier)\(windowUnavailableMessage())")
-        }
-        return entered.value
-    }
-
-    private static func backupLiveDetailedBody() -> (backup: MisDBBackup?, error: String?) {
-        let fm = FileManager.default
-        let parent = FileTools.backupFolder(for: "MisDB")
-        guard let dir = FileTools.uniqueDirectory(in: parent, stamp: FileTools.stamp()) else {
-            return (nil, "Could not create a backup folder in Documents/ModBackups/MisDB.")
-        }
-        let destination = dir.appendingPathComponent("mis.db")
-
-        var ownNote: String?
-        if ensureSandboxAccess() {
-            ownNote = ensureLiveWritable(force: false)
-        }
-        var onlineError = backupDatabase(from: dbPath, to: destination.path)
-        if onlineError != nil, ensureSandboxAccess() {
-            let forced = ensureLiveWritable(force: true)
-            if let forced { ownNote = forced }
-            for suffix in ["-wal", "-shm", "-journal", ""] {
-                try? fm.removeItem(atPath: destination.path + suffix)
+            let after = triggerDefinitions(db)
+            let remaining = managedTriggers.filter { after[$0] != nil }
+            guard remaining.isEmpty else {
+                let rb = rollback(db)
+                lastError = "Trigger verification failed; still present: \(remaining.joined(separator: ", "))\(rb.map { " (rollback: \($0))" } ?? "")."
+                break
             }
-            onlineError = backupDatabase(from: dbPath, to: destination.path)
-        }
-
-        if let onlineError {
-            let rawError = rawSnapshotBackup(to: dir)
-            if let rawError {
-                try? fm.removeItem(at: dir)
-                let online = annotate(onlineError, with: ownNote)
-                return (nil, "online backup failed (\(online)); \(rawError)")
+            if let error = exec(db, "COMMIT") {
+                let rb = rollback(db)
+                lastError = "Could not commit trigger removal: \(error)\(rb.map { " (rollback: \($0))" } ?? "")."
+                break
             }
-        } else if let verifyError = verifyDatabase(destination.path) {
-            let rawError = rawSnapshotBackup(to: dir)
-            if let rawError {
-                try? fm.removeItem(at: dir)
-                return (nil, "backup verification failed (\(verifyError)); \(rawError)")
+            return (true, "Removed \(installed.count) bypass trigger(s) on \(target.label). Backup: Documents/ModBackups/MisDB/\(backup.name).")
+        }
+        var message = "Could not remove mis.db bypass triggers on \(target.label): \(lastError ?? "unknown error")."
+        if lastPermissionFailure { message += " \(livePermissionSummary(target: target))." }
+        message = annotate(message, with: writableNote)
+        message += " Backup: Documents/ModBackups/MisDB/\(backup.name)."
+        return (false, message)
+    }
+
+    // MARK: - All-location operations
+
+    static func existingTargets() -> [MisDBTarget] {
+        MisDBLocations.existingTargets().filter { $0.exists }.map { $0.target }
+    }
+
+    static func installAll(cleanRejections: Bool) -> (ok: Bool, message: String) {
+        serialized {
+            let targets = existingTargets()
+            guard !targets.isEmpty else {
+                return (false, "No mis.db was found at any known location.")
             }
-        }
-
-        let size = (FileTools.readData(destination.path) ?? Data()).count
-        return (MisDBBackup(url: destination, byteCount: size), nil)
-    }
-
-    static func backupLive() -> MisDBBackup? {
-        backupLiveDetailed().backup
-    }
-
-    static func restore(from backupURL: URL) -> (ok: Bool, message: String) {
-        let source = backupURL.path
-        guard FileManager.default.fileExists(atPath: source) else {
-            return (false, "The backup database is missing.")
-        }
-        if let error = verifyDatabase(source) {
-            return (false, "Backup rejected: \(error)")
-        }
-        _ = ensureSandboxAccess()
-        let entered = withWindowStatus { restoreBody(from: backupURL) }
-        if entered.status < 0, !entered.value.ok {
-            return (false, "\(entered.value.message) \(windowUnavailableMessage())")
-        }
-        return entered.value
-    }
-
-    private static func restoreBody(from backupURL: URL) -> (ok: Bool, message: String) {
-        let source = backupURL.path
-        let ownNote = ensureLiveWritable(force: false)
-        // Keep a verified safety copy of the live database before replacing
-        // it; if that copy cannot be made, do not touch the live file.
-        let safety = backupLiveDetailed()
-        guard let safetyBackup = safety.backup else {
-            return (false, annotate(
-                "Restore cancelled: could not back up the current mis.db first (\(safety.error ?? "unknown error")).",
-                with: ownNote))
-        }
-        if let error = backupDatabase(from: source, to: dbPath,
-                                      removeDestination: false) {
-            let rollback = backupDatabase(from: safetyBackup.url.path, to: dbPath,
-                                          removeDestination: false)
-            let rollbackNote = rollback == nil
-                ? " The previous database was restored from the safety backup."
-                : " Rolling back from the safety backup also failed (\(rollback ?? "unknown")); restore it manually from \(safetyBackup.url.path)."
-            return (false, annotate("Restore failed: \(error). \(livePermissionSummary()).\(rollbackNote)",
-                                    with: ownNote))
-        }
-        if let error = verifyDatabase(dbPath) {
-            let rollback = backupDatabase(from: safetyBackup.url.path, to: dbPath,
-                                          removeDestination: false)
-            let rollbackVerified = rollback == nil && verifyDatabase(dbPath) == nil
-            let rollbackNote = rollbackVerified
-                ? " The previous database was restored from the safety backup."
-                : " Rolling back from the safety backup failed; restore it manually from \(safetyBackup.url.path)."
-            return (false, annotate("Restore wrote mis.db but verification failed: \(error).\(rollbackNote)",
-                                    with: ownNote))
-        }
-        return (true, "Restored mis.db from \(backupURL.deletingLastPathComponent().lastPathComponent). Reboot or relaunch affected apps to be safe.")
-    }
-
-    static func listBackups() -> [MisDBBackup] {
-        let fm = FileManager.default
-        let root = FileTools.backupFolder(for: "MisDB")
-        guard let dirs = try? fm.contentsOfDirectory(
-            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
-        ) else { return [] }
-        return dirs
-            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
-            .compactMap { dir -> MisDBBackup? in
-                let db = dir.appendingPathComponent("mis.db")
-                guard fm.fileExists(atPath: db.path) else { return nil }
-                let size = (FileTools.readData(db.path) ?? Data()).count
-                return MisDBBackup(url: db, byteCount: size)
+            if targets.count == 1, targets[0] == .primary {
+                return installBypassUnlocked(cleanRejections: cleanRejections, target: .primary)
             }
-            .sorted { $0.name > $1.name }
-    }
-}
-
-@MainActor
-final class MisDBStore: ObservableObject {
-    @Published private(set) var status = MisDBStatus()
-    @Published private(set) var backups: [MisDBBackup] = []
-    @Published private(set) var isBusy = false
-    @Published private(set) var banner: String?
-    @Published private(set) var bannerIsError = false
-
-    func refresh() {
-        guard !isBusy else { return }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let nextStatus = MisDBSQL.status()
-            let nextBackups = MisDBSQL.listBackups()
-            DispatchQueue.main.async { [weak self] in
-                guard let self, !self.isBusy else { return }
-                self.status = nextStatus
-                self.backups = nextBackups
+            var messages: [String] = []
+            var allOK = true
+            var succeeded = 0
+            for target in targets {
+                let result = installBypassUnlocked(cleanRejections: cleanRejections, target: target)
+                if result.ok { succeeded += 1 } else { allOK = false }
+                messages.append("[\(target.label)] \(result.message)")
             }
+            let header = allOK
+                ? "Hardened \(succeeded) mis.db location(s)."
+                : "Hardened \(succeeded) of \(targets.count) mis.db location(s); see failures below."
+            return (allOK, ([header] + messages).joined(separator: "\n"))
         }
     }
 
-    func backupNow() {
-        guard !isBusy else { return }
-        isBusy = true
-        banner = nil
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = MisDBSQL.backupLiveDetailed()
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.isBusy = false
-                if let backup = result.backup {
-                    self.banner = "Saved a verified copy of mis.db to Documents/ModBackups/MisDB/\(backup.name)."
-                    self.bannerIsError = false
-                    UINotificationFeedbackGenerator().notificationOccurred(.success)
-                } else {
-                    self.banner = "Could not back up mis.db: \(result.error ?? "unknown error"). Nothing was changed."
-                    self.bannerIsError = true
-                    UINotificationFeedbackGenerator().notificationOccurred(.error)
-                }
-                self.refresh()
+    static func removeAll() -> (ok: Bool, message: String) {
+        serialized {
+            let targets = existingTargets()
+            guard !targets.isEmpty else {
+                return (false, "No mis.db was found at any known location.")
             }
-        }
-    }
-
-    func installBypass(cleanRejections: Bool) {
-        guard !isBusy else { return }
-        isBusy = true
-        banner = nil
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = MisDBSQL.installBypass(cleanRejections: cleanRejections)
-            DispatchQueue.main.async { [weak self] in
-                self?.apply(result)
+            if targets.count == 1, targets[0] == .primary {
+                return removeBypassUnlocked(target: .primary)
             }
-        }
-    }
-
-    func removeBypass() {
-        guard !isBusy else { return }
-        isBusy = true
-        banner = nil
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = MisDBSQL.removeBypass()
-            DispatchQueue.main.async { [weak self] in
-                self?.apply(result)
+            var messages: [String] = []
+            var allOK = true
+            var removedAny = false
+            for target in targets {
+                let result = removeBypassUnlocked(target: target)
+                if result.ok { removedAny = true } else { allOK = false }
+                messages.append("[\(target.label)] \(result.message)")
             }
+            let header = allOK
+                ? "Removed bypass triggers from \(targets.count) location(s)."
+                : (removedAny ? "Removed some triggers; see results below." : "No bypass triggers were removed.")
+            return (allOK && removedAny, ([header] + messages).joined(separator: "\n"))
         }
-    }
-
-    func restore(from backupURL: URL) {
-        guard !isBusy else { return }
-        isBusy = true
-        banner = nil
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = MisDBSQL.restore(from: backupURL)
-            DispatchQueue.main.async { [weak self] in
-                self?.apply(result)
-            }
-        }
-    }
-
-    private func apply(_ result: (ok: Bool, message: String)) {
-        isBusy = false
-        banner = result.message
-        bannerIsError = !result.ok
-        UINotificationFeedbackGenerator().notificationOccurred(result.ok ? .success : .error)
-        refresh()
     }
 }

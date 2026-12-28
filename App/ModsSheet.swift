@@ -349,15 +349,15 @@ struct ModsSheet: View {
 
     private var misBadgeText: String {
         if !access.isReady { return "Locked" }
-        if misdb.status.bypassInstalled { return "Active" }
-        if misdb.status.exists { return "Ready" }
+        if misdb.allHardened { return "Active" }
+        if misdb.statuses.contains(where: { $0.exists }) { return "Ready" }
         return "Not found"
     }
 
     private var misBadgeTint: Color {
         if !access.isReady { return VColor.muted }
-        if misdb.status.bypassInstalled { return VColor.signal }
-        return misdb.status.exists ? VColor.copper : VColor.muted
+        if misdb.allHardened { return VColor.signal }
+        return misdb.statuses.contains(where: { $0.exists }) ? VColor.copper : VColor.muted
     }
 
     private var appLimitBadgeText: String {
@@ -664,9 +664,24 @@ struct MisDBView: View {
     @State private var showInstallConfirm = false
     @State private var showCleanConfirm = false
     @State private var showRemoveConfirm = false
+    @State private var showRestoreConfirm = false
+    @State private var pendingRestore: MisDBBackup?
 
-    private var canEdit: Bool {
-        access.isReady && misdb.status.accessible && !misdb.isBusy
+    private var visibleStatuses: [MisDBStatus] {
+        let found = misdb.existingStatuses
+        if !found.isEmpty { return found }
+        if let primary = misdb.statuses.first(where: { $0.path == MisDBSQL.dbPath }) {
+            return [primary]
+        }
+        return []
+    }
+
+    private var anyEditable: Bool {
+        access.isReady && !misdb.isBusy && visibleStatuses.contains { $0.accessible }
+    }
+
+    private var anyBypass: Bool {
+        visibleStatuses.contains { $0.bypassInstalled }
     }
 
     var body: some View {
@@ -677,74 +692,38 @@ struct MisDBView: View {
                     Text("Mis.db bypass")
                         .font(.system(size: 28, weight: .semibold, design: .serif))
                         .foregroundStyle(VColor.text)
-                    ModHeaderText(text: "Since iOS 26, revocation and expiry live in mis.db instead of the MobileIdentityData plists. Vesper installs SQLite triggers that ignore ban inserts, keep online_auth trusted and stop expired profiles from being deleted.")
+                    ModHeaderText(text: "Since iOS 26, revocation and expiry live in mis.db instead of the MobileIdentityData plists. Vesper scans every accessible mis.db location, reads each database schema, and generates SQLite triggers for the tables and columns that actually exist.")
 
                     if !access.isReady {
                         InsetNote(icon: "lock.fill", tint: VColor.copper,
                                   text: "Prepare access first. mis.db is inside /private/var and is locked until Terminus opens the sandbox.")
                     }
 
-                    if let error = misdb.status.error {
-                        InsetNote(icon: "xmark.octagon.fill", tint: VColor.danger, text: error)
-                    } else if misdb.status.checked && !misdb.status.exists && access.isReady {
-                        InsetNote(icon: "questionmark.folder", tint: VColor.copper,
-                                  text: "mis.db was not found at \(MisDBSQL.dbPath) on this device.")
-                    }
-
                     ModBanner(message: misdb.banner, isError: misdb.bannerIsError)
 
-                    VStack(spacing: 9) {
-                        KeyRow(label: "DB", value: dbState, tint: misdb.status.bypassInstalled ? VColor.signal : VColor.text)
-                        KeyRow(label: "BYPASS",
-                               value: misdb.status.bypassInstalled ? "Installed (8 triggers)" : "Not installed",
-                               tint: misdb.status.bypassInstalled ? VColor.signal : VColor.copper)
-                        KeyRow(label: "SCHEMA", value: misdb.status.schemaVersion.map { "v\($0)" } ?? "—")
-                        KeyRow(label: "PROFILES", value: "\(misdb.status.profileCount) profile(s) · \(misdb.status.onlineAuthCount) auth row(s)")
-                        KeyRow(label: "REJECTED", value: "\(misdb.status.rejectedCount) rejected auth row(s)",
-                               tint: misdb.status.rejectedCount > 0 ? VColor.danger : VColor.signal)
-                        KeyRow(label: "BANNED", value: "\(misdb.status.bannedUUIDCount) UUID(s) · \(misdb.status.bannedHashCount) hash(es)",
-                               tint: (misdb.status.bannedUUIDCount + misdb.status.bannedHashCount) > 0 ? VColor.danger : VColor.signal)
-                        KeyRow(label: "TRIGGERS", value: misdb.status.triggers.isEmpty ? "None" : "\(misdb.status.triggers.count) total", tint: VColor.muted)
+                    if visibleStatuses.isEmpty {
+                        InsetNote(icon: "questionmark.folder", tint: VColor.copper,
+                                  text: "No mis.db was found yet. Primary path: \(MisDBSQL.dbPath). Refresh after preparing access, or check the alternate MobileDevice / MobileIdentityData folders.")
                     }
-                    .panel(padding: 14)
 
-                    if !misdb.status.triggers.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("TRIGGERS IN MIS.DB")
-                                .font(.vsMono(9.5, weight: .semibold))
-                                .tracking(1.4)
-                                .foregroundStyle(VColor.muted)
-                            ForEach(misdb.status.triggers.prefix(24), id: \.self) { name in
-                                Text("· \(name)")
-                                    .font(.vsMono(10))
-                                    .foregroundStyle(MisDBSQL.managedTriggers.contains(name) ? VColor.signal : VColor.muted)
-                            }
-                            if misdb.status.triggers.count > 24 {
-                                Text("+ \(misdb.status.triggers.count - 24) more")
-                                    .font(.vsMono(10))
-                                    .foregroundStyle(VColor.muted)
-                            }
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.inset))
-                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+                    ForEach(visibleStatuses, id: \.path) { status in
+                        locationCard(status)
                     }
 
                     ActionButton(
-                        title: misdb.isBusy ? "Working…" : (misdb.status.bypassInstalled ? "Reinstall bypass triggers" : "Install bypass triggers"),
+                        title: misdb.isBusy ? "Working…" : (misdb.allHardened ? "Reinstall triggers on all locations" : "Harden all mis.db locations"),
                         icon: "lock.open.fill",
                         tint: VColor.copper,
-                        enabled: canEdit
+                        enabled: anyEditable
                     ) {
                         showInstallConfirm = true
                     }
 
                     ActionButton(
-                        title: "Clear rejections & reinstall",
+                        title: "Clear rejections & harden all",
                         icon: "trash.fill",
                         tint: VColor.danger,
-                        enabled: canEdit
+                        enabled: anyEditable
                     ) {
                         showCleanConfirm = true
                     }
@@ -753,16 +732,17 @@ struct MisDBView: View {
                         Button {
                             misdb.backupNow()
                         } label: {
-                            SecondaryLabel(icon: "square.and.arrow.down", title: "Backup now")
+                            SecondaryLabel(icon: "square.and.arrow.down", title: "Backup all")
                         }
                         .buttonStyle(PressStyle())
-                        .disabled(!canEdit)
-                        .opacity(canEdit ? 1 : 0.38)
+                        .disabled(!anyEditable)
+                        .opacity(anyEditable ? 1 : 0.38)
 
                         Menu {
                             ForEach(misdb.backups) { backup in
-                                Button("Restore \(backup.name) · \(backup.label)") {
-                                    misdb.restore(from: backup.url)
+                                Button("Restore \(backup.name) · \(backup.locationLabel) · \(backup.label)\(backup.verified ? "" : " · legacy")") {
+                                    pendingRestore = backup
+                                    showRestoreConfirm = true
                                 }
                             }
                         } label: {
@@ -770,33 +750,38 @@ struct MisDBView: View {
                                            badge: misdb.backups.isEmpty ? nil : "\(misdb.backups.count)")
                         }
                         .frame(maxWidth: .infinity)
-                        .disabled(!canEdit || misdb.backups.isEmpty)
-                        .opacity(!canEdit || misdb.backups.isEmpty ? 0.38 : 1)
+                        .disabled(!anyEditable || misdb.backups.isEmpty)
+                        .opacity(!anyEditable || misdb.backups.isEmpty ? 0.38 : 1)
                     }
 
                     Button {
                         showRemoveConfirm = true
                     } label: {
-                        SecondaryLabel(icon: "xmark.circle", title: "Remove bypass triggers")
+                        SecondaryLabel(icon: "xmark.circle", title: "Remove bypass triggers on all")
                     }
                     .buttonStyle(PressStyle())
                     .frame(maxWidth: .infinity)
-                    .disabled(!canEdit || !misdb.status.bypassInstalled)
-                    .opacity(!canEdit || !misdb.status.bypassInstalled ? 0.38 : 1)
+                    .disabled(!anyEditable || !anyBypass)
+                    .opacity(!anyEditable || !anyBypass ? 0.38 : 1)
 
                     VStack(alignment: .leading, spacing: 7) {
                         Text("NOTES")
                             .font(.vsMono(9.5, weight: .semibold))
                             .tracking(1.4)
                             .foregroundStyle(VColor.muted)
-                        ModHeaderText(text: "• Installing or clearing always backs up mis.db first with SQLite's online backup API; older copies stay under Documents/ModBackups/MisDB.")
+                        ModHeaderText(text: "• Every mutation first saves a verified backup with SQLite's online backup API into Documents/ModBackups/MisDB/<timestamp>-<location>/, with a manifest recording the original path. Restore refuses unknown paths, invalid databases and page-size mismatches, and takes a safety backup + verified rollback.")
+                        ModHeaderText(text: "• Triggers are generated from the live schema (recursion-safe WHEN guards, unconditional online_auth delete protection, and a profile UPDATE guard). Installed trigger SQL is compared byte-for-byte after normalization.")
                         ModHeaderText(text: "• For an already expired certificate, set the date back before installing or launching the app, then restore the date. The triggers stop iOS from deleting those profiles later.")
                         ModHeaderText(text: "• This does not bypass OCSP blacklists. Pair it with Remove Blacklist on the main screen. Enterprise certs are not auto-trusted.")
-                        ModHeaderText(text: "• Trigger set adapted from khanhduytran0's MissedRevoke (iOS 26+), with the guarded online_auth delete trigger from LiveSimBooter's notes so profile replacement does not hit a foreign key error.")
-                        Text(MisDBSQL.dbPath)
-                            .font(.vsMono(9.5))
-                            .foregroundStyle(VColor.muted.opacity(0.75))
-                            .textSelection(.enabled)
+                        ModHeaderText(text: "• Trigger logic adapted from khanhduytran0's MissedRevoke (iOS 26+) and LiveSimBooter's provisioning-cleanup notes, hardened for schema variants and recursive trigger settings.")
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(visibleStatuses, id: \.path) { status in
+                                Text(status.path)
+                                    .font(.vsMono(9.5))
+                                    .foregroundStyle(VColor.muted.opacity(0.75))
+                                    .textSelection(.enabled)
+                            }
+                        }
                     }
                     .padding(.top, 2)
                 }
@@ -818,7 +803,7 @@ struct MisDBView: View {
                 misdb.installBypass(cleanRejections: false)
             }
         } message: {
-            Text("Vesper backs up mis.db first, then creates (or replaces) 8 SQLite triggers. Existing profiles and ban rows are not deleted.")
+            Text("Vesper backs up each discovered existing mis.db first, then creates or replaces the schema-aware SQLite trigger set. Existing profiles and ban rows are not deleted.")
         }
         .alert("Clear existing rejections?", isPresented: $showCleanConfirm) {
             Button("Cancel", role: .cancel) {}
@@ -826,7 +811,7 @@ struct MisDBView: View {
                 misdb.installBypass(cleanRejections: true)
             }
         } message: {
-            Text("Vesper backs up mis.db first, then removes banned UUID/hash rows and rejected online_auth rows, resets the auth timers, and installs the 8 bypass triggers.")
+            Text("Vesper backs up each mis.db first, then removes banned UUID/hash rows and rejected online_auth rows, resets auth timers, and installs the generated bypass triggers.")
         }
         .alert("Remove bypass triggers?", isPresented: $showRemoveConfirm) {
             Button("Cancel", role: .cancel) {}
@@ -834,15 +819,82 @@ struct MisDBView: View {
                 misdb.removeBypass()
             }
         } message: {
-            Text("Drops the 8 Vesper triggers. Existing profiles, bans and auth rows are untouched; the latest backup stays in Documents.")
+            Text("Backs up each mis.db, then drops the Vesper triggers at every accessible location. Existing profiles, bans and auth rows are untouched; backups stay in Documents.")
+        }
+        .alert("Restore mis.db backup?", isPresented: $showRestoreConfirm) {
+            Button("Cancel", role: .cancel) { pendingRestore = nil }
+            Button("Restore", role: .destructive) {
+                if let backup = pendingRestore { misdb.restore(from: backup.url) }
+                pendingRestore = nil
+            }
+        } message: {
+            if let backup = pendingRestore {
+                Text("This overwrites the live mis.db at \(backup.path) with backup \(backup.name). A verified safety backup of the current database is taken first and rolled back automatically if the restore or verification fails.")
+            } else {
+                Text("This overwrites the live mis.db with the selected backup.")
+            }
         }
     }
 
-    private var dbState: String {
-        if !access.isReady && !misdb.status.accessible { return "Locked" }
-        if !misdb.status.exists { return "Not found" }
-        if misdb.status.error != nil { return "Error" }
-        return "Found · readable"
+    @ViewBuilder
+    private func locationCard(_ status: MisDBStatus) -> some View {
+        let state: String = {
+            if !access.isReady && !status.accessible { return "Locked" }
+            if !status.exists { return "Not found" }
+            if status.error != nil { return "Error" }
+            return "Found · readable"
+        }()
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text(status.label.uppercased())
+                    .font(.vsMono(9.5, weight: .semibold))
+                    .tracking(1.4)
+                    .foregroundStyle(VColor.muted)
+                Spacer()
+                Text(status.bypassInstalled ? "HARDENED" : (status.exists ? "NOT HARDENED" : "ABSENT"))
+                    .font(.vsMono(9.5, weight: .semibold))
+                    .foregroundStyle(status.bypassInstalled ? VColor.signal : VColor.copper)
+            }
+            Text(status.path)
+                .font(.vsMono(9.5))
+                .foregroundStyle(VColor.muted.opacity(0.8))
+                .textSelection(.enabled)
+            KeyRow(label: "DB", value: state, tint: status.bypassInstalled ? VColor.signal : VColor.text)
+            KeyRow(label: "BYPASS",
+                   value: status.bypassInstalled
+                    ? "Installed (\(status.validTriggers.count)/\(status.expectedTriggerCount) triggers verified)"
+                    : "Not installed (\(status.validTriggers.count)/\(status.expectedTriggerCount) verified)",
+                   tint: status.bypassInstalled ? VColor.signal : VColor.copper)
+            KeyRow(label: "SCHEMA", value: status.schemaVersion.map { "v\($0)" } ?? "—")
+            KeyRow(label: "PROFILES", value: "\(status.profileCount) profile(s) · \(status.onlineAuthCount) auth row(s)")
+            KeyRow(label: "REJECTED", value: "\(status.rejectedCount) rejected auth row(s)",
+                   tint: status.rejectedCount > 0 ? VColor.danger : VColor.signal)
+            KeyRow(label: "BANNED", value: "\(status.bannedUUIDCount) UUID(s) · \(status.bannedHashCount) hash(es)",
+                   tint: (status.bannedUUIDCount + status.bannedHashCount) > 0 ? VColor.danger : VColor.signal)
+            KeyRow(label: "TRIGGERS", value: status.triggers.isEmpty ? "None" : "\(status.totalTriggers) total · \(status.validTriggers.count) verified", tint: VColor.muted)
+            if let error = status.error, !error.isEmpty, access.isReady || status.accessible {
+                InsetNote(icon: "xmark.octagon.fill", tint: VColor.danger, text: error)
+            }
+            if !status.triggers.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(status.triggers.prefix(16), id: \.self) { name in
+                        Text("· \(name)")
+                            .font(.vsMono(10))
+                            .foregroundStyle(status.validTriggers.contains(name) ? VColor.signal
+                                : (MisDBSQL.managedTriggers.contains(name) ? VColor.copper : VColor.muted))
+                    }
+                    if status.triggers.count > 16 {
+                        Text("+ \(status.triggers.count - 16) more")
+                            .font(.vsMono(10))
+                            .foregroundStyle(VColor.muted)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(VColor.panel))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
     }
 }
 

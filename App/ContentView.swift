@@ -76,7 +76,7 @@ struct ContentView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("All three MobileIdentityData files are backed up to Documents/BlacklistBackups first, then overwritten with an empty plist and verified.")
+            Text("Every discovered blacklist plist under the MobileIdentityData directories is backed up to Documents/BlacklistBackups with a manifest first, then overwritten with an empty plist of the same kind and verified.")
         }
         .confirmationDialog(
             "Delete all backups?",
@@ -122,7 +122,7 @@ struct ContentView: View {
 
     private var modsActiveCount: Int {
         var count = 0
-        if misdb.status.bypassInstalled { count += 1 }
+        if misdb.allHardened { count += 1 }
         count += prefs.states.values.filter { $0.loaded && $0.values.values.contains(true) }.count
         if launchd.status.otaDisabled { count += 1 }
         if launchd.status.screenTimeDisabled { count += 1 }

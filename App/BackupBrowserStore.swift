@@ -67,7 +67,7 @@ enum BackupBrowserOps {
 
         // Map/manifest files tell Vesper how to restore the .orig files next
         // to them; deleting one would orphan every backup in the folder.
-        let manifests: Set<String> = ["map.plist", "images.plist", "passjson.plist"]
+        let manifests: Set<String> = ["map.plist", "images.plist", "passjson.plist", "manifest.plist"]
         var items: [BackupItem] = []
         for child in children {
             if manifests.contains(child.lastPathComponent) { continue }

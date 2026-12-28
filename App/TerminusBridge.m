@@ -8,6 +8,7 @@
 #import <Foundation/Foundation.h>
 #import <errno.h>
 #import <fcntl.h>
+#import <stdio.h>
 #import <stdlib.h>
 #import <sys/stat.h>
 #import <sys/sysctl.h>
@@ -66,6 +67,75 @@ static NSURL *VSStateURL(NSString *name) {
     return [documents URLByAppendingPathComponent:name];
 }
 
+// Write a state file atomically and durably: temp file, full write loop,
+// fsync, rename over the destination, then fsync the parent directory.
+static BOOL VSFsyncDirectory(NSString *path) {
+    if (!path.length) return NO;
+    int fd = open(path.fileSystemRepresentation,
+                  O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return NO;
+    int result = fsync(fd);
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return result == 0;
+}
+
+static BOOL VSWriteStateFileDurable(NSString *name, NSData *data) {
+    if (![name isKindOfClass:NSString.class] || !name.length ||
+        ![data isKindOfClass:NSData.class]) return NO;
+    NSString *path = VSStateURL(name).path;
+    if (!path.length) return NO;
+    static unsigned long long sequence;
+    unsigned long long ticket;
+    @synchronized ([NSFileManager class]) {
+        sequence++;
+        ticket = sequence;
+    }
+    NSString *tempPath = [path stringByAppendingFormat:@".tmp.%d.%llu",
+        (int)getpid(), ticket];
+    const char *temp = tempPath.fileSystemRepresentation;
+    int fd = open(temp, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd < 0) return NO;
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    size_t remaining = (size_t)data.length;
+    size_t offset = 0;
+    BOOL ok = YES;
+    while (remaining > 0) {
+        ssize_t written = write(fd, bytes + offset, remaining);
+        if (written < 0) {
+            if (errno == EINTR) continue;
+            ok = NO;
+            break;
+        }
+        if (written == 0) {
+            ok = NO;
+            break;
+        }
+        offset += (size_t)written;
+        remaining -= (size_t)written;
+    }
+    if (ok) {
+        while (fsync(fd) != 0) {
+            if (errno == EINTR) continue;
+            ok = NO;
+            break;
+        }
+    }
+    if (close(fd) != 0) ok = NO;
+    if (!ok) {
+        unlink(temp);
+        return NO;
+    }
+    if (rename(temp, path.fileSystemRepresentation) != 0) {
+        unlink(temp);
+        return NO;
+    }
+    NSString *parent = [path stringByDeletingLastPathComponent];
+    if (!VSFsyncDirectory(parent)) return NO;
+    return YES;
+}
+
 // Tokens are keyed to the boot they were issued in.
 static NSString *VSBootIdentity(void) {
     NSString *session = VSSysctlString("kern.bootsessionuuid");
@@ -107,6 +177,7 @@ typedef NS_ENUM(NSInteger, VSWriteProbe) {
     VSWriteProbeMissing,
     VSWriteProbeReadOnly,
     VSWriteProbeError,
+    VSWriteProbeUnlinkBlocked,
 };
 
 static NSString *const kHomeProbePath = @"/private/var/mobile";
@@ -131,39 +202,48 @@ static NSString *VSPathWindowDirectory(void);
 static NSString *VSPathWindowStandIn(void);
 static BOOL VSRecoverStalePathWindow(void);
 static NSRecursiveLock *VSWindowOperationLock(void);
+static void VSSetWindowError(NSString *text);
 
 // Create and immediately remove a hidden probe file in `directory`.
 // Sandbox denials surface as EPERM; POSIX ownership/mode denials surface as
 // EACCES. Keeping those apart tells the UI whether ownership or the sandbox
 // is the blocker.
 static VSWriteProbe VSProbeDirectory(NSString *directory, int *errorOut) {
-    // One fixed hidden name: if the profile denies unlink for extension-only
-    // paths the probe file cannot be removed, so repeated probes reuse it
-    // instead of accumulating files in system directories.
-    NSString *probe = [directory stringByAppendingPathComponent:
-        @".vesper_sbx_probe"];
+    // Unique per process/call so a stale or concurrently-created probe file
+    // is never reused or deleted. Only a file this call created is unlinked.
+    static unsigned long long sequence;
+    unsigned long long ticket;
+    @synchronized ([NSFileManager class]) {
+        sequence++;
+        ticket = sequence;
+    }
+    NSString *name = [NSString stringWithFormat:
+        @".vesper_sbx_probe_%d_%llu_%08x", (int)getpid(), ticket,
+        (unsigned int)arc4random()];
+    NSString *probe = [directory stringByAppendingPathComponent:name];
     errno = 0;
     int fd = open(probe.fileSystemRepresentation,
-                  O_WRONLY | O_CREAT | O_EXCL, 0600);
-    if (fd < 0 && errno == EEXIST) {
-        errno = 0;
-        fd = open(probe.fileSystemRepresentation, O_WRONLY | O_CLOEXEC);
+                  O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        int code = errno;
+        if (errorOut) *errorOut = code;
+        switch (code) {
+            case EPERM: return VSWriteProbeSandboxBlocked;
+            case EACCES: return VSWriteProbeDACBlocked;
+            case ENOENT: return VSWriteProbeMissing;
+            case EROFS: return VSWriteProbeReadOnly;
+            default: return VSWriteProbeError;
+        }
     }
-    if (fd >= 0) {
-        close(fd);
-        unlink(probe.fileSystemRepresentation);
-        if (errorOut) *errorOut = 0;
-        return VSWriteProbeWritable;
+    close(fd);
+    errno = 0;
+    if (unlink(probe.fileSystemRepresentation) != 0) {
+        int code = errno ?: EPERM;
+        if (errorOut) *errorOut = code;
+        return VSWriteProbeUnlinkBlocked;
     }
-    int code = errno;
-    if (errorOut) *errorOut = code;
-    switch (code) {
-        case EPERM: return VSWriteProbeSandboxBlocked;
-        case EACCES: return VSWriteProbeDACBlocked;
-        case ENOENT: return VSWriteProbeMissing;
-        case EROFS: return VSWriteProbeReadOnly;
-        default: return VSWriteProbeError;
-    }
+    if (errorOut) *errorOut = 0;
+    return VSWriteProbeWritable;
 }
 
 // Open an existing file read-write without creating or truncating it.
@@ -202,6 +282,7 @@ static NSString *VSProbeName(VSWriteProbe probe) {
         case VSWriteProbeSandboxBlocked: return @"sandbox-blocked";
         case VSWriteProbeMissing: return @"missing";
         case VSWriteProbeReadOnly: return @"read-only-fs";
+        case VSWriteProbeUnlinkBlocked: return @"unlink-blocked";
         default: return @"error";
     }
 }
@@ -211,24 +292,12 @@ static NSString *VSProbeDetail(VSWriteProbe probe, int code) {
         [NSString stringWithFormat:@"(errno %d)", code];
 }
 
-// A created probe file can only be removed where the profile allows unlink;
-// extension-only paths may re-allow create/data/xattr but not unlink.
-static BOOL VSProbeFileLeft(NSString *directory) {
-    NSString *probe = [directory stringByAppendingPathComponent:
-        @".vesper_sbx_probe"];
-    struct stat st;
-    return lstat(probe.fileSystemRepresentation, &st) == 0;
-}
-
 static NSString *VSSandboxProbeSummary(void) {
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     int code = 0;
     VSWriteProbe home = VSProbeDirectory(kHomeProbePath, &code);
-    NSString *homeExtra = home == VSWriteProbeWritable &&
-        VSProbeFileLeft(kHomeProbePath) ? @"(unlink-blocked)" : @"";
-    [parts addObject:[NSString stringWithFormat:@"%@=%@%@%@",
-        kHomeProbePath, VSProbeName(home), VSProbeDetail(home, code),
-        homeExtra]];
+    [parts addObject:[NSString stringWithFormat:@"%@=%@%@",
+        kHomeProbePath, VSProbeName(home), VSProbeDetail(home, code)]];
 
     int traverse = VSProbeTraverse(kMobileDevicePath);
     if (traverse == 0) {
@@ -250,11 +319,8 @@ static NSString *VSSandboxProbeSummary(void) {
             (unsigned)st.st_uid, (unsigned)st.st_gid,
             (unsigned)(st.st_mode & 07777), (unsigned)st.st_flags];
     }
-    NSString *ppExtra = pp == VSWriteProbeWritable &&
-        VSProbeFileLeft(kProtectedPath) ? @"(unlink-blocked)" : @"";
-    [parts addObject:[NSString stringWithFormat:@"%@=%@%@%@%@",
-        kProtectedPath, VSProbeName(pp), VSProbeDetail(pp, code), ppExtra,
-        meta]];
+    [parts addObject:[NSString stringWithFormat:@"%@=%@%@%@",
+        kProtectedPath, VSProbeName(pp), VSProbeDetail(pp, code), meta]];
 
     code = 0;
     VSWriteProbe db = VSProbeOpenWrite(kMisDBPath, &code);
@@ -405,13 +471,27 @@ static NSDictionary *VSValidBootRecord(NSString *name) {
     return record;
 }
 
-static void VSSaveWindowState(NSString *directory, NSString *standIn) {
+static BOOL VSSaveWindowState(NSString *directory, NSString *standIn) {
     NSString *boot = VSBootIdentity();
-    if (!boot.length || !directory.length) return;
-    [@{@"boot": boot, @"stamp": VSAttemptStamp(),
+    if (!boot.length || !directory.length) return NO;
+    NSString *standInValue = standIn.length ? standIn : kWindowStandIn;
+    NSDictionary *record = @{@"boot": boot, @"stamp": VSAttemptStamp(),
        @"build": VSAppBuildTag(), @"directory": directory,
-       @"standIn": standIn ?: kWindowStandIn}
-        writeToURL:VSStateURL(kWindowStateFile) atomically:YES];
+       @"standIn": standInValue};
+    NSError *error = nil;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:record
+        format:NSPropertyListXMLFormat_v1_0 options:0 error:&error];
+    if (!data) return NO;
+    if (!VSWriteStateFileDurable(kWindowStateFile, data)) return NO;
+    NSDictionary *check = [NSDictionary
+        dictionaryWithContentsOfURL:VSStateURL(kWindowStateFile)];
+    if (![check isKindOfClass:NSDictionary.class]) return NO;
+    if (![check[@"boot"] isEqual:boot] ||
+        ![check[@"stamp"] isEqual:record[@"stamp"]] ||
+        ![check[@"build"] isEqual:record[@"build"]] ||
+        ![check[@"directory"] isEqual:directory] ||
+        ![check[@"standIn"] isEqual:standInValue]) return NO;
+    return YES;
 }
 
 static void VSClearWindowState(void) {
@@ -432,12 +512,24 @@ static NSString *VSPathWindowStandIn(void) {
         ? standIn : kWindowStandIn;
 }
 
+static BOOL VSDirectoryExistsNotSymlink(NSString *path) {
+    if (![path isKindOfClass:NSString.class] || !path.length) return NO;
+    struct stat st;
+    if (lstat(path.fileSystemRepresentation, &st) != 0) return NO;
+    return S_ISDIR(st.st_mode);
+}
+
 static BOOL VSPathWindowAvailable(void) {
     // A leftover original-pointer record means the window was not restored
     // cleanly (the app died while it was open). Do not treat the directory as
     // covered until it has been repaired on a live kernel session.
     if (VSValidBootRecord(kWindowOriginalFile)) return NO;
-    return VSPathWindowDirectory() != nil;
+    NSString *directory = VSPathWindowDirectory();
+    if (!directory) return NO;
+    NSString *standIn = VSPathWindowStandIn();
+    if (!VSDirectoryExistsNotSymlink(directory)) return NO;
+    if (!VSDirectoryExistsNotSymlink(standIn)) return NO;
+    return YES;
 }
 
 // Persist the original v_name pointer before the first vnode write so a crash
@@ -457,12 +549,22 @@ static BOOL VSSaveWindowOriginal(NSString *directory, NSString *standIn,
        @"standIn": standIn ?: kWindowStandIn,
        @"original": hex};
     NSURL *url = VSStateURL(kWindowOriginalFile);
-    if (![record writeToURL:url atomically:YES]) return NO;
+    NSError *error = nil;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:record
+        format:NSPropertyListXMLFormat_v1_0 options:0 error:&error];
+    if (!data) return NO;
+    if (!VSWriteStateFileDurable(kWindowOriginalFile, data)) {
+        VSRemoveStateFile(kWindowOriginalFile);
+        return NO;
+    }
     NSDictionary *check = [NSDictionary dictionaryWithContentsOfURL:url];
-    if (![check isKindOfClass:NSDictionary.class]) return NO;
-    if (![check[@"boot"] isEqual:boot] ||
+    if (![check isKindOfClass:NSDictionary.class] ||
+        ![check[@"boot"] isEqual:boot] ||
         ![check[@"directory"] isEqual:directory] ||
-        ![check[@"original"] isEqual:hex]) return NO;
+        ![check[@"original"] isEqual:hex]) {
+        VSRemoveStateFile(kWindowOriginalFile);
+        return NO;
+    }
     return YES;
 }
 
@@ -578,14 +680,24 @@ bool vesper_consume_cached_tokens(void) {
         return false;
     }
     NSRecursiveLock *windowLock = VSWindowOperationLock();
+    BOOL recoveryFailed = NO;
     [windowLock lock];
     if (!gWindowOpenNow && gWindowDepth == 0 &&
         VSValidBootRecord(kWindowOriginalFile)) {
         [VSKernelLock() lock];
-        VSRecoverStalePathWindow();
+        BOOL recovered = VSRecoverStalePathWindow();
         [VSKernelLock() unlock];
+        if (!recovered) {
+            recoveryFailed = YES;
+            NSString *message =
+                @"Cached tokens not consumed: a path-window swap left by an earlier run could not be restored. The original pointer is kept in Documents/.terminus_window_orig; reboot and retry.";
+            VSSetWindowError(message);
+            VSRecordStatus(message);
+            VSNote(message);
+        }
     }
     [windowLock unlock];
+    if (recoveryFailed) return false;
     BOOL anyConsumed = NO, pathWindowOnly = NO;
     BOOL escaped = VSConsumeTokens(tokens, &anyConsumed, &pathWindowOnly);
     if (escaped) {
@@ -630,6 +742,12 @@ static NSString *VSGetWindowError(void) {
     @synchronized ([NSFileManager class]) {
         return [gWindowLastError copy] ?: @"";
     }
+}
+
+static void VSMarkWindowOpen(NSString *directory, NSString *standIn) {
+    gWindowOpenNow = YES;
+    gWindowDirectory = [directory copy];
+    gWindowStandIn = [(standIn.length ? standIn : kWindowStandIn) copy];
 }
 
 static BOOL VSEnsureWindowKernel(BOOL *didInit, NSString **errorOut) {
@@ -700,6 +818,10 @@ static BOOL VSRestoreStalePathWindowLocked(NSString **errorOut) {
 // directory vnode swapped. Caller must hold VSKernelLock and must not already
 // have an initialized kernel session unless it will tolerate this closing it.
 static BOOL VSRecoverStalePathWindow(void) {
+    if (gWindowOpenNow || gWindowDepth > 0) {
+        VSNote(@"path-window recovery skipped: a path window is active");
+        return NO;
+    }
     if (!VSValidBootRecord(kWindowOriginalFile)) return YES;
     BOOL initialized = NO;
     NSString *error = nil;
@@ -779,6 +901,8 @@ static int VSEstablishWindowLocked(BOOL keepOpen, NSString **errorOut) {
             // record, leaving the first directory renamed. Otherwise the
             // emergency restore already put the real name back.
             if (krw_path_window_is_open(dir)) {
+                VSMarkWindowOpen(dir, standIn);
+                VSSetWindowError(lastError);
                 if (errorOut) *errorOut = lastError;
                 return -1;
             }
@@ -792,17 +916,33 @@ static int VSEstablishWindowLocked(BOOL keepOpen, NSString **errorOut) {
         // file) is the ownership fallback's job; only a sandbox denial there
         // means the path window did not redirect the file's sandbox check.
         BOOL ok = pp == VSWriteProbeWritable && db != VSWriteProbeSandboxBlocked;
-        NSString *ppExtra = pp == VSWriteProbeWritable &&
-            VSProbeFileLeft(kProtectedPath) ? @"(unlink-blocked)" : @"";
         VSNote([NSString stringWithFormat:
-            @"Path window %@ -> %@ probe: ProvisioningProfiles=%@%@%@ mis.db=%@%@",
+            @"Path window %@ -> %@ probe: ProvisioningProfiles=%@%@ mis.db=%@%@",
             dir, standIn, VSProbeName(pp), VSProbeDetail(pp, ppCode),
-            ppExtra, VSProbeName(db), VSProbeDetail(db, dbCode)]);
+            VSProbeName(db), VSProbeDetail(db, dbCode)]);
         if (ok && keepOpen) {
-            VSSaveWindowState(dir, standIn);
-            gWindowOpenNow = YES;
-            gWindowDirectory = [dir copy];
-            gWindowStandIn = [standIn copy];
+            if (!VSSaveWindowState(dir, standIn)) {
+                NSString *saveError = [NSString stringWithFormat:
+                    @"could not persist path window state for %@ -> %@",
+                    dir, standIn];
+                VSNote([@"Path window " stringByAppendingString:saveError]);
+                NSString *closeFailure = nil;
+                int closed = krw_path_window(dir, standIn, NO, 0, nil,
+                    ^(NSString *line) { VSNote(line); }, &closeFailure);
+                if (closed != 1) {
+                    VSMarkWindowOpen(dir, standIn);
+                    lastError = [NSString stringWithFormat:
+                        @"%@; close %@ failed: %@", saveError, dir,
+                        closeFailure ?: @"unknown"];
+                } else {
+                    VSRemoveStateFile(kWindowOriginalFile);
+                    lastError = saveError;
+                }
+                VSSetWindowError(lastError);
+                if (errorOut) *errorOut = lastError;
+                return -1;
+            }
+            VSMarkWindowOpen(dir, standIn);
             return 1;
         }
         NSString *closeFailure = nil;
@@ -812,12 +952,22 @@ static int VSEstablishWindowLocked(BOOL keepOpen, NSString **errorOut) {
             lastError = [NSString stringWithFormat:@"close %@ failed: %@",
                 dir, closeFailure ?: @"unknown"];
             VSNote([@"Path window " stringByAppendingString:lastError]);
+            VSMarkWindowOpen(dir, standIn);
+            VSSetWindowError(lastError);
             if (errorOut) *errorOut = lastError;
             return -1;
         }
         VSRemoveStateFile(kWindowOriginalFile);
         if (ok) {
-            VSSaveWindowState(dir, standIn);
+            if (!VSSaveWindowState(dir, standIn)) {
+                lastError = [NSString stringWithFormat:
+                    @"could not persist path window state for %@ -> %@",
+                    dir, standIn];
+                VSNote([@"Path window " stringByAppendingString:lastError]);
+                VSSetWindowError(lastError);
+                if (errorOut) *errorOut = lastError;
+                return -1;
+            }
             return 1;
         }
         lastError = [NSString stringWithFormat:
@@ -858,7 +1008,10 @@ static int VSEnterWindowOuter(void) {
     @autoreleasepool {
         // A previous leave failed to close the window; keep reusing it and
         // let the next leave retry the close.
-        if (gWindowOpenNow) return 1;
+        if (gWindowOpenNow) {
+            VSSetWindowError(nil);
+            return 1;
+        }
         BOOL stale = VSValidBootRecord(kWindowOriginalFile) != nil;
         if (!stale &&
             VSProbeDirectory(kProtectedPath, NULL) == VSWriteProbeWritable) {
@@ -993,6 +1146,14 @@ void vesper_misdb_window_leave(void) {
 
 static int VSSandboxEscapeLocked(void) {
     @autoreleasepool {
+        if (gWindowOpenNow || gWindowDepth > 0) {
+            NSString *message =
+                @"Stopped: a mis.db path window is active; finish the mis.db operation before running sandbox escape.";
+            VSSetWindowError(message);
+            VSRecordStatus(message);
+            VSNote(message);
+            return -12;
+        }
         if (!vesper_build_supported()) {
             NSString *message =
                 @"Terminus supports arm64e iPhones/iPads on iOS 27.0–27.2.1 release builds (24A/24B) only.";
@@ -1010,6 +1171,17 @@ static int VSSandboxEscapeLocked(void) {
                 (long)panics];
             VSRecordStatus(message);
             return -10;
+        }
+        // The sandbox may already have become live after this call waited on
+        // the lock; skip the kernel bring-up in that case. A stale
+        // crash-recovery record still needs the kernel repair path below.
+        if (!VSValidBootRecord(kWindowOriginalFile) &&
+            VSSandboxAllowsProtectedWrites()) {
+            VSRemoveStateFile(kAttemptsFile);
+            VSNoteFailure(NO);
+            VSRecordStatus(@"OK: sandbox access already active");
+            VSNote(@"Sandbox access is already live; skipping Terminus bring-up.");
+            return 0;
         }
         void (^arm)(BOOL) = ^(BOOL armed) {
             if (armed) {
@@ -1141,8 +1313,14 @@ static int VSSandboxEscapeLocked(void) {
                     probeWindowError ?: @"unknown"]);
             }
         }
-        int closed = krw_deinit();
-        VSNote([NSString stringWithFormat:@"krw_deinit=%d", closed]);
+        int closed = -1;
+        if (gWindowOpenNow || gWindowDepth > 0) {
+            gWindowKernelHeld = YES;
+            VSNote(@"sandbox escape: keeping kernel session active for open path window");
+        } else {
+            closed = krw_deinit();
+            VSNote([NSString stringWithFormat:@"krw_deinit=%d", closed]);
+        }
         VSNoteFailure(!escaped);
         if (!escaped && !anyConsumed) VSRemoveStateFile(kTokensFile);
         NSString *probe = VSSandboxProbeSummary();
@@ -1228,8 +1406,10 @@ int vesper_take_ownership(NSArray<NSString *> *paths) {
         // arm the restart marker once kernel R/W is ready, right before the
         // APFS inode writes; a kill during bring-up must not look like a
         // mid-write panic and pause ownership on the next boot.
+        BOOL kernelWasReady = krw_is_ready();
         int status = krw_init(logger);
         if (status == KRWStatusSlideStaged) status = krw_init(logger);
+        BOOL initializedKernel = !kernelWasReady && status == KRWStatusOK;
         if (status == KRWStatusOK) {
             BOOL marked = [bootTag writeToURL:markerURL atomically:YES
                                      encoding:NSUTF8StringEncoding error:nil];
@@ -1237,11 +1417,15 @@ int vesper_take_ownership(NSArray<NSString *> *paths) {
                 NSString *message = @"Could not arm the ownership restart guard; no files were changed.";
                 VSSetOwnershipError(message);
                 VSNote(message);
-                if (gWindowOpenNow) {
-                    VSNote(@"ownership: keeping window kernel session active");
-                } else {
+                BOOL windowActive = gWindowOpenNow || gWindowDepth > 0;
+                if (initializedKernel && windowActive) gWindowKernelHeld = YES;
+                if (initializedKernel && !windowActive) {
                     int closed = krw_deinit();
                     VSNote([NSString stringWithFormat:@"krw_deinit=%d", closed]);
+                } else if (windowActive) {
+                    VSNote(@"ownership: keeping window kernel session active");
+                } else {
+                    VSNote(@"ownership: keeping existing kernel session active");
                 }
                 [VSKernelLock() unlock];
                 return -1;
@@ -1249,18 +1433,21 @@ int vesper_take_ownership(NSArray<NSString *> *paths) {
             NSString *failure = nil;
             NSArray<NSString *> *changed = krw_apfs_take_ownership(
                 paths, getuid(), (gid_t)-1, logger, &failure);
-            if (gWindowOpenNow) {
-                VSNote([NSString stringWithFormat:
-                    @"ownership: %lu of %lu path(s) changed, keeping window "
-                    @"kernel session active%@",
-                    (unsigned long)changed.count, (unsigned long)paths.count,
-                    failure ? [@", " stringByAppendingString:failure] : @""]);
-            } else {
+            BOOL windowActive = gWindowOpenNow || gWindowDepth > 0;
+            if (initializedKernel && windowActive) gWindowKernelHeld = YES;
+            if (initializedKernel && !windowActive) {
                 int closed = krw_deinit();
                 VSNote([NSString stringWithFormat:
                     @"ownership: %lu of %lu path(s) changed, krw_deinit=%d%@",
                     (unsigned long)changed.count, (unsigned long)paths.count,
                     closed, failure ? [@", " stringByAppendingString:failure] : @""]);
+            } else {
+                VSNote([NSString stringWithFormat:
+                    @"ownership: %lu of %lu path(s) changed, keeping %@"
+                    @"kernel session active%@",
+                    (unsigned long)changed.count, (unsigned long)paths.count,
+                    windowActive ? @"window " : @"existing ",
+                    failure ? [@", " stringByAppendingString:failure] : @""]);
             }
             // Journal changed paths before disarming the restart guard, and
             // only disarm it after the journal is verified on disk. If the

@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.4.9 — build 14
+
+### Added
+- **Multi-location mis.db hardening**: Vesper discovers mis.db at the primary path plus alternate `ProvisioningProfiles`, `MobileDevice` and `MobileIdentityData` locations (bounded, read-only scan that rejects symlinks and non-SQLite files), reads each database's actual schema and generates triggers only for the tables/columns present. The UI lists every discovered location with per-location status and can harden, clean, back up, remove or restore across all of them.
+- **Backup manifests**: every mis.db backup is stored under `Documents/ModBackups/MisDB/<timestamp>-<location>/` with a `manifest.plist` recording the original path, label, schema version and format. Restore validates the backup path and manifest target, refuses unknown locations or mismatched page sizes, and restores legacy backups to the primary path only after strict verification.
+- **Broader blacklist discovery**: Remove Blacklist now scans the three known files plus other ban/rejection blacklist plists under the MobileIdentityData directories, validates regular non-symlink plist files, writes a manifest into each backup folder, and clears/restores with per-file backup verification and rollback.
+
+### Fixed & hardened (mis.db + blacklist)
+- **Trigger correctness**: `online_auth` insert/update triggers are recursion-safe (`WHEN` guards + `RAISE(IGNORE)`, no partial-write `FAIL`), `online_auth` delete protection is unconditional so foreign-key cascades cannot delete auth rows, profile replacement no longer weakens delete protection, and a new `BEFORE UPDATE ON profiles` trigger blocks expiry updates. Installed trigger SQL is compared against the generated definition after normalisation, so stale or tampered triggers are not reported as installed.
+- **Safer writes**: window entry failure now skips the operation body entirely (never changes ownership or opens SQLite after a failed path window), live databases are never opened with `SQLITE_OPEN_CREATE`, every `BEGIN IMMEDIATE`/trigger install/remove/commit/rollback result is checked, and status/backup/install/remove/restore are serialized behind one lock.
+- **Strict verification and backups**: backups use only SQLite's online backup API and are verified with `quick_check`, schema/column checks, schema version range and readability; raw file-copy fallback is removed (the compatibility method now uses the locked backup API), journal-mode/checkpoint results are checked, source read-only failures retry read-write, backup size uses `lstat`, restore rollback is verified, and restore in the UI now asks for confirmation.
+- **Ownership safety**: APFS ownership changes are restricted to an explicit allowlist of protected subtrees (never `/private/var`, `/private/var/MobileDevice`, `/private/var/mobile`, `/private/var/db` or other system ancestors), non-forced repairs only trigger on `EACCES`, forced repairs accumulate flag/mode errors and re-check inode identity before path-based repair.
+- **Terminus bridge**: path-window open/close/save failures keep window tracking so leave can retry and never tear down an active kernel session; state files are written atomically with fsync + directory fsync; probes use unique names and report unlink-blocked directories; sandbox escape refuses to run while a path window is active, skips bring-up when already live, fails closed when stale-window recovery fails, and `vesper_take_ownership` only deinitialises a kernel session it created.
+- **Device checks**: reports all discovered mis.db locations, verified trigger ratios and per-location errors; blacklist checks use dynamic discovered file counts. Mod badge/active count only show active when every existing location is hardened.
+
 ## 1.4.8 — build 13
 
 ### Added

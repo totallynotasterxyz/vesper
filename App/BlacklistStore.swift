@@ -24,6 +24,13 @@ struct BlacklistBackup: Identifiable, Sendable {
 }
 
 enum BlacklistFiles {
+    static let legacyDirectory = "/private/var/db/MobileIdentityData"
+    static let allowedDirectories: [String] = [
+        "/private/var/db/MobileIdentityData",
+        "/private/var/mobile/Library/MobileIdentityData",
+        "/private/var/root/Library/MobileIdentityData"
+    ]
+
     static let all: [BlacklistEntry] = [
         BlacklistEntry(id: "rejections",
                        name: "Rejections.plist",
@@ -35,6 +42,65 @@ enum BlacklistFiles {
                        name: "AuthListBannedCdHashes.plist",
                        path: "/private/var/db/MobileIdentityData/AuthListBannedCdHashes.plist")
     ]
+
+    private static let maxPlistBytes: Int64 = 8 * 1024 * 1024
+
+    static func isSafeBlacklistName(_ name: String) -> Bool {
+        guard !name.isEmpty, name != ".", name != "..", name != "manifest.plist",
+              name.lowercased().hasSuffix(".plist"), !name.hasPrefix(".") else { return false }
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+        return name.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    static func isAllowedPath(_ path: String) -> Bool {
+        let clean = (path as NSString).standardizingPath
+        guard clean == path, !clean.contains("/../") else { return false }
+        let parent = (clean as NSString).deletingLastPathComponent
+        let name = (clean as NSString).lastPathComponent
+        guard allowedDirectories.contains(parent), isSafeBlacklistName(name) else { return false }
+        return true
+    }
+
+    static func isBlacklistLikeName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        guard lower.hasSuffix(".plist"), isSafeBlacklistName(name) else { return false }
+        let stems = ["ban", "reject", "blacklist", "authlist", "upp", "cdhash", "revoke"]
+        return stems.contains { lower.contains($0) }
+    }
+
+    static func safeRegularFile(_ path: String, maxBytes: Int64) -> String? {
+        let clean = (path as NSString).standardizingPath
+        guard clean == path, clean.hasPrefix("/private/var/") else { return "path is not canonical" }
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return "cannot stat file" }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return "not a regular file" }
+        guard st.st_size > 0, st.st_size <= maxBytes else { return "unexpected size" }
+        guard let resolved = path.withCString({ realpath($0, nil) }) else { return "cannot resolve path" }
+        defer { free(resolved) }
+        let real = String(cString: resolved)
+        guard real == clean else { return "resolves through a symlink" }
+        return nil
+    }
+
+    /// Known files plus bounded discovery of other ban/rejection plists in
+    /// the MobileIdentityData directories. Symlinks and non-plists are ignored.
+    static func discover() -> [BlacklistEntry] {
+        var out = all
+        var seen = Set(out.map(\.path))
+        let fm = FileManager.default
+        for dir in allowedDirectories {
+            guard let names = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for name in names.sorted() {
+                guard isBlacklistLikeName(name) else { continue }
+                let path = (dir as NSString).appendingPathComponent(name)
+                guard !seen.contains(path), safeRegularFile(path, maxBytes: maxPlistBytes) == nil else { continue }
+                let id = "discovered-\((path as NSString).deletingLastPathComponent().replacingOccurrences(of: "/", with: "-"))-\(name)"
+                out.append(BlacklistEntry(id: id, name: name, path: path))
+                seen.insert(path)
+            }
+        }
+        return out
+    }
 }
 
 @MainActor
@@ -61,7 +127,7 @@ final class BlacklistStore: ObservableObject {
     }
 
     nonisolated static func readEntries() -> [BlacklistEntry] {
-        BlacklistFiles.all.map { def in
+        BlacklistFiles.discover().map { def in
             var entry = def
             let fm = FileManager.default
             guard fm.fileExists(atPath: def.path) else { return entry }
@@ -102,20 +168,18 @@ final class BlacklistStore: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             let result = BlacklistStore.performClear()
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.apply(result)
+                self?.apply(result)
             }
         }
     }
 
     nonisolated static func performClear() -> (ok: Bool, message: String) {
         let fm = FileManager.default
-        let existing = BlacklistFiles.all.filter { fm.fileExists(atPath: $0.path) }
-        guard !existing.isEmpty else {
-            return (false, "No blacklist files exist at /private/var/db/MobileIdentityData.")
+        let existing = BlacklistFiles.discover().filter {
+            fm.fileExists(atPath: $0.path) && BlacklistFiles.isAllowedPath($0.path)
         }
-        guard let empty = emptyPlistData() else {
-            return (false, "Could not build the empty plist.")
+        guard !existing.isEmpty else {
+            return (false, "No blacklist files were found in the MobileIdentityData directories.")
         }
 
         let stamp = backupStamp()
@@ -125,10 +189,15 @@ final class BlacklistStore: ObservableObject {
         let backupName = backupDir.lastPathComponent
         var cleared: [String] = []
         var failed: [String] = []
+        var manifestEntries: [[String: String]] = []
+        var usedNames = Set<String>()
 
         for def in existing {
-            // Read the original first: it becomes both the backup and the
-            // in-memory rollback copy if the overwrite or verify fails.
+            guard BlacklistFiles.isAllowedPath(def.path),
+                  BlacklistFiles.safeRegularFile(def.path, maxBytes: 8 * 1024 * 1024) == nil else {
+                failed.append("\(def.name) (unsafe path or file type)")
+                continue
+            }
             let original: Data
             do {
                 original = try FileTools.readFile(def.path)
@@ -136,19 +205,35 @@ final class BlacklistStore: ObservableObject {
                 failed.append("\(def.name) (read: \(error.localizedDescription))")
                 continue
             }
+            guard let originalPlist = try? PropertyListSerialization.propertyList(from: original, options: [], format: nil) else {
+                // Unknown format: do not wipe a file we cannot parse as a plist.
+                failed.append("\(def.name) (not a valid plist; left untouched)")
+                continue
+            }
+            guard let empty = emptyPlistData(like: originalPlist) else {
+                failed.append("\(def.name) (could not build empty plist)")
+                continue
+            }
 
-            let destination = backupDir.appendingPathComponent(def.name)
+            var backupFileName = def.name
+            var suffix = 2
+            while usedNames.contains(backupFileName) {
+                backupFileName = "\(suffix)-\(def.name)"
+                suffix += 1
+            }
+            usedNames.insert(backupFileName)
+            let destination = backupDir.appendingPathComponent(backupFileName)
             do {
                 try original.write(to: destination, options: .atomic)
             } catch {
                 failed.append("\(def.name) (backup: \(error.localizedDescription))")
                 continue
             }
-            // Prove the backup before touching the live list.
             guard (try? Data(contentsOf: destination)) == original else {
                 failed.append("\(def.name) (backup did not verify)")
                 continue
             }
+            manifestEntries.append(["path": def.path, "file": backupFileName])
 
             if let error = overwriteInPlace(path: def.path, data: empty) {
                 let restored = overwriteInPlace(path: def.path, data: original) == nil
@@ -160,6 +245,16 @@ final class BlacklistStore: ObservableObject {
             } else {
                 let restored = overwriteInPlace(path: def.path, data: original) == nil
                 failed.append("\(def.name) (read-back did not verify\(restored ? "; original restored" : "; RESTORE FROM BACKUP \(backupName)"))")
+            }
+        }
+
+        if !manifestEntries.isEmpty {
+            if let manifestError = writeManifest(in: backupDir, entries: manifestEntries) {
+                if cleared.isEmpty {
+                    try? fm.removeItem(at: backupDir)
+                    return (false, "Could not write a verifiable backup manifest (\(manifestError)); nothing was changed.")
+                }
+                failed.append("backup manifest: \(manifestError)")
             }
         }
 
@@ -190,8 +285,7 @@ final class BlacklistStore: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             let result = BlacklistStore.performRestore(from: backup)
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.apply(result)
+                self?.apply(result)
             }
         }
     }
@@ -200,27 +294,46 @@ final class BlacklistStore: ObservableObject {
         let fm = FileManager.default
         var restored: [String] = []
         var failed: [String] = []
+        var plan: [(path: String, name: String, file: String)] = []
 
-        for def in BlacklistFiles.all {
-            let source = backup.appendingPathComponent(def.name)
+        if let manifestPlan = readManifest(in: backup) {
+            plan = manifestPlan
+        } else {
+            // Legacy backups (three known files, stored under their basenames).
+            for def in BlacklistFiles.all {
+                let source = backup.appendingPathComponent(def.name)
+                if fm.fileExists(atPath: source.path) {
+                    plan.append((def.path, def.name, def.name))
+                }
+            }
+        }
+
+        let backupRoot = backup.standardizedFileURL.path
+        for item in plan {
+            let source = backup.appendingPathComponent(item.file)
+            guard BlacklistFiles.isAllowedPath(item.path),
+                  BlacklistFiles.isSafeBlacklistName(item.file),
+                  source.standardizedFileURL.path.hasPrefix(backupRoot + "/") else {
+                failed.append("\(item.name) (unsafe path in backup)")
+                continue
+            }
             guard fm.fileExists(atPath: source.path) else { continue }
             do {
                 let data = try Data(contentsOf: source)
-                // Never overwrite a live list with a truncated or corrupt backup.
-                guard (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) != nil else {
-                    failed.append("\(def.name) (backup is not a valid plist)")
+                guard data.count > 0, data.count <= 8 * 1024 * 1024,
+                      (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) != nil else {
+                    failed.append("\(item.name) (backup is not a valid plist)")
                     continue
                 }
-                // Recreate the destination if iOS (or a reset) removed it while cleared.
-                if let error = overwriteInPlace(path: def.path, data: data, createIfMissing: true) {
-                    failed.append("\(def.name) (\(error))")
-                } else if (try? Data(contentsOf: URL(fileURLWithPath: def.path))) == data {
-                    restored.append(def.name)
+                if let error = overwriteInPlace(path: item.path, data: data, createIfMissing: true) {
+                    failed.append("\(item.name) (\(error))")
+                } else if (try? Data(contentsOf: URL(fileURLWithPath: item.path))) == data {
+                    restored.append(item.name)
                 } else {
-                    failed.append("\(def.name) (read-back did not verify)")
+                    failed.append("\(item.name) (read-back did not verify)")
                 }
             } catch {
-                failed.append("\(def.name) (\(error.localizedDescription))")
+                failed.append("\(item.name) (\(error.localizedDescription))")
             }
         }
 
@@ -245,8 +358,7 @@ final class BlacklistStore: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             let result = BlacklistStore.performDeleteAllBackups()
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.apply(result)
+                self?.apply(result)
             }
         }
     }
@@ -317,10 +429,43 @@ final class BlacklistStore: ObservableObject {
         return items
             .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
             .map { url in
-                let files = (try? fm.contentsOfDirectory(atPath: url.path)) ?? []
+                let files = ((try? fm.contentsOfDirectory(atPath: url.path)) ?? [])
+                    .filter { $0 != "manifest.plist" }
                 return BlacklistBackup(url: url, fileCount: files.count)
             }
             .sorted { $0.name > $1.name }
+    }
+
+    private nonisolated static func writeManifest(in dir: URL, entries: [[String: String]]) -> String? {
+        let dict: [String: Any] = ["format": 1, "createdAt": Date(), "entries": entries]
+        guard let data = try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0) else {
+            return "serialize failed"
+        }
+        let url = dir.appendingPathComponent("manifest.plist")
+        do {
+            try data.write(to: url, options: .atomic)
+        } catch {
+            return error.localizedDescription
+        }
+        guard let readBack = try? Data(contentsOf: url),
+              let parsed = try? PropertyListSerialization.propertyList(from: readBack, format: nil),
+              let check = parsed as? [String: Any],
+              let list = check["entries"] as? [[String: String]], list == entries else {
+            return "read-back failed"
+        }
+        return nil
+    }
+
+    private nonisolated static func readManifest(in backup: URL) -> [(path: String, name: String, file: String)]? {
+        let url = backup.appendingPathComponent("manifest.plist")
+        guard let data = try? Data(contentsOf: url),
+              let parsed = try? PropertyListSerialization.propertyList(from: data, format: nil),
+              let dict = parsed as? [String: Any],
+              let list = dict["entries"] as? [[String: String]] else { return nil }
+        return list.compactMap { entry in
+            guard let path = entry["path"], let file = entry["file"] else { return nil }
+            return (path: path, name: (path as NSString).lastPathComponent, file: file)
+        }
     }
 
     private nonisolated static func backupStamp() -> String {
@@ -332,19 +477,19 @@ final class BlacklistStore: ObservableObject {
 
     // MARK: - File I/O
 
-    nonisolated static func emptyPlistData() -> Data? {
-        try? PropertyListSerialization.data(
-            fromPropertyList: NSDictionary(),
-            format: .xml,
-            options: 0
-        )
+    nonisolated static func emptyPlistData(like plist: Any? = nil) -> Data? {
+        let empty: Any = (plist is NSArray || plist is [Any]) ? [Any]() : [String: Any]()
+        return try? PropertyListSerialization.data(fromPropertyList: empty, format: .xml, options: 0)
     }
 
     nonisolated static func verifyEmptyPlist(atPath path: String) -> Bool {
         guard let verify = try? Data(contentsOf: URL(fileURLWithPath: path)),
-              let plist = try? PropertyListSerialization.propertyList(from: verify, options: [], format: nil),
-              let dict = plist as? NSDictionary else { return false }
-        return dict.count == 0
+              let plist = try? PropertyListSerialization.propertyList(from: verify, options: [], format: nil) else {
+            return false
+        }
+        if let dict = plist as? NSDictionary { return dict.count == 0 }
+        if let array = plist as? NSArray { return array.count == 0 }
+        return false
     }
 
     nonisolated static func overwriteInPlace(path: String, data: Data,

@@ -919,6 +919,18 @@ struct SystemTweaksView: View {
                     lockDurationPanel
                     hiddenIconsPanel
                 }
+                .alert(pendingAction?.title ?? "", isPresented: Binding(
+                    get: { pendingAction != nil },
+                    set: { if !$0 { pendingAction = nil } }
+                )) {
+                    Button("Cancel", role: .cancel) { pendingAction = nil }
+                    Button(pendingAction?.confirmTitle ?? "Continue", role: .destructive) {
+                        if let action = pendingAction { perform(action) }
+                        pendingAction = nil
+                    }
+                } message: {
+                    Text(pendingAction?.message ?? "")
+                }
                 .padding(.horizontal, VMetric.gutter)
                 .padding(.top, 8)
                 .padding(.bottom, 36)
@@ -942,18 +954,6 @@ struct SystemTweaksView: View {
             }
         } message: {
             Text("Truncates SpringBoard's applicationState.db and its -wal/-shm siblings after backing them up. Reboot afterward; respring can leave a black screen and widget configuration may reset.")
-        }
-        .alert(pendingAction?.title ?? "", isPresented: Binding(
-            get: { pendingAction != nil },
-            set: { if !$0 { pendingAction = nil } }
-        )) {
-            Button("Cancel", role: .cancel) { pendingAction = nil }
-            Button(pendingAction?.confirmTitle ?? "Continue", role: .destructive) {
-                if let action = pendingAction { perform(action) }
-                pendingAction = nil
-            }
-        } message: {
-            Text(pendingAction?.message ?? "")
         }
     }
 

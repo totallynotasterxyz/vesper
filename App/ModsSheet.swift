@@ -482,6 +482,7 @@ struct PrefsFileView: View {
     @EnvironmentObject private var access: AccessModel
     @EnvironmentObject private var prefs: PrefsStore
     @State private var showApplyConfirm = false
+    @State private var showRestoreConfirm = false
 
     var body: some View {
         if let def = PrefFiles.byID[fileID] {
@@ -567,7 +568,7 @@ struct PrefsFileView: View {
                     }
 
                     Button {
-                        prefs.restore(fileID: fileID)
+                        showRestoreConfirm = true
                     } label: {
                         SecondaryLabel(icon: "arrow.uturn.backward", title: "Restore original")
                     }
@@ -607,6 +608,14 @@ struct PrefsFileView: View {
             }
         } message: {
             Text("MobileGestalt controls hardware capabilities. A wrong combination can cause bootloops or break Face ID. Vesper saves the original plist first, and Restore original puts it back.")
+        }
+        .alert("Restore original \(def.title)?", isPresented: $showRestoreConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button("Restore", role: .destructive) {
+                prefs.restore(fileID: fileID)
+            }
+        } message: {
+            Text("Replaces \(def.path) with Vesper's saved original, or removes it if it did not exist before Vesper created it. Changes made since the backup are discarded.")
         }
     }
 }
@@ -843,6 +852,11 @@ struct LaunchdView: View {
     @EnvironmentObject private var access: AccessModel
     @EnvironmentObject private var launchd: LaunchdStore
     @State private var showScreenTimeConfirm = false
+    @State private var showRestoreConfirm = false
+
+    private func locked(_ value: String) -> String {
+        access.isReady ? value : "Locked"
+    }
 
     private var canEdit: Bool { access.isReady && !launchd.isBusy }
 
@@ -867,11 +881,11 @@ struct LaunchdView: View {
                     ModBanner(message: launchd.banner, isError: launchd.bannerIsError)
 
                     VStack(spacing: 9) {
-                        KeyRow(label: "OTA", value: launchd.status.otaDisabled ? "Disabled" : "Enabled",
+                        KeyRow(label: "OTA", value: locked(launchd.status.otaDisabled ? "Disabled" : "Enabled"),
                                tint: launchd.status.otaDisabled ? VColor.copper : VColor.signal)
-                        KeyRow(label: "SCREEN TIME", value: launchd.status.screenTimeDisabled ? "Disabled" : "Enabled",
+                        KeyRow(label: "SCREEN TIME", value: locked(launchd.status.screenTimeDisabled ? "Disabled" : "Enabled"),
                                tint: launchd.status.screenTimeDisabled ? VColor.copper : VColor.signal)
-                        KeyRow(label: "PREFS", value: launchd.status.screenTimePrefsExists ? "ScreenTimeAgent.plist present" : "ScreenTimeAgent.plist absent",
+                        KeyRow(label: "PREFS", value: locked(launchd.status.screenTimePrefsExists ? "ScreenTimeAgent.plist present" : "ScreenTimeAgent.plist absent"),
                                tint: VColor.muted)
                         KeyRow(label: "BACKUP", value: launchd.status.backupExists ? "disabled.plist saved" : "Not saved yet",
                                tint: launchd.status.backupExists ? VColor.signal : VColor.muted)
@@ -901,7 +915,7 @@ struct LaunchdView: View {
                     }
 
                     Button {
-                        launchd.restoreDisabledBackup()
+                        showRestoreConfirm = true
                     } label: {
                         SecondaryLabel(icon: "arrow.uturn.backward", title: "Restore original disabled.plist")
                     }
@@ -942,6 +956,12 @@ struct LaunchdView: View {
             }
         } message: {
             Text("Vesper disables the ScreenTimeAgent and UsageTrackingAgent launchd labels and removes com.apple.ScreenTimeAgent.plist after saving it as .bak. Reboot to apply.")
+        }
+        .alert("Restore original disabled.plist?", isPresented: $showRestoreConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button("Restore", role: .destructive) { launchd.restoreDisabledBackup() }
+        } message: {
+            Text("Overwrites launchd's disabled.plist with Vesper's saved original, or removes it if Vesper created it. Other launchd labels disabled since the backup are lost. Reboot to apply.")
         }
     }
 }

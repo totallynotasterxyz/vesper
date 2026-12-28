@@ -99,11 +99,9 @@ enum MisDBSQL {
 
     private static func fileSystemType(_ fs: inout statfs) -> String {
         var name = fs.f_fstypename
+        let capacity = MemoryLayout.size(ofValue: name)
         return withUnsafePointer(to: &name) { pointer in
-            pointer.withMemoryRebound(
-                to: CChar.self,
-                capacity: MemoryLayout.size(ofValue: name)
-            ) {
+            pointer.withMemoryRebound(to: CChar.self, capacity: capacity) {
                 String(cString: $0)
             }
         }

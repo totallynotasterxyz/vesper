@@ -64,8 +64,11 @@ struct ChecksSheet: View {
         // mis.db status can open a kernel session; keep it off the main thread.
         DispatchQueue.global(qos: .userInitiated).async {
             let mis = MisDBSQL.statuses()
+            let related = MisDBRelatedStores.inspect()
+            let legacy = MisDBRelatedStores.legacyProfileCount()
             DispatchQueue.main.async {
-                self.items = DeviceChecks.run(access: snapshot, misStatuses: mis)
+                self.items = DeviceChecks.run(access: snapshot, misStatuses: mis,
+                                              relatedStores: related, legacyProfiles: legacy)
             }
         }
     }

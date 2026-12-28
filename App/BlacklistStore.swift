@@ -64,7 +64,10 @@ enum BlacklistFiles {
     static func isBlacklistLikeName(_ name: String) -> Bool {
         let lower = name.lowercased()
         guard lower.hasSuffix(".plist"), isSafeBlacklistName(name) else { return false }
-        let stems = ["ban", "reject", "blacklist", "authlist", "upp", "cdhash", "revoke"]
+        // Never clear trust/override/definition lists that are not ban lists.
+        let excluded = ["useroverridden", "usertrusted", "authlistready", "documentchecker", "docchecker"]
+        if excluded.contains(where: { lower.contains($0) }) { return false }
+        let stems = ["ban", "reject", "blacklist"]
         return stems.contains { lower.contains($0) }
     }
 
@@ -205,9 +208,11 @@ final class BlacklistStore: ObservableObject {
                 failed.append("\(def.name) (read: \(error.localizedDescription))")
                 continue
             }
-            guard let originalPlist = try? PropertyListSerialization.propertyList(from: original, options: [], format: nil) else {
-                // Unknown format: do not wipe a file we cannot parse as a plist.
-                failed.append("\(def.name) (not a valid plist; left untouched)")
+            guard let originalPlist = try? PropertyListSerialization.propertyList(from: original, options: [], format: nil),
+                  (originalPlist is NSDictionary) || (originalPlist is NSArray) else {
+                // Unknown format or scalar root: do not wipe a file we cannot
+                // safely replace with an empty collection of the same kind.
+                failed.append("\(def.name) (not a valid ban-list plist; left untouched)")
                 continue
             }
             guard let empty = emptyPlistData(like: originalPlist) else {
@@ -321,8 +326,9 @@ final class BlacklistStore: ObservableObject {
             do {
                 let data = try Data(contentsOf: source)
                 guard data.count > 0, data.count <= 8 * 1024 * 1024,
-                      (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) != nil else {
-                    failed.append("\(item.name) (backup is not a valid plist)")
+                      let parsed = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+                      (parsed is NSDictionary) || (parsed is NSArray) else {
+                    failed.append("\(item.name) (backup is not a valid ban-list plist)")
                     continue
                 }
                 if let error = overwriteInPlace(path: item.path, data: data, createIfMissing: true) {
@@ -478,7 +484,14 @@ final class BlacklistStore: ObservableObject {
     // MARK: - File I/O
 
     nonisolated static func emptyPlistData(like plist: Any? = nil) -> Data? {
-        let empty: Any = (plist is NSArray || plist is [Any]) ? [Any]() : [String: Any]()
+        let empty: Any
+        if plist is NSArray || plist is [Any] {
+            empty = [Any]()
+        } else if plist is NSDictionary || plist is [String: Any] {
+            empty = [String: Any]()
+        } else {
+            return nil
+        }
         return try? PropertyListSerialization.data(fromPropertyList: empty, format: .xml, options: 0)
     }
 

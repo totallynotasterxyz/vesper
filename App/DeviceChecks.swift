@@ -15,7 +15,8 @@ struct CheckItem: Identifiable, Sendable {
 /// lists. Shown in the Checks sheet and safe to run at any time.
 enum DeviceChecks {
     @MainActor
-    static func run(access: AccessModel, misStatus: MisDBStatus? = nil, misStatuses: [MisDBStatus]? = nil) -> [CheckItem] {
+    static func run(access: AccessModel, misStatus: MisDBStatus? = nil, misStatuses: [MisDBStatus]? = nil,
+                    relatedStores: [RelatedRevokeStore]? = nil, legacyProfiles: Int? = nil) -> [CheckItem] {
         access.refreshAttemptState()
         var items: [CheckItem] = []
 
@@ -248,6 +249,26 @@ enum DeviceChecks {
                 title: "Mis.db bypass",
                 detail: "mis.db status · " + summaries.joined(separator: " · "),
                 status: .warn))
+        }
+
+        let related = relatedStores ?? MisDBRelatedStores.inspect()
+        let legacy = legacyProfiles ?? MisDBRelatedStores.legacyProfileCount()
+        if related.isEmpty && legacy == 0 {
+            items.append(CheckItem(
+                id: "revokestores",
+                title: "Related revocation stores",
+                detail: "No legacy MobileIdentityData or trustd revocation stores were found or are accessible.",
+                status: .info))
+        } else {
+            var parts = related.map { "\($0.label): \($0.stateText)" }
+            if legacy > 0 {
+                parts.insert("\(legacy) legacy profile file(s) in ProvisioningProfiles", at: 0)
+            }
+            items.append(CheckItem(
+                id: "revokestores",
+                title: "Related revocation stores",
+                detail: "Read-only inspection · " + parts.joined(separator: " · "),
+                status: .info))
         }
 
         let modBackups = (try? FileManager.default.contentsOfDirectory(atPath: FileTools.backupsRoot().path)) ?? []

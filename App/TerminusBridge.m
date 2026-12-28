@@ -1146,7 +1146,7 @@ void vesper_misdb_window_leave(void) {
 
 static int VSSandboxEscapeLocked(void) {
     @autoreleasepool {
-        if (gWindowOpenNow || gWindowDepth > 0) {
+        if (gWindowOpenNow) {
             NSString *message =
                 @"Stopped: a mis.db path window is active; finish the mis.db operation before running sandbox escape.";
             VSSetWindowError(message);
@@ -1338,9 +1338,15 @@ static int VSSandboxEscapeLocked(void) {
 }
 
 int vesper_sandbox_escape(void) {
+    // Lock order everywhere is window lock, then kernel lock. Holding the
+    // window lock makes the open-window decision race-free and prevents a
+    // concurrent mis.db operation from having its kernel session torn down.
+    NSRecursiveLock *windowLock = VSWindowOperationLock();
+    [windowLock lock];
     [VSKernelLock() lock];
     int result = VSSandboxEscapeLocked();
     [VSKernelLock() unlock];
+    [windowLock unlock];
     return result;
 }
 
@@ -1380,6 +1386,8 @@ int vesper_take_ownership(NSArray<NSString *> *paths) {
         VSNote(message);
         return -1;
     }
+    NSRecursiveLock *windowLock = VSWindowOperationLock();
+    [windowLock lock];
     [VSKernelLock() lock];
     int result = -1;
     @autoreleasepool {
@@ -1397,6 +1405,7 @@ int vesper_take_ownership(NSArray<NSString *> *paths) {
             VSSetOwnershipError(message);
             VSNote(message);
             [VSKernelLock() unlock];
+            [windowLock unlock];
             return -1;
         }
         krw_log_block_t logger = ^(NSString *line) {
@@ -1417,7 +1426,7 @@ int vesper_take_ownership(NSArray<NSString *> *paths) {
                 NSString *message = @"Could not arm the ownership restart guard; no files were changed.";
                 VSSetOwnershipError(message);
                 VSNote(message);
-                BOOL windowActive = gWindowOpenNow || gWindowDepth > 0;
+                BOOL windowActive = gWindowOpenNow;
                 if (initializedKernel && windowActive) gWindowKernelHeld = YES;
                 if (initializedKernel && !windowActive) {
                     int closed = krw_deinit();
@@ -1428,12 +1437,13 @@ int vesper_take_ownership(NSArray<NSString *> *paths) {
                     VSNote(@"ownership: keeping existing kernel session active");
                 }
                 [VSKernelLock() unlock];
+                [windowLock unlock];
                 return -1;
             }
             NSString *failure = nil;
             NSArray<NSString *> *changed = krw_apfs_take_ownership(
                 paths, getuid(), (gid_t)-1, logger, &failure);
-            BOOL windowActive = gWindowOpenNow || gWindowDepth > 0;
+            BOOL windowActive = gWindowOpenNow;
             if (initializedKernel && windowActive) gWindowKernelHeld = YES;
             if (initializedKernel && !windowActive) {
                 int closed = krw_deinit();
@@ -1501,6 +1511,7 @@ int vesper_take_ownership(NSArray<NSString *> *paths) {
         }
     }
     [VSKernelLock() unlock];
+    [windowLock unlock];
     return result;
 }
 

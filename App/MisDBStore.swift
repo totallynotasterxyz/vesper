@@ -60,6 +60,7 @@ enum MisDBSQL {
     /// Serializes every status/backup/install/remove/restore operation so a
     /// refresh cannot observe a half-applied window swap or stale state.
     private static let operationLock = NSRecursiveLock()
+    private static var statusConsumeAttempted = false
 
     static func serialized<T>(_ body: () -> T) -> T {
         operationLock.lock()
@@ -457,8 +458,22 @@ enum MisDBSQL {
             if snapshot.accessible { return snapshot }
         }
 
+        if !vesper_has_sandbox_access() && !statusConsumeAttempted {
+            // Restore cached tokens silently once per launch; never launch the
+            // exploit from a background status refresh.
+            statusConsumeAttempted = true
+            _ = vesper_consume_cached_tokens()
+        }
         guard target.usesMobileDeviceWindow else {
             var failed = direct
+            if vesper_has_sandbox_access() && !direct.accessible {
+                let note = FileTools.makeReadable(items: target.sidecarPaths.filter { fm.fileExists(atPath: $0) })
+                let retry = statusDirect(path: target.path, target: target)
+                if retry.accessible { return retry }
+                failed = retry
+                failed.error = annotate(failed.error ?? "Could not open mis.db.", with: note)
+                return failed
+            }
             failed.error = direct.error ?? "Could not open mis.db."
             return failed
         }
@@ -513,6 +528,13 @@ enum MisDBSQL {
         st.schemaVersion = schema.schemaVersion
         st.profileCount = scalar(db, "SELECT COUNT(*) FROM profiles") ?? 0
         st.onlineAuthCount = scalar(db, "SELECT COUNT(*) FROM online_auth") ?? 0
+        guard schema.hasAuthGuard else {
+            // Never report HARDENED for a schema we do not know how to guard.
+            st.expectedTriggers = []
+            st.validTriggers = []
+            st.error = "Unsupported mis.db schema: online_auth has no recognized authorization columns."
+            return st
+        }
 
         let authCols = schema.tables["online_auth"] ?? []
         let hasRejected = authCols.contains("is_rejected")
@@ -557,13 +579,15 @@ enum MisDBSQL {
         guard (try? fm.createDirectory(at: dir, withIntermediateDirectories: true)) != nil else { return nil }
         defer { try? fm.removeItem(at: dir) }
         let copy = dir.appendingPathComponent("mis.db").path
-        guard copySmallFile(target.path, to: copy) else { return nil }
-        for suffix in ["-wal", "-journal"] {
+        // Sidecars first, and every existing sidecar must copy successfully;
+        // a partial copy could misreport triggers or counts as authoritative.
+        for suffix in ["-wal", "-shm", "-journal"] {
             let src = target.path + suffix
             if fm.fileExists(atPath: src) {
-                _ = copySmallFile(src, to: copy + suffix)
+                guard copySmallFile(src, to: copy + suffix) else { return nil }
             }
         }
+        guard copySmallFile(target.path, to: copy) else { return nil }
         return statusDirect(path: copy, target: target)
     }
 
@@ -656,17 +680,23 @@ enum MisDBSQL {
         return lastError(db)
     }
 
+    private static func forcedAuthValue(for column: String) -> String {
+        switch column {
+        case "grace_period": return "2147483647"
+        case "last_success_monotonic_time": return "9223372036854775807"
+        case "last_success_reset_count": return "0"
+        default: return "0"
+        }
+    }
+
     private static func installOn(db: OpaquePointer, cleanRejections: Bool, target: MisDBTarget,
                                   backup: MisDBBackup) -> (ok: Bool, message: String) {
-        if let error = exec(db, "PRAGMA foreign_keys = ON") {
-            return (false, "Could not enable foreign keys: \(error).")
-        }
-        guard scalar(db, "PRAGMA foreign_keys") == 1 else {
-            return (false, "PRAGMA foreign_keys could not be enabled.")
-        }
         let schema = MisDBInspector.introspect(db)
         guard schema.recognizable else {
             return (false, "mis.db opened but has no recognisable schema.")
+        }
+        guard schema.hasAuthGuard else {
+            return (false, "Unsupported mis.db schema: online_auth has no recognized authorization columns.")
         }
         guard schema.usableSchema else {
             return (false, "Unsupported mis.db schema version \(schema.schemaVersion ?? "missing").")
@@ -709,6 +739,37 @@ enum MisDBSQL {
             if !cleanup.isEmpty, let error = exec(db, cleanup) {
                 let rb = rollback(db)
                 return (false, "Could not clear bans/rejections: \(error)\(rb.map { " (rollback: \($0))" } ?? "").")
+            }
+        }
+        // Normalize existing rows in the same transaction so profiles already
+        // on disk and existing online-auth state are protected immediately.
+        let profileCols = schema.tables["profiles"] ?? []
+        var profilesToFix = 0
+        if schema.hasColumns("profiles", ["uuid", "team_id", "expires", "is_for_all_devices"]) {
+            let localCond = profileCols.contains("is_local") ? " OR is_local IS NOT 0" : ""
+            profilesToFix = scalar(db, "SELECT COUNT(*) FROM profiles WHERE expires IS NOT 9223372036854775807 OR is_for_all_devices IS NOT 1\(localCond)") ?? 0
+        }
+        let authCols = schema.tables["online_auth"] ?? []
+        let forcedAuth = ["grace_period", "last_success_monotonic_time",
+                          "last_success_reset_count", "is_rejected",
+                          "is_rejected_by_whole_profile"].filter { authCols.contains($0) }
+        var authToFix = 0
+        if !forcedAuth.isEmpty {
+            let conds = forcedAuth.map { "\($0) IS NOT \(forcedAuthValue(for: $0))" }.joined(separator: " OR ")
+            authToFix = scalar(db, "SELECT COUNT(*) FROM online_auth WHERE \(conds)") ?? 0
+        }
+        let normalize = MisDBBypassPlanner.normalizeSQL(for: schema)
+        if !normalize.isEmpty, let error = exec(db, normalize) {
+            let rb = rollback(db)
+            return (false, "Could not normalize existing mis.db rows: \(error)\(rb.map { " (rollback: \($0))" } ?? "").")
+        }
+        if profilesToFix > 0 { clearedText += "Normalized \(profilesToFix) existing profile(s). " }
+        if authToFix > 0 { clearedText += "Reset \(authToFix) existing online-auth row(s). " }
+        for check in MisDBBypassPlanner.normalizedVerificationSQL(for: schema, cleanRejections: cleanRejections) {
+            let remaining = scalar(db, check.sql) ?? -1
+            if remaining != 0 {
+                let rb = rollback(db)
+                return (false, "Verification failed after normalization (\(check.label): \(remaining) remaining)\(rb.map { " (rollback: \($0))" } ?? "").")
             }
         }
         for trigger in triggers {

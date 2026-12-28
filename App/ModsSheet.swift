@@ -666,6 +666,8 @@ struct MisDBView: View {
     @State private var showRemoveConfirm = false
     @State private var showRestoreConfirm = false
     @State private var pendingRestore: MisDBBackup?
+    @State private var relatedStores: [RelatedRevokeStore] = []
+    @State private var legacyProfileCount = 0
 
     private var visibleStatuses: [MisDBStatus] {
         let found = misdb.existingStatuses
@@ -709,6 +711,8 @@ struct MisDBView: View {
                     ForEach(visibleStatuses, id: \.path) { status in
                         locationCard(status)
                     }
+
+                    relatedStoresCard
 
                     ActionButton(
                         title: misdb.isBusy ? "Working…" : (misdb.allHardened ? "Reinstall triggers on all locations" : "Harden all mis.db locations"),
@@ -797,6 +801,13 @@ struct MisDBView: View {
         .toolbarBackground(.visible, for: .navigationBar)
         .onAppear { misdb.refresh() }
         .onChange(of: access.isReady) { _, _ in misdb.refresh() }
+        .task(id: "\(access.isReady)|\(misdb.banner ?? "")") {
+            let loaded = await Task.detached(priority: .utility) {
+                (MisDBRelatedStores.inspect(), MisDBRelatedStores.legacyProfileCount())
+            }.value
+            relatedStores = loaded.0
+            legacyProfileCount = loaded.1
+        }
         .alert("Install mis.db bypass?", isPresented: $showInstallConfirm) {
             Button("Cancel", role: .cancel) {}
             Button("Install", role: .destructive) {
@@ -834,6 +845,56 @@ struct MisDBView: View {
                 Text("This overwrites the live mis.db with the selected backup.")
             }
         }
+    }
+
+    private var relatedStoresCard: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text("RELATED REVOCATION STORES · READ-ONLY")
+                    .font(.vsMono(9.5, weight: .semibold))
+                    .tracking(1.4)
+                    .foregroundStyle(VColor.muted)
+                Spacer()
+                Text("\(relatedStores.count) found")
+                    .font(.vsMono(9.5, weight: .semibold))
+                    .foregroundStyle(VColor.muted)
+            }
+            ModHeaderText(text: "Vesper only inspects these locations. They are entitlement-protected, binary MobileAsset data, or migrated at startup, so they are never modified here.")
+            if legacyProfileCount > 0 {
+                KeyRow(label: "LEGACY PROFILES",
+                       value: "\(legacyProfileCount) 36-char file(s) in ProvisioningProfiles — imported into mis.db at next start",
+                       tint: VColor.copper)
+            }
+            if relatedStores.isEmpty && legacyProfileCount == 0 {
+                ModHeaderText(text: "No legacy MobileIdentityData or trustd revocation stores were found or are accessible on this build.")
+            } else {
+                ForEach(relatedStores) { store in
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            Text(store.label)
+                                .font(.vsMono(10, weight: .semibold))
+                                .foregroundStyle(VColor.text)
+                            Spacer()
+                            Text(store.stateText + (store.sizeText.isEmpty ? "" : " · \(store.sizeText)"))
+                                .font(.vsMono(9.5))
+                                .foregroundStyle(store.writable ? VColor.signal : VColor.copper)
+                        }
+                        Text(store.path)
+                            .font(.vsMono(9))
+                            .foregroundStyle(VColor.muted.opacity(0.75))
+                            .textSelection(.enabled)
+                        Text(store.note)
+                            .font(.vsMono(9))
+                            .foregroundStyle(VColor.muted.opacity(0.9))
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(VColor.panel))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
     }
 
     @ViewBuilder

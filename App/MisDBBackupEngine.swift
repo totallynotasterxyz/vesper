@@ -1,3 +1,5 @@
+import Combine
+import CryptoKit
 import Darwin
 import Foundation
 import SQLite3
@@ -99,9 +101,9 @@ extension MisDBSQL {
                                      retryable: false, readonlyOrPermission: false, busy: false)
             }
         } else {
-            if let cp = checkpoint(dst, mode: "TRUNCATE") {
-                return BackupAttempt(error: cp, retryable: false, readonlyOrPermission: false, busy: true)
-            }
+            // Restore target is live and may be held open by a daemon; a
+            // busy checkpoint is not a failed restore. Writers see the WAL.
+            _ = checkpoint(dst, mode: "PASSIVE")
         }
         closeDest = false
         closeSrc = false
@@ -188,7 +190,22 @@ extension MisDBSQL {
         backupFile.deletingLastPathComponent().appendingPathComponent("manifest.plist")
     }
 
-    private static func readManifest(for backupFile: URL) -> (path: String, label: String, verified: Bool)? {
+    private static func sha256Hex(_ path: String) -> String? {
+        let url = URL(fileURLWithPath: path)
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        do {
+            while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+                hasher.update(data: chunk)
+            }
+        } catch {
+            return nil
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func readManifest(for backupFile: URL) -> (path: String, label: String, sha256: String?)? {
         let url = manifestURL(for: backupFile)
         guard let data = try? Data(contentsOf: url),
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil),
@@ -197,7 +214,7 @@ extension MisDBSQL {
               let label = dict["label"] as? String else { return nil }
         let path = canonicalVarPath(rawPath)
         guard path.hasPrefix("/private/var/") else { return nil }
-        return (path, label, true)
+        return (path, label, dict["sha256"] as? String)
     }
 
     static func canonicalVarPath(_ raw: String) -> String {
@@ -209,13 +226,16 @@ extension MisDBSQL {
 
     private static func writeManifest(in dir: URL, target: MisDBTarget, schema: MisDBSchema,
                                       byteCount: Int) -> String? {
+        let backupPath = dir.appendingPathComponent("mis.db").path
+        guard let sha = sha256Hex(backupPath) else { return "could not hash backup" }
         let dict: [String: Any] = [
             "format": 1,
             "path": target.path,
             "label": target.label,
             "createdAt": Date(),
             "schemaVersion": schema.schemaVersion ?? "",
-            "byteCount": byteCount
+            "byteCount": byteCount,
+            "sha256": sha
         ]
         guard PropertyListSerialization.propertyList(dict, isValidFor: .xml),
               let data = try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0) else {
@@ -230,7 +250,8 @@ extension MisDBSQL {
         guard let readBack = try? Data(contentsOf: url),
               let parsed = try? PropertyListSerialization.propertyList(from: readBack, format: nil),
               let check = parsed as? [String: Any],
-              (check["path"] as? String) == target.path else {
+              (check["path"] as? String) == target.path,
+              (check["sha256"] as? String) == sha else {
             return "backup manifest verification failed"
         }
         return nil
@@ -370,19 +391,27 @@ extension MisDBSQL {
                 var st = stat()
                 guard lstat(db.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
                 let manifest = readManifest(for: db)
+                let verified: Bool
+                if let manifest, st.st_size <= MisDBInspector.maxDatabaseBytes,
+                   let expected = manifest.sha256 {
+                    verified = sha256Hex(db.path) == expected
+                } else {
+                    verified = false
+                }
                 return MisDBBackup(url: db, byteCount: Int(st.st_size),
                                    path: manifest?.path ?? dbPath,
                                    locationLabel: manifest?.label ?? "Primary",
-                                   verified: manifest?.verified ?? false)
+                                   verified: verified)
             }
             .sorted { $0.name > $1.name }
     }
 
     private static func allowedRestoreTargets() -> [MisDBTarget] {
         var targets: [MisDBTarget] = [.primary]
-        let infos = MisDBLocations.existingTargets()
-        for info in infos where !targets.contains(info.target) {
-            targets.append(info.target)
+        for target in MisDBLocations.knownTargets() + MisDBLocations.existingTargets().map(\.target) {
+            if !targets.contains(where: { $0.path == target.path }) {
+                targets.append(target)
+            }
         }
         return targets
     }
@@ -402,6 +431,9 @@ extension MisDBSQL {
                 return (false, error)
             }
             let manifest = readManifest(for: URL(fileURLWithPath: source))
+            if let expected = manifest?.sha256, sha256Hex(source) != expected {
+                return (false, "Backup integrity check failed (SHA-256 mismatch); refusing to restore.")
+            }
             let desiredPath = manifest?.path ?? dbPath
             guard let target = allowedRestoreTargets().first(where: { $0.path == desiredPath }) else {
                 return (false, "Backup targets an unknown mis.db location (\(desiredPath)).")
@@ -518,11 +550,11 @@ final class MisDBStore: ObservableObject {
         guard !isBusy else { return }
         beginOperation {
             let result = MisDBSQL.backupAllDetailed()
-            return self.backupResult(result.backups, failures: result.failures)
+            return Self.backupResult(result.backups, failures: result.failures)
         }
     }
 
-    private func backupResult(_ saved: [MisDBBackup], failures: [String]) -> (ok: Bool, message: String) {
+    nonisolated private static func backupResult(_ saved: [MisDBBackup], failures: [String]) -> (ok: Bool, message: String) {
         if failures.isEmpty && !saved.isEmpty {
             let names = saved.map { $0.name }.joined(separator: ", ")
             return (true, "Saved \(saved.count) verified mis.db backup(s) to Documents/ModBackups/MisDB (\(names)).")

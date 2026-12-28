@@ -49,9 +49,25 @@ struct MisDBSchema: Sendable, Equatable {
         hasColumns("profiles", ["uuid"]) && hasColumns("online_auth", ["uuid"])
     }
 
+    var hasAuthGuard: Bool {
+        let columns = tables["online_auth"] ?? []
+        return columns.contains("grace_period") ||
+            columns.contains("last_success_monotonic_time") ||
+            columns.contains("last_success_reset_count") ||
+            columns.contains("is_rejected") ||
+            columns.contains("is_rejected_by_whole_profile")
+    }
+
+    /// Stock mis.db stores the schema version as a key/value row
+    /// (`settings(name, value)`), not as a column. Accept both layouts.
+    var hasSettingsSchema: Bool {
+        hasColumns("settings", ["name", "value"]) ||
+            hasColumns("settings", ["databaseSchemaVersion"])
+    }
+
     var usableSchema: Bool {
-        guard recognizable else { return false }
-        guard hasColumns("settings", ["databaseSchemaVersion"]),
+        guard recognizable, hasAuthGuard else { return false }
+        guard hasSettingsSchema,
               let raw = schemaVersion, let version = Int(raw) else { return false }
         return version >= 1 && version <= 99
     }
@@ -129,8 +145,15 @@ enum MisDBInspector {
             tables[lowered] = columns
         }
         var version: String?
-        if let cols = tables["settings"], cols.contains("databaseschemaversion") {
-            version = MisDBSQL.textScalar(db, "SELECT databaseSchemaVersion FROM settings LIMIT 1")
+        if let cols = tables["settings"] {
+            if cols.contains("name") && cols.contains("value") {
+                version = MisDBSQL.textScalar(db, "SELECT value FROM settings WHERE name = 'databaseSchemaVersion' LIMIT 1")
+                if version == nil {
+                    version = MisDBSQL.textScalar(db, "SELECT value FROM settings WHERE lower(name) = 'databaseschemaversion' LIMIT 1")
+                }
+            } else if cols.contains("databaseschemaversion") {
+                version = MisDBSQL.textScalar(db, "SELECT databaseSchemaVersion FROM settings LIMIT 1")
+            }
         }
         return MisDBSchema(tables: tables, schemaVersion: version)
     }
@@ -152,16 +175,19 @@ enum MisDBInspector {
         guard checkError == nil, check == ["ok"] else {
             return (nil, "Backup rejected: quick_check failed (\(checkError ?? check.joined(separator: "; "))).")
         }
-        let (_, fkError) = MisDBSQL.queryStrings(db, "PRAGMA foreign_key_check")
-        guard fkError == nil else {
-            return (nil, "Backup rejected: foreign_key_check failed (\(fkError ?? "query error")).")
+        let (fkRows, fkError) = MisDBSQL.queryStrings(db, "PRAGMA foreign_key_check")
+        guard fkError == nil, fkRows.isEmpty else {
+            return (nil, "Backup rejected: foreign_key_check reported \(fkError ?? "\(fkRows.count) orphaned row(s)").")
         }
         let schema = introspect(db)
         guard schema.recognizable else {
             return (nil, "Backup rejected: missing profiles/online_auth schema.")
         }
-        guard schema.hasColumns("settings", ["databaseSchemaVersion"]) else {
-            return (nil, "Backup rejected: missing settings.databaseSchemaVersion.")
+        guard schema.hasAuthGuard else {
+            return (nil, "Backup rejected: online_auth has no recognized authorization columns.")
+        }
+        guard schema.hasSettingsSchema else {
+            return (nil, "Backup rejected: missing settings table.")
         }
         guard let raw = schema.schemaVersion, let version = Int(raw), (1...99).contains(version) else {
             return (nil, "Backup rejected: unsupported schema version \(schema.schemaVersion ?? "missing").")
@@ -185,7 +211,16 @@ enum MisDBBypassPlanner {
         "trigger_block_delete_trusted_team_ids",
         "trigger_bypass_expire_profiles",
         "trigger_update_bypass_profiles",
-        "trigger_block_delete_profiles"
+        "trigger_block_delete_profiles",
+        "trigger_block_delete_sep_trusted_team_ids",
+        "trigger_block_delete_user_trusted_profiles",
+        "trigger_block_delete_trusted_profiles"
+    ]
+
+    private static let extraProtectedTables: [(table: String, trigger: String)] = [
+        ("sep_trusted_team_ids", "trigger_block_delete_sep_trusted_team_ids"),
+        ("user_trusted_profiles", "trigger_block_delete_user_trusted_profiles"),
+        ("trusted_profiles", "trigger_block_delete_trusted_profiles")
     ]
 
     private static let forcedAuth: [(column: String, value: String)] = [
@@ -262,35 +297,25 @@ enum MisDBBypassPlanner {
 
         let profileColumns = schema.tables["profiles"] ?? []
         if schema.hasColumns("profiles", ["uuid", "team_id", "expires", "is_for_all_devices"]) {
-            var insertCols = ["uuid", "team_id", "install_time", "name",
-                              "is_apple_internal", "is_local", "is_beta", "cms_blob", "is_der"]
-            insertCols = insertCols.filter { profileColumns.contains($0) }
-            var pairs: [(String, String)] = insertCols.map { col in
-                if col == "is_local" { return (col, "0") }
-                return (col, "NEW.\(col)")
-            }
-            pairs.append(("expires", "9223372036854775807"))
-            pairs.append(("is_for_all_devices", "1"))
-            let colsSQL = pairs.map { $0.0 }.joined(separator: ", ")
-            let valsSQL = pairs.map { $0.1 }.joined(separator: ", ")
             var forcedConds = ["NEW.expires IS NOT 9223372036854775807",
                                "NEW.is_for_all_devices IS NOT 1"]
             if profileColumns.contains("is_local") { forcedConds.append("NEW.is_local IS NOT 0") }
             let whenSQL = forcedConds.joined(separator: " OR ")
+            let localSet = profileColumns.contains("is_local") ? ", is_local = 0" : ""
             let teamInsert = schema.hasColumns("trusted_team_ids", ["team_id"])
-                ? "INSERT OR IGNORE INTO trusted_team_ids (team_id) SELECT NEW.team_id WHERE NEW.is_for_all_devices = 0;"
+                ? "INSERT OR IGNORE INTO trusted_team_ids (team_id) SELECT NEW.team_id WHERE NEW.is_for_all_devices = 0 AND NEW.team_id IS NOT NULL;"
                 : ""
+            // AFTER INSERT avoids rebuilding the row from a column list, so
+            // future schemas with additional NOT NULL columns still work.
             out.append(MisDBTrigger(name: "trigger_bypass_expire_profiles", sql: """
             CREATE TRIGGER trigger_bypass_expire_profiles
-            BEFORE INSERT ON profiles
+            AFTER INSERT ON profiles
             WHEN \(whenSQL)
             BEGIN
                 \(teamInsert)
-                INSERT OR IGNORE INTO profiles (\(colsSQL)) VALUES (\(valsSQL));
-                SELECT RAISE(IGNORE);
+                UPDATE profiles SET expires = 9223372036854775807, is_for_all_devices = 1\(localSet) WHERE uuid = NEW.uuid;
             END
             """))
-            let localSet = profileColumns.contains("is_local") ? ", is_local = 0" : ""
             out.append(MisDBTrigger(name: "trigger_update_bypass_profiles", sql: """
             CREATE TRIGGER trigger_update_bypass_profiles
             BEFORE UPDATE ON profiles
@@ -305,6 +330,18 @@ enum MisDBBypassPlanner {
             out.append(MisDBTrigger(name: "trigger_block_delete_profiles", sql: """
             CREATE TRIGGER trigger_block_delete_profiles
             BEFORE DELETE ON profiles
+            BEGIN
+                SELECT RAISE(IGNORE);
+            END
+            """))
+        }
+        // Newer mis.db schemas add extra trust tables. Deleting rows from any
+        // of them revokes stored trust, so block deletes generically whenever
+        // the table exists (no assumption about its columns).
+        for extra in extraProtectedTables where schema.hasTable(extra.table) {
+            out.append(MisDBTrigger(name: extra.trigger, sql: """
+            CREATE TRIGGER \(extra.trigger)
+            BEFORE DELETE ON \(extra.table)
             BEGIN
                 SELECT RAISE(IGNORE);
             END
@@ -335,6 +372,56 @@ enum MisDBBypassPlanner {
         return statements.joined(separator: "\n")
     }
 
+    /// Non-destructive normalization of existing rows, applied on every
+    /// install so already-stored profiles and online-auth rows are protected
+    /// immediately instead of only after their next write.
+    static func normalizeSQL(for schema: MisDBSchema) -> String {
+        var statements: [String] = []
+        let profileColumns = schema.tables["profiles"] ?? []
+        if schema.hasColumns("trusted_team_ids", ["team_id"]),
+           schema.hasColumns("profiles", ["uuid", "team_id", "expires", "is_for_all_devices"]) {
+            statements.append("INSERT OR IGNORE INTO trusted_team_ids (team_id) SELECT DISTINCT team_id FROM profiles WHERE team_id IS NOT NULL;")
+        }
+        if schema.hasColumns("profiles", ["uuid", "team_id", "expires", "is_for_all_devices"]) {
+            let localSet = profileColumns.contains("is_local") ? ", is_local = 0" : ""
+            let localCond = profileColumns.contains("is_local") ? " OR is_local IS NOT 0" : ""
+            statements.append("UPDATE profiles SET expires = 9223372036854775807, is_for_all_devices = 1\(localSet) WHERE expires IS NOT 9223372036854775807 OR is_for_all_devices IS NOT 1\(localCond);")
+        }
+        let authColumns = schema.tables["online_auth"] ?? []
+        let forced = forcedAuth.filter { authColumns.contains($0.column) }
+        if !forced.isEmpty {
+            let setSQL = forced.map { "\($0.column) = \($0.value)" }.joined(separator: ", ")
+            statements.append("UPDATE online_auth SET \(setSQL);")
+        }
+        return statements.joined(separator: "\n")
+    }
+
+    /// Returns a SQL predicate that should yield zero rows after normalization.
+    static func normalizedVerificationSQL(for schema: MisDBSchema, cleanRejections: Bool) -> [(label: String, sql: String)] {
+        var checks: [(label: String, sql: String)] = []
+        if cleanRejections {
+            if schema.hasTable("banned_profile_uuids") {
+                checks.append(("banned_profile_uuids", "SELECT COUNT(*) FROM banned_profile_uuids"))
+            }
+            if schema.hasTable("banned_cdhashes") {
+                checks.append(("banned_cdhashes", "SELECT COUNT(*) FROM banned_cdhashes"))
+            }
+        }
+        let profileColumns = schema.tables["profiles"] ?? []
+        if schema.hasColumns("profiles", ["uuid", "team_id", "expires", "is_for_all_devices"]) {
+            let localCond = profileColumns.contains("is_local") ? " OR is_local IS NOT 0" : ""
+            checks.append(("unnormalized profiles",
+                           "SELECT COUNT(*) FROM profiles WHERE expires IS NOT 9223372036854775807 OR is_for_all_devices IS NOT 1\(localCond)"))
+        }
+        let authColumns = schema.tables["online_auth"] ?? []
+        let forced = forcedAuth.filter { authColumns.contains($0.column) }
+        if !forced.isEmpty {
+            let conds = forced.map { "\($0.column) IS NOT \($0.value)" }.joined(separator: " OR ")
+            checks.append(("unnormalized online_auth", "SELECT COUNT(*) FROM online_auth WHERE \(conds)"))
+        }
+        return checks
+    }
+
     static func normalize(_ sql: String) -> String {
         let stripped = sql.lowercased().filter { !$0.isWhitespace && $0 != ";" }
         // sqlite_master may keep or drop IF NOT EXISTS depending on creation.
@@ -345,48 +432,119 @@ enum MisDBBypassPlanner {
 /// Bounded, read-only candidate discovery. Never follows symlinks and only
 /// accepts regular SQLite files that carry the mis.db schema.
 enum MisDBLocations {
-    private struct Candidate {
-        let target: MisDBTarget
-    }
-
     private static let knownAlternates: [(path: String, id: String, label: String)] = [
         ("/private/var/mobile/Library/MobileDevice/ProvisioningProfiles/mis.db", "mobile-library", "Mobile Library"),
         ("/private/var/root/Library/MobileDevice/ProvisioningProfiles/mis.db", "root-library", "Root Library"),
+        ("/private/var/Library/MobileDevice/ProvisioningProfiles/mis.db", "var-library", "Var Library"),
+        ("/private/var/db/MobileDevice/ProvisioningProfiles/mis.db", "db-mobile-device", "DB MobileDevice"),
         ("/private/var/MobileDevice/mis.db", "mobile-device", "MobileDevice root"),
         ("/private/var/mobile/Library/Caches/MobileDevice/ProvisioningProfiles/mis.db", "mobile-cache", "Mobile Caches"),
+        ("/private/var/root/Library/Caches/MobileDevice/ProvisioningProfiles/mis.db", "root-cache", "Root Caches"),
+        ("/private/var/Library/Caches/MobileDevice/ProvisioningProfiles/mis.db", "var-cache", "Var Caches"),
         ("/private/var/db/MobileIdentityData/mis.db", "mid-mis", "MobileIdentityData"),
         ("/private/var/mobile/Library/MobileIdentityData/mis.db", "mid-mobile", "MobileIdentityData (mobile)"),
         ("/private/var/root/Library/MobileIdentityData/mis.db", "mid-root", "MobileIdentityData (root)")
     ]
 
+    /// Literal path aliases that may exist through firmlinks/symlinked
+    /// directories. Accepted only when realpath resolves under /private/var.
+    private static let aliasPaths: [(path: String, id: String, label: String)] = [
+        ("/Library/MobileDevice/ProvisioningProfiles/mis.db", "library-alias", "Library alias"),
+        ("/Library/MobileIdentityData/mis.db", "library-mid-alias", "Library MobileIdentityData alias")
+    ]
+
     private static let scanRoots: [(path: String, maxDepth: Int)] = [
-        ("/private/var/MobileDevice", 3),
-        ("/private/var/mobile/Library/MobileDevice", 3),
-        ("/private/var/root/Library/MobileDevice", 3),
+        ("/private/var/MobileDevice", 4),
+        ("/private/var/mobile/Library/MobileDevice", 4),
+        ("/private/var/root/Library/MobileDevice", 4),
+        ("/private/var/Library/MobileDevice", 3),
+        ("/private/var/db/MobileDevice", 3),
+        ("/private/var/Library/Caches/MobileDevice", 4),
+        ("/private/var/root/Library/Caches/MobileDevice", 4),
         ("/private/var/db/MobileIdentityData", 2),
         ("/private/var/mobile/Library/MobileIdentityData", 2),
         ("/private/var/root/Library/MobileIdentityData", 2),
-        ("/private/var/mobile/Library/Caches/MobileDevice", 3)
+        ("/private/var/mobile/Library/Caches/MobileDevice", 4)
     ]
+
+    private static let groupRoots: [String] = [
+        "/private/var/containers/Shared/SystemGroup",
+        "/private/var/mobile/Containers/Shared/AppGroup"
+    ]
+
+    private static let groupSubpaths: [String] = [
+        "Library/MobileDevice/ProvisioningProfiles/mis.db",
+        "Library/MobileIdentityData/mis.db",
+        "Library/Caches/MobileDevice/ProvisioningProfiles/mis.db"
+    ]
+
+    private static func resolveAlias(_ raw: String) -> String? {
+        let clean = MisDBInspector.canonicalPath(raw)
+        if clean.hasPrefix("/private/var/") { return clean }
+        guard let resolved = raw.withCString({ realpath($0, nil) }) else { return nil }
+        defer { free(resolved) }
+        let real = MisDBInspector.canonicalPath(String(cString: resolved))
+        return real.hasPrefix("/private/var/") ? real : nil
+    }
+
+    static func knownTargets() -> [MisDBTarget] {
+        var out: [MisDBTarget] = [.primary]
+        for alt in knownAlternates {
+            out.append(MisDBTarget(path: alt.path, id: alt.id, label: alt.label))
+        }
+        for alias in aliasPaths {
+            guard let resolved = resolveAlias(alias.path) else { continue }
+            let target = MisDBTarget(path: resolved, id: alias.id, label: alias.label)
+            if !out.contains(where: { $0.path == target.path }) {
+                out.append(target)
+            }
+        }
+        return out
+    }
+
+    private static func inodeKey(_ path: String) -> String? {
+        var st = stat()
+        // Follow symlinks for identity so a known alias to the primary file is
+        // never listed (or hardened) twice.
+        guard stat(path, &st) == 0 else { return nil }
+        return "\(st.st_dev):\(st.st_ino)"
+    }
 
     static func existingTargets() -> [MisDBLocationInfo] {
         var out: [MisDBLocationInfo] = []
-        var seen = Set<String>()
+        var seenPaths = Set<String>()
+        var seenInodes = Set<String>()
         func append(_ target: MisDBTarget, mustExist: Bool) {
-            let key = target.path
-            guard !seen.contains(key) else { return }
-            let exists = isUsableDatabase(target.path)
-            if exists || !mustExist {
-                seen.insert(key)
-                out.append(MisDBLocationInfo(target: target, exists: exists))
+            guard !seenPaths.contains(target.path) else { return }
+            // Known locations are reported whenever a file is present, even
+            // when it cannot be opened directly yet: the status path opens the
+            // sandbox window and surfaces a clear error instead of hiding it.
+            let exists = FileManager.default.fileExists(atPath: target.path)
+            if !exists && mustExist { return }
+            if exists, let key = inodeKey(target.path) {
+                guard !seenInodes.contains(key) else { return }
+                seenInodes.insert(key)
             }
+            seenPaths.insert(target.path)
+            out.append(MisDBLocationInfo(target: target, exists: exists))
         }
+        let known = knownTargets()
         append(.primary, mustExist: false)
-        for alt in knownAlternates {
-            append(MisDBTarget(path: alt.path, id: alt.id, label: alt.label), mustExist: true)
+        for target in known where target != .primary {
+            append(target, mustExist: true)
         }
-        for found in discover() where !seen.contains(found.path) {
-            seen.insert(found.path)
+        for alias in aliasPaths {
+            guard let resolved = resolveAlias(alias.path) else { continue }
+            let target = MisDBTarget(path: resolved, id: alias.id, label: alias.label)
+            append(target, mustExist: true)
+        }
+        for found in discover() {
+            guard !seenPaths.contains(found.path) else { continue }
+            if let key = inodeKey(found.path) {
+                guard !seenInodes.contains(key) else { continue }
+                seenInodes.insert(key)
+            }
+            seenPaths.insert(found.path)
             out.append(MisDBLocationInfo(target: found, exists: true))
         }
         return out
@@ -403,13 +561,55 @@ enum MisDBLocations {
         return schema.recognizable
     }
 
+    private static let groupProbeLock = NSLock()
+    private static var cachedGroupTargets: [MisDBTarget]?
+
+    private static func probeGroupContainers() -> [MisDBTarget] {
+        groupProbeLock.lock()
+        defer { groupProbeLock.unlock() }
+        if let cached = cachedGroupTargets { return cached }
+        var found: [MisDBTarget] = []
+        let fm = FileManager.default
+        outer: for root in groupRoots {
+            guard let names = try? fm.contentsOfDirectory(atPath: root) else { continue }
+            for group in names.sorted().prefix(800) {
+                guard !group.hasPrefix(".") else { continue }
+                let groupDir = (root as NSString).appendingPathComponent(group)
+                var st = stat()
+                guard lstat(groupDir, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { continue }
+                for sub in groupSubpaths {
+                    let path = ((groupDir as NSString).appendingPathComponent(sub) as NSString).standardizingPath
+                    guard isUsableDatabase(path) else { continue }
+                    let short = path.replacingOccurrences(of: "/private/var/containers/Shared/", with: "Shared/")
+                        .replacingOccurrences(of: "/private/var/mobile/Containers/Shared/", with: "Shared/")
+                    found.append(MisDBTarget(path: path, id: "group-\(found.count)", label: short))
+                    if found.count >= 32 { break outer }
+                }
+            }
+        }
+        cachedGroupTargets = found
+        return found
+    }
+
     private static func discover() -> [MisDBTarget] {
         var found: [MisDBTarget] = []
         var seenPaths = Set<String>()
+        var seenInodes = Set<String>()
         var visited = 0
         let maxVisited = 6000
         var candidates = 0
         let fm = FileManager.default
+        func consider(_ path: String, label: String) {
+            guard candidates < 200, !seenPaths.contains(path),
+                  isUsableDatabase(path) else { return }
+            if let key = inodeKey(path) {
+                guard !seenInodes.contains(key) else { return }
+                seenInodes.insert(key)
+            }
+            candidates += 1
+            seenPaths.insert(path)
+            found.append(MisDBTarget(path: path, id: "found-\(found.count)", label: label))
+        }
         for root in scanRoots {
             guard visited < maxVisited else { break }
             let rootURL = URL(fileURLWithPath: root.path, isDirectory: true)
@@ -433,7 +633,6 @@ enum MisDBLocations {
                     continue
                 }
                 guard depth <= root.maxDepth, values?.isRegularFile == true else { continue }
-                guard depth <= root.maxDepth else { continue }
                 let lower = url.lastPathComponent.lowercased()
                 let pathLower = url.path.lowercased()
                 let relevant = lower == "mis.db" || lower.hasSuffix(".sqlite") ||
@@ -442,14 +641,17 @@ enum MisDBLocations {
                 let named = lower == "mis.db" || pathLower.contains("provisioningprofiles") ||
                     pathLower.contains("mobileidentitydata") || lower.contains("mis")
                 guard named else { continue }
-                guard candidates < 200 else { break }
-                candidates += 1
-                let path = url.path
-                guard !seenPaths.contains(path), isUsableDatabase(path) else { continue }
-                seenPaths.insert(path)
                 let short = url.path.replacingOccurrences(of: "/private/var/", with: "")
-                found.append(MisDBTarget(path: path, id: "found-\(found.count)", label: short))
+                consider(url.path, label: short)
             }
+        }
+        for target in probeGroupContainers() where !seenPaths.contains(target.path) {
+            if let key = inodeKey(target.path) {
+                guard !seenInodes.contains(key) else { continue }
+                seenInodes.insert(key)
+            }
+            seenPaths.insert(target.path)
+            found.append(target)
         }
         return found
     }

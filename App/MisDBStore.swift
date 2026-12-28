@@ -140,7 +140,7 @@ enum MisDBSQL {
             if isDirectory {
                 let probe = path + "/.vesper_misdb_probe_\(getpid())"
                 errno = 0
-                let fd = open(probe, O_WRONLY | O_CREAT | O_EXCL, 0600)
+                let fd = Darwin.open(probe, O_WRONLY | O_CREAT | O_EXCL, 0600)
                 if fd >= 0 {
                     close(fd)
                     unlink(probe)
@@ -151,7 +151,7 @@ enum MisDBSQL {
                 }
             } else {
                 errno = 0
-                let fd = open(path, O_WRONLY)
+                let fd = Darwin.open(path, O_WRONLY)
                 if fd >= 0 {
                     close(fd)
                     probeText = "open-wronly=ok"

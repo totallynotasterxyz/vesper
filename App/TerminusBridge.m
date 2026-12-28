@@ -9,6 +9,7 @@
 #import <errno.h>
 #import <fcntl.h>
 #import <stdlib.h>
+#import <sys/stat.h>
 #import <sys/sysctl.h>
 #import <unistd.h>
 

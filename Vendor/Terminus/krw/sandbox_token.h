@@ -10,18 +10,24 @@ NS_ASSUME_NONNULL_BEGIN
 /// The process consumes an ordinary read-write extension for its own
 /// container. That extension's kernel record is located through
 /// allproc -> proc -> proc_ro -> ucred -> label -> sandbox -> extension set.
-/// Only its own data and length fields are rewritten in place: the path
-/// becomes "/" and the length becomes 1, so the extension covers every path.
-/// The handle is kept until the process exits. No cred, ucred, label, list
-/// pointer or class pointer is written, so A19 MTE tag stores and read-only
-/// kernel zones are left untouched. Unix permissions and APFS flags still
-/// apply after the sandbox opens.
+/// Only its length field is cleared in place, using the zero carrier: a
+/// zero-length extension matches every path prefix, so it covers every path.
+/// The unsigned-max carrier is never used on this small heap record (its
+/// side read crosses into a neighbouring MTE-tagged allocation and faults on
+/// H18/A19). No cred, ucred, label, list pointer, class pointer or path
+/// pointer is written, so A19 MTE tag stores and read-only kernel zones are
+/// left untouched. Unix permissions and APFS flags still apply after the
+/// sandbox opens.
 ///
-/// The active extension is what opens this process. The function may also
-/// issue path -> token entries for `paths` while the extension is active;
-/// passing such a token to sandbox_extension_consume() in a later process
-/// restores access without the exploit (e.g. for "/"). Returns a non-nil
-/// dictionary (possibly empty) on success, or nil and sets `failure` on error.
+/// While the widened extension is active the function issues path -> token
+/// entries for `paths` (e.g. "/" and "/private/var"). If at least one token is
+/// issued, it releases the widened handle so the patched record does not
+/// outlive the call; the caller consumes the tokens in this process and can
+/// cache them so a later launch in the same boot restores access without the
+/// exploit. If no token could be issued, the widened own extension is proved
+/// with a live write probe and its handle is kept active until exit instead.
+/// Returns a non-nil dictionary (possibly empty) on success, or nil and sets
+/// `failure` on error.
 FOUNDATION_EXPORT NSDictionary<NSString *, NSString *> *_Nullable
 krw_sandbox_issue_tokens(NSArray<NSString *> *paths,
                          krw_log_block_t _Nullable logger,

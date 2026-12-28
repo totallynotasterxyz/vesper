@@ -9,6 +9,10 @@ struct ContentView: View {
     @EnvironmentObject private var prefs: PrefsStore
     @EnvironmentObject private var launchd: LaunchdStore
     @EnvironmentObject private var appLimit: AppLimitStore
+    @EnvironmentObject private var passcodeTheme: PasscodeThemeStore
+    @EnvironmentObject private var cardOverwrite: CardOverwriteStore
+    @EnvironmentObject private var varClean: VarCleanStore
+    @EnvironmentObject private var systemTweaks: SystemTweaksStore
     @State private var showClearConfirm = false
     @State private var showMods = false
     @State private var showDeleteBackupsConfirm = false
@@ -94,6 +98,10 @@ struct ContentView: View {
                 .environmentObject(prefs)
                 .environmentObject(launchd)
                 .environmentObject(appLimit)
+                .environmentObject(passcodeTheme)
+                .environmentObject(cardOverwrite)
+                .environmentObject(varClean)
+                .environmentObject(systemTweaks)
         }
     }
 

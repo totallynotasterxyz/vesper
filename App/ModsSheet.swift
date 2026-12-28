@@ -8,6 +8,10 @@ struct ModsSheet: View {
     @EnvironmentObject private var prefs: PrefsStore
     @EnvironmentObject private var launchd: LaunchdStore
     @EnvironmentObject private var appLimit: AppLimitStore
+    @EnvironmentObject private var passcodeTheme: PasscodeThemeStore
+    @EnvironmentObject private var cardOverwrite: CardOverwriteStore
+    @EnvironmentObject private var varClean: VarCleanStore
+    @EnvironmentObject private var systemTweaks: SystemTweaksStore
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -83,6 +87,30 @@ struct ModsSheet: View {
                             .buttonStyle(.plain)
                         }
 
+                        section("Lock Screen & Wallet") {
+                            NavigationLink {
+                                PasscodeThemeView()
+                            } label: {
+                                ModRow(icon: "keypad",
+                                       title: "Passcode Theme",
+                                       detail: "Replace the Lock Screen keypad glyphs in the TelephonyUI cache. Backed up and verified.",
+                                       badge: passcodeBadgeText, badgeTint: passcodeBadgeTint,
+                                       locked: !access.isReady)
+                            }
+                            .buttonStyle(.plain)
+
+                            NavigationLink {
+                                CardOverwriteView()
+                            } label: {
+                                ModRow(icon: "creditcard",
+                                       title: "Card Overwrite",
+                                       detail: "Replace Wallet card artwork and edit the card number suffix in pass.json.",
+                                       badge: cardBadgeText, badgeTint: cardBadgeTint,
+                                       locked: !access.isReady)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
                         section("System") {
                             NavigationLink {
                                 LaunchdView()
@@ -94,9 +122,31 @@ struct ModsSheet: View {
                                        locked: !access.isReady)
                             }
                             .buttonStyle(.plain)
+
+                            NavigationLink {
+                                SystemTweaksView()
+                            } label: {
+                                ModRow(icon: "wrench.and.screwdriver",
+                                       title: "System Tweaks",
+                                       detail: "Supervision, watch pairing override, call-recording sounds, Lock Screen duration and hidden icons.",
+                                       badge: systemBadgeText, badgeTint: systemBadgeTint,
+                                       locked: !access.isReady)
+                            }
+                            .buttonStyle(.plain)
+
+                            NavigationLink {
+                                VarCleanView()
+                            } label: {
+                                ModRow(icon: "sparkles",
+                                       title: "VarClean",
+                                       detail: "Scan and delete leftovers from known jailbreak and tweak tools under /var. Nothing is pre-selected.",
+                                       badge: varCleanBadgeText, badgeTint: varCleanBadgeTint,
+                                       locked: !access.isReady)
+                            }
+                            .buttonStyle(.plain)
                         }
 
-                        Text("New to Vesper? The Mods list mirrors lara-f2's file-based tweaks: Liquid Glass, MobileGestalt, hidden icons, OTA, Screen Time, 3-app bypass and unblacklist — plus Mis.db triggers for iOS 27.")
+                        Text("New to Vesper? The Mods list mirrors lara-f2's file-based tweaks: Liquid Glass, MobileGestalt, hidden icons, OTA, Screen Time, 3-app bypass, unblacklist, Passcode Theme, Card Overwrite, Supervision, Watch Pairing, Lock Screen Duration and VarClean — plus Mis.db triggers for iOS 27.")
                             .font(.system(size: 12))
                             .foregroundStyle(VColor.muted.opacity(0.85))
                             .fixedSize(horizontal: false, vertical: true)
@@ -126,14 +176,74 @@ struct ModsSheet: View {
             misdb.refresh()
             prefs.refresh()
             launchd.refresh()
-            appLimit.refresh()
+            if access.isReady { appLimit.refresh() }
+            if access.isReady { passcodeTheme.refresh() }
+            if access.isReady { cardOverwrite.refresh() }
+            systemTweaks.refresh()
+            varClean.refresh()
         }
         .onChange(of: access.isReady) { _, _ in
             misdb.refresh()
             prefs.refresh()
             launchd.refresh()
-            appLimit.refresh()
+            if access.isReady { appLimit.refresh() }
+            if access.isReady { passcodeTheme.refresh() }
+            if access.isReady { cardOverwrite.refresh() }
+            systemTweaks.refresh()
+            varClean.refresh()
         }
+    }
+
+    private var passcodeBadgeText: String {
+        if !access.isReady { return "Locked" }
+        if passcodeTheme.selected.isEmpty && passcodeTheme.status.backupFiles == 0 { return "Stock" }
+        return passcodeTheme.selected.isEmpty ? "\(passcodeTheme.status.backupFiles) backed up" : "\(passcodeTheme.selected.count) picked"
+    }
+
+    private var passcodeBadgeTint: Color {
+        if !access.isReady { return VColor.muted }
+        return passcodeTheme.selected.isEmpty ? (passcodeTheme.status.backupFiles > 0 ? VColor.signal : VColor.muted) : VColor.copper
+    }
+
+    private var cardBadgeText: String {
+        if !access.isReady { return "Locked" }
+        if !cardOverwrite.status.scanned { return "…" }
+        let total = cardOverwrite.status.protectedCount
+        return total > 0 ? "\(total) edited" : "\(cardOverwrite.status.cards.count) cards"
+    }
+
+    private var cardBadgeTint: Color {
+        if !access.isReady { return VColor.muted }
+        return cardOverwrite.status.protectedCount > 0 ? VColor.copper : VColor.muted
+    }
+
+    private var systemBadgeText: String {
+        if !access.isReady { return "Locked" }
+        let s = systemTweaks.status
+        var count = 0
+        if s.supervision.supervised && s.supervision.organization == SupervisionOps.organization { count += 1 }
+        if s.watch.hasOverride { count += 1 }
+        if s.callSilenced { count += 1 }
+        if s.lockSeconds > 0 { count += 1 }
+        if s.hiddenIcons { count += 1 }
+        return count > 0 ? "\(count) on" : "Default"
+    }
+
+    private var systemBadgeTint: Color {
+        if !access.isReady { return VColor.muted }
+        return systemBadgeText == "Default" ? VColor.muted : VColor.copper
+    }
+
+    private var varCleanBadgeText: String {
+        if !access.isReady { return "Locked" }
+        if !varClean.scanned { return "…" }
+        let total = varClean.totalMatches
+        return total > 0 ? "\(total) found" : "Clean"
+    }
+
+    private var varCleanBadgeTint: Color {
+        if !access.isReady { return VColor.muted }
+        return varClean.totalMatches > 0 ? VColor.copper : VColor.signal
     }
 
     @ViewBuilder

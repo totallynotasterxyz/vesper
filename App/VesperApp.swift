@@ -8,6 +8,10 @@ struct VesperApp: App {
     @StateObject private var prefs = PrefsStore()
     @StateObject private var launchd = LaunchdStore()
     @StateObject private var appLimit = AppLimitStore()
+    @StateObject private var passcodeTheme = PasscodeThemeStore()
+    @StateObject private var cardOverwrite = CardOverwriteStore()
+    @StateObject private var varClean = VarCleanStore()
+    @StateObject private var systemTweaks = SystemTweaksStore()
 
     var body: some Scene {
         WindowGroup {
@@ -18,6 +22,10 @@ struct VesperApp: App {
                 .environmentObject(prefs)
                 .environmentObject(launchd)
                 .environmentObject(appLimit)
+                .environmentObject(passcodeTheme)
+                .environmentObject(cardOverwrite)
+                .environmentObject(varClean)
+                .environmentObject(systemTweaks)
         }
     }
 }

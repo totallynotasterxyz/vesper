@@ -28,6 +28,9 @@ targets:
       - path: App
         excludes:
           - Info.plist
+          - VarCleanRules.json
+      - path: App/VarCleanRules.json
+        buildPhase: resources
       - path: Vendor/Terminus/krw
       - path: Vendor/Terminus/kaslr
       - path: Vendor/Terminus/kpf
@@ -41,8 +44,8 @@ targets:
         INFOPLIST_FILE: App/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         SWIFT_OBJC_BRIDGING_HEADER: App/BridgingHeader.h
-        MARKETING_VERSION: 1.4.6
-        CURRENT_PROJECT_VERSION: 11
+        MARKETING_VERSION: 1.4.7
+        CURRENT_PROJECT_VERSION: 12
         SWIFT_STRICT_CONCURRENCY: minimal
         SUPPORTS_MACCATALYST: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

@@ -467,7 +467,7 @@ enum MisDBSQL {
         guard target.usesMobileDeviceWindow else {
             var failed = direct
             if vesper_has_sandbox_access() && !direct.accessible {
-                let note = FileTools.makeReadable(items: target.sidecarPaths.filter { fm.fileExists(atPath: $0) })
+                let note = FileTools.makeReadable(target.sidecarPaths.filter { fm.fileExists(atPath: $0) })
                 let retry = statusDirect(path: target.path, target: target)
                 if retry.accessible { return retry }
                 failed = retry

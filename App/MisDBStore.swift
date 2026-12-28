@@ -240,65 +240,183 @@ enum MisDBSQL {
         return out
     }
 
+    static func queryInt(_ db: OpaquePointer, _ sql: String) -> (value: Int?, error: String?) {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return (nil, lastError(db))
+        }
+        defer { sqlite3_finalize(stmt) }
+        let rc = sqlite3_step(stmt)
+        if rc == SQLITE_DONE { return (nil, nil) }
+        guard rc == SQLITE_ROW else { return (nil, lastError(db)) }
+        return (Int(sqlite3_column_int64(stmt, 0)), nil)
+    }
+
+    static func queryText(_ db: OpaquePointer, _ sql: String) -> (value: String?, error: String?) {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return (nil, lastError(db))
+        }
+        defer { sqlite3_finalize(stmt) }
+        let rc = sqlite3_step(stmt)
+        if rc == SQLITE_DONE { return (nil, nil) }
+        guard rc == SQLITE_ROW else { return (nil, lastError(db)) }
+        guard let raw = sqlite3_column_text(stmt, 0) else { return (nil, nil) }
+        return (String(cString: raw), nil)
+    }
+
+    static func queryStrings(_ db: OpaquePointer, _ sql: String) -> (values: [String], error: String?) {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return ([], lastError(db))
+        }
+        defer { sqlite3_finalize(stmt) }
+        var out: [String] = []
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_ROW {
+                if let raw = sqlite3_column_text(stmt, 0) {
+                    out.append(String(cString: raw))
+                }
+            } else if rc == SQLITE_DONE {
+                return (out, nil)
+            } else {
+                return (out, lastError(db))
+            }
+        }
+    }
+
+    /// Request APFS ownership for the live database, its sidecars and parent
+    /// directory. Used after an open, query or backup permission failure.
+    static func ownershipFallback(for sourcePath: String, force: Bool) -> String? {
+        let fm = FileManager.default
+        let parent = (sourcePath as NSString).deletingLastPathComponent
+        let sidecars = [sourcePath, sourcePath + "-wal", sourcePath + "-shm",
+                        sourcePath + "-journal"].filter { fm.fileExists(atPath: $0) }
+        return FileTools.makeWritable(items: sidecars, parent: parent,
+                                      forceItems: force,
+                                      forceParent: true)
+    }
+
+    private static func removeDatabaseFiles(at path: String) {
+        let fm = FileManager.default
+        for suffix in ["-wal", "-shm", "-journal", ""] {
+            try? fm.removeItem(atPath: path + suffix)
+        }
+    }
+
     /// Copy a database with SQLite's online backup API. Works on a live WAL
     /// database held open by misagent / online-auth-agent. The source is
-    /// opened read-only so backups still work when the live file is not
-    /// writable; a read-only open of a WAL database can still need directory
-    /// access for -shm, so a permission failure requests ownership and retries.
+    /// opened read-only so backups work when the live file is not writable.
+    /// Opening or reading a WAL database can still need directory/-shm access
+    /// and locks; permission and busy failures request ownership and retry.
     /// `removeDestination` is false when restoring into an existing live
     /// database (the backup API overwrites its contents in place).
     static func backupDatabase(from sourcePath: String, to destinationPath: String,
                                removeDestination: Bool = true) -> String? {
         let fm = FileManager.default
-        if removeDestination && fm.fileExists(atPath: destinationPath) {
-            try? fm.removeItem(atPath: destinationPath)
-        }
-
         var ownNote: String?
-        var (source, sourceErr) = open(sourcePath, readonly: true, busyMS: 5000)
-        if source == nil, vesper_has_sandbox_access() {
-            let sourceParent = (sourcePath as NSString).deletingLastPathComponent
-            let sidecars = [sourcePath, sourcePath + "-wal", sourcePath + "-shm",
-                            sourcePath + "-journal"].filter { fm.fileExists(atPath: $0) }
-            ownNote = FileTools.makeWritable(items: sidecars, parent: sourceParent,
-                                             forceItems: !sidecars.isEmpty,
-                                             forceParent: true)
-            (source, sourceErr) = open(sourcePath, readonly: true, busyMS: 5000)
-            if source == nil {
-                // Some WAL states need a read-write open to create -shm; the
-                // ownership change above already made that safe.
-                (source, sourceErr) = open(sourcePath, readonly: false, busyMS: 5000)
+        var forceTried = false
+        var sourceReadonly = true
+        var lastMessage = "Backup failed."
+
+        for attempt in 0..<4 {
+            if removeDestination {
+                removeDatabaseFiles(at: destinationPath)
             }
-        }
-        guard let source else {
-            return annotate(sourceErr ?? "Could not open source database.", with: ownNote)
-        }
-        defer { sqlite3_close(source) }
 
-        let (destination, destErr) = open(destinationPath, readonly: false, busyMS: 5000)
-        guard let destination else {
-            return annotate(destErr ?? "Could not open destination database.", with: ownNote)
-        }
-        defer { sqlite3_close(destination) }
+            var (source, sourceErr) = open(sourcePath, readonly: sourceReadonly, busyMS: 5000)
+            if source == nil, vesper_has_sandbox_access(), !forceTried {
+                forceTried = true
+                let note = ownershipFallback(for: sourcePath, force: true)
+                if let note { ownNote = note }
+                (source, sourceErr) = open(sourcePath, readonly: true, busyMS: 5000)
+                if source == nil {
+                    // Some WAL states need a read-write open to create -shm;
+                    // the ownership change above makes that safe.
+                    sourceReadonly = false
+                    (source, sourceErr) = open(sourcePath, readonly: false, busyMS: 5000)
+                }
+            }
+            guard let source else {
+                return annotate(sourceErr ?? "Could not open source database.", with: ownNote)
+            }
 
-        guard let backup = sqlite3_backup_init(destination, "main", source, "main") else {
-            return annotate(lastError(destination), with: ownNote)
+            let (destination, destErr) = open(destinationPath, readonly: false, busyMS: 5000)
+            guard let destination else {
+                let message = annotate(destErr ?? "Could not open destination database.", with: ownNote)
+                sqlite3_close(source)
+                if !forceTried && vesper_has_sandbox_access() && destinationPath == dbPath {
+                    forceTried = true
+                    let note = ensureLiveWritable(force: true)
+                    if let note { ownNote = note }
+                    continue
+                }
+                return message
+            }
+
+            guard let backup = sqlite3_backup_init(destination, "main", source, "main") else {
+                let message = lastError(destination)
+                let code = sqlite3_errcode(destination)
+                sqlite3_close(destination)
+                sqlite3_close(source)
+                if (code == SQLITE_BUSY || code == SQLITE_LOCKED) && attempt < 3 {
+                    usleep(250_000)
+                    continue
+                }
+                if !forceTried && vesper_has_sandbox_access() {
+                    forceTried = true
+                    let note = ownershipFallback(for: sourcePath, force: true)
+                    if let note { ownNote = note }
+                    continue
+                }
+                return annotate(message, with: ownNote)
+            }
+
+            var step = sqlite3_backup_step(backup, -1)
+            var busyRetries = 0
+            while step == SQLITE_BUSY || step == SQLITE_LOCKED {
+                if busyRetries >= 8 { break }
+                busyRetries += 1
+                usleep(200_000)
+                step = sqlite3_backup_step(backup, -1)
+            }
+            let finish = sqlite3_backup_finish(backup)
+            let destCode = sqlite3_errcode(destination)
+            if step == SQLITE_DONE && finish == SQLITE_OK {
+                if !removeDestination {
+                    // Best effort: fold WAL pages into the main file so a
+                    // later check sees restored data while agents hold it open.
+                    _ = exec(destination, "PRAGMA wal_checkpoint(TRUNCATE);")
+                } else {
+                    // Keep backup copies as a single self-contained file.
+                    _ = exec(destination, "PRAGMA journal_mode=DELETE;")
+                }
+                sqlite3_close(destination)
+                sqlite3_close(source)
+                return nil
+            }
+
+            lastMessage = step != SQLITE_DONE
+                ? "Backup step failed (code \(step)): \(lastError(destination))"
+                : "Backup finish failed (code \(finish)): \(lastError(destination))"
+            let busy = step == SQLITE_BUSY || step == SQLITE_LOCKED ||
+                destCode == SQLITE_BUSY || destCode == SQLITE_LOCKED
+            sqlite3_close(destination)
+            sqlite3_close(source)
+            if busy && attempt < 3 {
+                usleep(300_000)
+                continue
+            }
+            if !forceTried && vesper_has_sandbox_access() {
+                forceTried = true
+                let note = ownershipFallback(for: sourcePath, force: true)
+                if let note { ownNote = note }
+                continue
+            }
+            return annotate(lastMessage, with: ownNote)
         }
-        let step = sqlite3_backup_step(backup, -1)
-        let finish = sqlite3_backup_finish(backup)
-        if step != SQLITE_DONE {
-            return "Backup step failed (code \(step)): \(lastError(destination))"
-        }
-        if finish != SQLITE_OK {
-            return "Backup finish failed (code \(finish)): \(lastError(destination))"
-        }
-        if !removeDestination {
-            // Best effort: fold WAL pages into the main file so a later
-            // read-only check sees the restored data even while agents hold
-            // the database open.
-            _ = exec(destination, "PRAGMA wal_checkpoint(TRUNCATE);")
-        }
-        return nil
+        return annotate(lastMessage, with: ownNote)
     }
 
     /// Confirm a file is a healthy mis.db before trusting it as a restore source.
@@ -306,8 +424,10 @@ enum MisDBSQL {
         let (db, openErr) = open(path, readonly: true, busyMS: 1500)
         guard let db else { return openErr ?? "Could not open database." }
         defer { sqlite3_close(db) }
-        guard let check = textScalar(db, "PRAGMA quick_check"), check.lowercased() == "ok" else {
-            return "quick_check did not pass."
+        let check = textScalar(db, "PRAGMA quick_check")
+        guard let check, check.lowercased() == "ok" else {
+            let reason = check ?? lastError(db)
+            return "quick_check did not pass (\(reason))."
         }
         let tables = scalar(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('profiles','online_auth')") ?? 0
         guard tables == 2 else { return "not a mis.db schema (missing profiles/online_auth)." }
@@ -316,17 +436,48 @@ enum MisDBSQL {
 
     // MARK: - Read
 
+    private static func statusFrom(_ db: OpaquePointer) -> (status: MisDBStatus, error: String?) {
+        var st = MisDBStatus()
+        st.checked = true
+        st.exists = true
+        st.accessible = true
+
+        let schema = queryText(db, "SELECT value FROM settings WHERE name='databaseSchemaVersion' LIMIT 1")
+        if let error = schema.error { return (st, error) }
+        st.schemaVersion = schema.value
+        let profiles = queryInt(db, "SELECT COUNT(*) FROM profiles")
+        if let error = profiles.error { return (st, error) }
+        st.profileCount = profiles.value ?? 0
+        let auth = queryInt(db, "SELECT COUNT(*) FROM online_auth")
+        if let error = auth.error { return (st, error) }
+        st.onlineAuthCount = auth.value ?? 0
+        let rejected = queryInt(db, "SELECT COUNT(*) FROM online_auth WHERE is_rejected != 0 OR is_rejected_by_whole_profile != 0")
+        if let error = rejected.error { return (st, error) }
+        st.rejectedCount = rejected.value ?? 0
+        let bannedUUIDs = queryInt(db, "SELECT COUNT(*) FROM banned_profile_uuids")
+        if let error = bannedUUIDs.error { return (st, error) }
+        st.bannedUUIDCount = bannedUUIDs.value ?? 0
+        let bannedHashes = queryInt(db, "SELECT COUNT(*) FROM banned_cdhashes")
+        if let error = bannedHashes.error { return (st, error) }
+        st.bannedHashCount = bannedHashes.value ?? 0
+        let triggers = queryStrings(db, "SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name")
+        if let error = triggers.error { return (st, error) }
+        st.triggers = triggers.values
+        if st.schemaVersion == nil && st.triggers.isEmpty && st.profileCount == 0 {
+            st.error = "mis.db opened but has no recognisable schema."
+        }
+        return (st, nil)
+    }
+
     static func status() -> MisDBStatus {
         var st = MisDBStatus()
         st.checked = true
         guard FileManager.default.fileExists(atPath: dbPath) else { return st }
         st.exists = true
         var ownNote: String?
+
         var (dbOpt, openErr) = open(dbPath, readonly: true, busyMS: 700)
         if dbOpt == nil, vesper_has_sandbox_access() {
-            // A read-only open of a live WAL database still needs write access
-            // to its directory/-shm in some states; hand over ownership only
-            // when the normal read-only open actually failed.
             ownNote = ensureLiveWritable(force: false)
             (dbOpt, openErr) = open(dbPath, readonly: true, busyMS: 700)
             if dbOpt == nil {
@@ -337,19 +488,34 @@ enum MisDBSQL {
             st.error = annotate(openErr ?? "Could not open mis.db.", with: ownNote)
             return st
         }
-        defer { sqlite3_close(db) }
-        st.accessible = true
-        st.schemaVersion = textScalar(db, "SELECT value FROM settings WHERE name='databaseSchemaVersion' LIMIT 1")
-        st.profileCount = scalar(db, "SELECT COUNT(*) FROM profiles") ?? 0
-        st.onlineAuthCount = scalar(db, "SELECT COUNT(*) FROM online_auth") ?? 0
-        st.rejectedCount = scalar(db, "SELECT COUNT(*) FROM online_auth WHERE is_rejected != 0 OR is_rejected_by_whole_profile != 0") ?? 0
-        st.bannedUUIDCount = scalar(db, "SELECT COUNT(*) FROM banned_profile_uuids") ?? 0
-        st.bannedHashCount = scalar(db, "SELECT COUNT(*) FROM banned_cdhashes") ?? 0
-        st.triggers = stringList(db, "SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name")
-        if st.schemaVersion == nil && st.triggers.isEmpty && st.profileCount == 0 {
-            st.error = "mis.db opened but has no recognisable schema."
+        let first = statusFrom(db)
+        sqlite3_close(db)
+        if let readError = first.error, vesper_has_sandbox_access() {
+            // A readonly connection can open a root-owned WAL database yet fail
+            // on the first query; force ownership/dir access and retry once.
+            let forceNote = ensureLiveWritable(force: true)
+            if let forceNote { ownNote = forceNote }
+            var (db2, err2) = open(dbPath, readonly: true, busyMS: 700)
+            if db2 == nil { (db2, err2) = open(dbPath, readonly: false, busyMS: 700) }
+            guard let db2 else {
+                var out = first.status
+                out.error = annotate(readError, with: ownNote)
+                return out
+            }
+            let second = statusFrom(db2)
+            sqlite3_close(db2)
+            if let secondError = second.error {
+                var out = second.status
+                out.error = annotate(secondError, with: ownNote)
+                return out
+            }
+            return second.status
         }
-        return st
+        if let readError = first.error {
+            st.error = annotate(readError, with: ownNote)
+            return st
+        }
+        return first.status
     }
 
     // MARK: - Write
@@ -361,8 +527,10 @@ enum MisDBSQL {
         // Make mis.db (and its WAL/SHM/dir) writable before SQLite opens it.
         let ownNote = ensureLiveWritable(force: false)
         // Always take a verified backup before changing the live database.
-        guard let backup = backupLive() else {
-            return (false, annotate("Could not create a verified mis.db backup; nothing was changed.", with: ownNote))
+        let backedUp = backupLiveDetailed()
+        guard let backup = backedUp.backup else {
+            let detail = backedUp.error ?? "unknown error"
+            return (false, "Could not create a verified mis.db backup (\(detail)); nothing was changed.")
         }
         let backupName = backup.name
 
@@ -444,22 +612,87 @@ enum MisDBSQL {
         return (true, "Removed \(present.count) bypass trigger(s). The last backup is kept in Documents/ModBackups/MisDB.")
     }
 
-    static func backupLive() -> MisDBBackup? {
-        guard FileManager.default.fileExists(atPath: dbPath) else { return nil }
-        let parent = FileTools.backupFolder(for: "MisDB")
-        guard let dir = FileTools.uniqueDirectory(in: parent, stamp: FileTools.stamp()) else { return nil }
+    /// Last-resort snapshot: copy mis.db plus its WAL/journal sidecars and
+    /// verify the copy by opening it through SQLite. Replaying the WAL on the
+    /// verified copy yields a consistent database even if the online backup
+    /// API is blocked by locks or a read-only WAL connection.
+    static func rawSnapshotBackup(to dir: URL) -> String? {
+        let fm = FileManager.default
         let destination = dir.appendingPathComponent("mis.db")
-        if let error = backupDatabase(from: dbPath, to: destination.path) {
-            try? FileManager.default.removeItem(at: dir)
-            _ = error
-            return nil
+        if vesper_has_sandbox_access() {
+            _ = FileTools.makeReadable([dbPath, dbPath + "-wal", dbPath + "-journal"])
         }
-        if verifyDatabase(destination.path) != nil {
-            try? FileManager.default.removeItem(at: dir)
-            return nil
+        var lastVerification = "copy failed"
+        for attempt in 0..<2 {
+            removeDatabaseFiles(at: destination.path)
+            do {
+                if fm.fileExists(atPath: dbPath + "-wal") {
+                    try fm.copyItem(atPath: dbPath + "-wal", toPath: destination.path + "-wal")
+                }
+                if fm.fileExists(atPath: dbPath + "-journal") {
+                    try fm.copyItem(atPath: dbPath + "-journal", toPath: destination.path + "-journal")
+                }
+                try fm.copyItem(atPath: dbPath, toPath: destination.path)
+            } catch {
+                return "raw snapshot copy failed: \(error.localizedDescription)"
+            }
+            if let verifyError = verifyDatabase(destination.path) {
+                lastVerification = verifyError
+                if attempt == 0 { usleep(200_000) }
+            } else {
+                try? fm.removeItem(atPath: destination.path + "-shm")
+                return nil
+            }
         }
+        return "raw snapshot did not verify: \(lastVerification)"
+    }
+
+    static func backupLiveDetailed() -> (backup: MisDBBackup?, error: String?) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: dbPath) else {
+            return (nil, "mis.db was not found at \(dbPath).")
+        }
+        let parent = FileTools.backupFolder(for: "MisDB")
+        guard let dir = FileTools.uniqueDirectory(in: parent, stamp: FileTools.stamp()) else {
+            return (nil, "Could not create a backup folder in Documents/ModBackups/MisDB.")
+        }
+        let destination = dir.appendingPathComponent("mis.db")
+
+        var ownNote: String?
+        if vesper_has_sandbox_access() {
+            ownNote = ensureLiveWritable(force: false)
+        }
+        var onlineError = backupDatabase(from: dbPath, to: destination.path)
+        if onlineError != nil, vesper_has_sandbox_access() {
+            let forced = ensureLiveWritable(force: true)
+            if let forced { ownNote = forced }
+            for suffix in ["-wal", "-shm", "-journal", ""] {
+                try? fm.removeItem(atPath: destination.path + suffix)
+            }
+            onlineError = backupDatabase(from: dbPath, to: destination.path)
+        }
+
+        if let onlineError {
+            let rawError = rawSnapshotBackup(to: dir)
+            if let rawError {
+                try? fm.removeItem(at: dir)
+                let online = annotate(onlineError, with: ownNote)
+                return (nil, "online backup failed (\(online)); \(rawError)")
+            }
+        } else if let verifyError = verifyDatabase(destination.path) {
+            let rawError = rawSnapshotBackup(to: dir)
+            if let rawError {
+                try? fm.removeItem(at: dir)
+                return (nil, "backup verification failed (\(verifyError)); \(rawError)")
+            }
+        }
+
         let size = (FileTools.readData(destination.path) ?? Data()).count
-        return MisDBBackup(url: destination, byteCount: size)
+        return (MisDBBackup(url: destination, byteCount: size), nil)
+    }
+
+    static func backupLive() -> MisDBBackup? {
+        backupLiveDetailed().backup
     }
 
     static func restore(from backupURL: URL) -> (ok: Bool, message: String) {
@@ -520,16 +753,16 @@ final class MisDBStore: ObservableObject {
         isBusy = true
         banner = nil
         DispatchQueue.global(qos: .userInitiated).async {
-            let backup = MisDBSQL.backupLive()
+            let result = MisDBSQL.backupLiveDetailed()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.isBusy = false
-                if let backup {
+                if let backup = result.backup {
                     self.banner = "Saved a verified copy of mis.db to Documents/ModBackups/MisDB/\(backup.name)."
                     self.bannerIsError = false
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                 } else {
-                    self.banner = "Could not back up mis.db. Nothing was changed."
+                    self.banner = "Could not back up mis.db: \(result.error ?? "unknown error"). Nothing was changed."
                     self.bannerIsError = true
                     UINotificationFeedbackGenerator().notificationOccurred(.error)
                 }

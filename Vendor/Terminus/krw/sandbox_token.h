@@ -4,34 +4,28 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// Issues read-write sandbox extension tokens for `paths` on top of an
-/// initialized Terminus session (krw_init must have returned KRWStatusOK).
+/// Opens this process's sandbox for its lifetime on top of an initialized
+/// Terminus session (krw_init must have returned KRWStatusOK).
 ///
-/// The process first consumes an ordinary read-write extension for its own
-/// container. That extension's kernel record is then located through
-/// allproc -> proc -> proc_ro -> ucred -> label -> sandbox -> extension set
-/// and its path length is cleared, which makes it a prefix of every path.
-/// While it is in that state the sandbox lets the process issue read-write
-/// extensions for the requested paths. Only the zero carrier is used on the
-/// record (the unsigned-max carrier is not safe on small MTE-tagged heap
-/// objects); the record is discarded afterwards by releasing its handle.
+/// The process consumes an ordinary read-write extension for its own
+/// container. That extension's kernel record is located through
+/// allproc -> proc -> proc_ro -> ucred -> label -> sandbox -> extension set.
+/// Only its own data and length fields are rewritten in place: the path
+/// becomes "/" and the length becomes 1, so the extension covers every path.
+/// The handle is kept until the process exits. No cred, ucred, label, list
+/// pointer or class pointer is written, so A19 MTE tag stores and read-only
+/// kernel zones are left untouched. Unix permissions and APFS flags still
+/// apply after the sandbox opens.
 ///
-/// Returns path -> token; pass a token to sandbox_extension_consume() in any
-/// process of the same user to gain read-write file access below that path
-/// (Unix permissions still apply). Returns nil and sets `failure` on error.
+/// The active extension is what opens this process. The function may also
+/// issue path -> token entries for `paths` while the extension is active;
+/// passing such a token to sandbox_extension_consume() in a later process
+/// restores access without the exploit (e.g. for "/"). Returns a non-nil
+/// dictionary (possibly empty) on success, or nil and sets `failure` on error.
 FOUNDATION_EXPORT NSDictionary<NSString *, NSString *> *_Nullable
 krw_sandbox_issue_tokens(NSArray<NSString *> *paths,
                          krw_log_block_t _Nullable logger,
                          NSString *_Nullable *_Nullable failure);
-
-/// Drops this process's sandbox for the rest of its lifetime by clearing the
-/// sandbox pointer in its cred label (cred->cr_label->l_sandbox). Must be
-/// called after any extension issuance/release and before krw_deinit; never
-/// call sandbox_extension_consume/release after this succeeds. Unix
-/// permissions and APFS flags still apply. Returns YES when the slot is NULL
-/// (including when it was already NULL); sets `failure` on error.
-FOUNDATION_EXPORT BOOL krw_sandbox_drop(krw_log_block_t _Nullable logger,
-                                        NSString *_Nullable *_Nullable failure);
 
 /// Makes `owner` the owner of each path by rewriting the uid in the file's
 /// in-memory APFS inode. With `group` (gid_t)-1 the group is kept, except

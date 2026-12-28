@@ -38,9 +38,9 @@ FOUNDATION_EXPORT NSString * _Nullable vesper_persisted_status(void);
 
 /// Run the full Terminus bring-up: kernelcache download (if needed), KPF
 /// offset derivation (if no static row), KASLR slide resolution, ANE
-/// primitive init, sandbox token issue for "/" and "/private/var", then
-/// process-lifetime sandbox drop (NULL cred label sandbox pointer), with
-/// token consumption as fallback. Returns 0 on success.
+/// primitive init, then in-place patching of this process's own read-write
+/// sandbox extension (path "/" + length 1, no cred/label/list writes), with
+/// a cached "/" token issued for later launches. Returns 0 on success.
 FOUNDATION_EXPORT int vesper_sandbox_escape(void);
 
 /// Last one-line status, safe to display in the UI.

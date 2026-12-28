@@ -6,6 +6,7 @@
 #import "TerminusBridge.h"
 
 #import <Foundation/Foundation.h>
+#import <errno.h>
 #import <fcntl.h>
 #import <sys/sysctl.h>
 #import <unistd.h>
@@ -97,16 +98,98 @@ static void VSRecordStatus(NSString *status) {
                encoding:NSUTF8StringEncoding error:nil];
 }
 
-static BOOL VSCanWriteOutsideContainer(void) {
-    int fd = open("/private/var/mobile/.vesper_sbx_check",
-                  O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return NO;
-    close(fd);
-    unlink("/private/var/mobile/.vesper_sbx_check");
+typedef NS_ENUM(NSInteger, VSWriteProbe) {
+    VSWriteProbeWritable = 0,
+    VSWriteProbeDACBlocked,
+    VSWriteProbeSandboxBlocked,
+    VSWriteProbeMissing,
+    VSWriteProbeReadOnly,
+    VSWriteProbeError,
+};
+
+// Create and immediately remove a uniquely named file in `directory`.
+// Sandbox denials surface as EPERM; POSIX ownership/mode denials surface as
+// EACCES. Keeping those apart tells the UI whether ownership or the sandbox
+// is the blocker.
+static VSWriteProbe VSProbeDirectory(NSString *directory, int *errorOut) {
+    NSString *name = [NSString stringWithFormat:@".vesper_sbx_probe_%d_%u",
+        getpid(), arc4random()];
+    NSString *probe = [directory stringByAppendingPathComponent:name];
+    errno = 0;
+    int fd = open(probe.fileSystemRepresentation,
+                  O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd >= 0) {
+        close(fd);
+        unlink(probe.fileSystemRepresentation);
+        if (errorOut) *errorOut = 0;
+        return VSWriteProbeWritable;
+    }
+    int code = errno;
+    if (errorOut) *errorOut = code;
+    switch (code) {
+        case EPERM: return VSWriteProbeSandboxBlocked;
+        case EACCES: return VSWriteProbeDACBlocked;
+        case ENOENT: return VSWriteProbeMissing;
+        case EROFS: return VSWriteProbeReadOnly;
+        default: return VSWriteProbeError;
+    }
+}
+
+static NSString *VSProbeName(VSWriteProbe probe) {
+    switch (probe) {
+        case VSWriteProbeWritable: return @"writable";
+        case VSWriteProbeDACBlocked: return @"dac-blocked";
+        case VSWriteProbeSandboxBlocked: return @"sandbox-blocked";
+        case VSWriteProbeMissing: return @"missing";
+        case VSWriteProbeReadOnly: return @"read-only-fs";
+        default: return @"error";
+    }
+}
+
+static NSArray<NSString *> *VSSandboxProbePaths(void) {
+    return @[@"/private/var/mobile",
+             @"/private/var/MobileDevice",
+             @"/private/var/MobileDevice/ProvisioningProfiles"];
+}
+
+static NSString *VSSandboxProbeSummary(void) {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSString *path in VSSandboxProbePaths()) {
+        int code = 0;
+        VSWriteProbe probe = VSProbeDirectory(path, &code);
+        NSString *detail = probe == VSWriteProbeWritable ? @"" :
+            [NSString stringWithFormat:@"(errno %d)", code];
+        [parts addObject:[NSString stringWithFormat:@"%@=%@%@", path,
+            VSProbeName(probe), detail]];
+    }
+    return [parts componentsJoinedByString:@"; "];
+}
+
+// Sandbox access is only trusted when a write outside the container succeeds
+// AND the protected MobileDevice path is not sandbox-blocked (EPERM). DAC
+// denials (EACCES) are expected before ownership and are handled by the APFS
+// ownership helper.
+static BOOL VSSandboxAllowsProtectedWrites(void) {
+    if (VSProbeDirectory(@"/private/var/mobile", NULL) !=
+        VSWriteProbeWritable) {
+        return NO;
+    }
+    for (NSString *path in VSSandboxProbePaths()) {
+        if ([path isEqual:@"/private/var/mobile"]) continue;
+        if (VSProbeDirectory(path, NULL) == VSWriteProbeSandboxBlocked) {
+            return NO;
+        }
+    }
     return YES;
 }
 
 static BOOL VSConsumeTokens(NSDictionary<NSString *, NSString *> *tokens) {
+    // After krw_sandbox_drop the cred label has no sandbox; consuming an
+    // extension at that point is unnecessary and must not be attempted.
+    if (VSSandboxAllowsProtectedWrites()) {
+        VSNote(@"Sandbox is already dropped for this process; token consumption skipped.");
+        return YES;
+    }
     if (![tokens isKindOfClass:NSDictionary.class] || !tokens.count) return NO;
     BOOL any = NO;
     for (NSString *path in tokens) {
@@ -116,7 +199,10 @@ static BOOL VSConsumeTokens(NSDictionary<NSString *, NSString *> *tokens) {
         NSLog(@"[Terminus] consume %@ -> handle %lld", path, (long long)handle);
         any = any || handle >= 0;
     }
-    return any && VSCanWriteOutsideContainer();
+    BOOL allowed = VSSandboxAllowsProtectedWrites();
+    VSNote([NSString stringWithFormat:@"Sandbox probes after token consume: %@",
+        VSSandboxProbeSummary()]);
+    return any && allowed;
 }
 
 static double VSSecondsSinceBoot(void) {
@@ -142,6 +228,30 @@ static NSString *VSAttemptStamp(void) {
 static NSString *VSBootTag(void) {
     return [VSBootIdentity() ?: @"-"
         stringByReplacingOccurrencesOfString:@" " withString:@"_"];
+}
+
+// Version/build identity of the token cache; an app update invalidates it.
+static NSString *VSAppBuildTag(void) {
+    NSBundle *bundle = NSBundle.mainBundle;
+    NSString *shortVersion =
+        [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
+    NSString *build =
+        [bundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?";
+    return [NSString stringWithFormat:@"%@(%@)", shortVersion, build];
+}
+
+// A cache file is only usable when it was issued in this boot, by this
+// compiled build, for this app version. Anything else is stale and ignored.
+static NSDictionary<NSString *, NSString *> *VSCachedTokensForThisBuild(
+    NSDictionary *cache) {
+    NSString *boot = VSBootIdentity();
+    NSDictionary<NSString *, NSString *> *tokens =
+        (NSDictionary<NSString *, NSString *> *)cache[@"tokens"];
+    if (!boot.length || !cache || ![cache[@"boot"] isEqual:boot]) return nil;
+    if (![cache[@"stamp"] isEqual:VSAttemptStamp()]) return nil;
+    if (![cache[@"build"] isEqual:VSAppBuildTag()]) return nil;
+    if (![tokens isKindOfClass:NSDictionary.class] || !tokens.count) return nil;
+    return tokens;
 }
 
 // Count of runs that were armed for this build and whose boot never reached
@@ -229,26 +339,26 @@ void vesper_set_log_handler(void (^handler)(NSString *line)) {
 bool vesper_tokens_cached_for_boot(void) {
     NSDictionary *cache =
         [NSDictionary dictionaryWithContentsOfURL:VSStateURL(kTokensFile)];
-    NSString *boot = VSBootIdentity();
-    NSDictionary *tokens = cache[@"tokens"];
-    return boot.length > 0 && [cache[@"boot"] isEqual:boot] &&
-        [tokens isKindOfClass:NSDictionary.class] && tokens.count > 0;
+    return VSCachedTokensForThisBuild(cache) != nil;
 }
 
 bool vesper_consume_cached_tokens(void) {
     NSDictionary *cache =
         [NSDictionary dictionaryWithContentsOfURL:VSStateURL(kTokensFile)];
-    NSString *boot = VSBootIdentity();
-    NSDictionary *tokens = cache[@"tokens"];
-    if (!boot.length || ![cache[@"boot"] isEqual:boot] ||
-        ![tokens isKindOfClass:NSDictionary.class] || !tokens.count) {
+    NSDictionary<NSString *, NSString *> *tokens =
+        VSCachedTokensForThisBuild(cache);
+    if (!tokens) {
+        if (cache) VSRemoveStateFile(kTokensFile);
         return false;
     }
     BOOL escaped = VSConsumeTokens(tokens);
     if (escaped) {
         VSRecordStatus(@"OK: cached sandbox tokens consumed");
     } else {
-        VSNote(@"Cached sandbox tokens were rejected for this boot.");
+        VSNote([NSString stringWithFormat:
+            @"Cached sandbox tokens do not cover protected paths; invalidating cache (%@).",
+            VSSandboxProbeSummary()]);
+        VSRemoveStateFile(kTokensFile);
     }
     return escaped;
 }
@@ -334,29 +444,50 @@ static int VSSandboxEscapeLocked(void) {
         NSString *failure = nil;
         NSDictionary<NSString *, NSString *> *tokens = krw_sandbox_issue_tokens(
             @[@"/", @"/private/var"], logger, &failure);
+        // The process-lifetime bypass: NULL the cred label's sandbox pointer
+        // after the patched extension handle has been released. If this
+        // succeeds no extension consume/release may run afterwards.
+        NSString *dropFailure = nil;
+        BOOL dropped = krw_sandbox_drop(logger, &dropFailure);
         int closed = krw_deinit();
         VSNote([NSString stringWithFormat:@"krw_deinit=%d", closed]);
         VSRemoveStateFile(kAttemptsFile);
-        if (!tokens.count) {
+        if (!tokens.count && !dropped) {
             NSInteger failures = VSNoteFailure(YES);
             NSString *hint = failures >= 2
                 ? @" Reboot, wait about two minutes after unlocking, then retry."
                 : @"";
-            VSRecordStatus([NSString stringWithFormat:@"No sandbox tokens: %@%@",
-                failure ?: @"unknown", hint]);
+            NSString *why = failure ?: dropFailure ?: @"unknown";
+            if (failure && dropFailure) {
+                why = [NSString stringWithFormat:@"tokens: %@; sandbox drop: %@",
+                    failure, dropFailure];
+            }
+            VSRecordStatus([NSString stringWithFormat:@"No sandbox bypass: %@%@",
+                why, hint]);
             return -2;
         }
 
         NSString *boot = VSBootIdentity();
-        if (boot.length) {
-            [@{@"boot": boot, @"tokens": tokens}
+        if (boot.length && tokens.count) {
+            [@{@"boot": boot, @"tokens": tokens,
+               @"stamp": VSAttemptStamp(), @"build": VSAppBuildTag()}
                 writeToURL:VSStateURL(kTokensFile) atomically:YES];
         }
         BOOL escaped = VSConsumeTokens(tokens);
         VSNoteFailure(!escaped);
-        VSRecordStatus(escaped
-            ? @"OK: sandbox tokens consumed; / and /private/var are writable"
-            : @"Tokens issued but the sandbox is still closed");
+        if (!escaped) VSRemoveStateFile(kTokensFile);
+        NSString *probe = VSSandboxProbeSummary();
+        VSNote([NSString stringWithFormat:@"Sandbox probes: %@", probe]);
+        if (escaped) {
+            VSRecordStatus([NSString stringWithFormat:
+                @"OK: %@; protected write probes: %@",
+                dropped ? @"process sandbox dropped" : @"sandbox tokens consumed",
+                probe]);
+        } else {
+            VSRecordStatus([NSString stringWithFormat:
+                @"Sandbox bypass failed (drop=%@ tokens=%lu): %@",
+                dropped ? @"yes" : @"no", (unsigned long)tokens.count, probe]);
+        }
         return escaped ? 0 : -3;
     }
 }
@@ -489,7 +620,11 @@ NSString *vesper_last_status(void) {
 }
 
 bool vesper_has_sandbox_access(void) {
-    return VSCanWriteOutsideContainer();
+    return VSSandboxAllowsProtectedWrites();
+}
+
+NSString *vesper_sandbox_probe_summary(void) {
+    return VSSandboxProbeSummary();
 }
 
 void vesper_reset_attempts(void) {

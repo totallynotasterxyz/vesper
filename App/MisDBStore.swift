@@ -88,22 +88,113 @@ enum MisDBSQL {
             lower.contains("unable to open database")
     }
 
-    /// uid/gid/mode/flags/writability for the live DB, its sidecars and folder.
-    /// Included in write failures so the exact blocker is visible without a log.
+    /// Re-run the Terminus sandbox bypass (with its panic/cooldown guards)
+    /// when the process sandbox still blocks protected paths. Safe to call
+    /// from background work; returns true if access is live afterwards.
+    static func ensureSandboxAccess() -> Bool {
+        if vesper_has_sandbox_access() { return true }
+        let rc = vesper_sandbox_escape()
+        return rc == 0 || vesper_has_sandbox_access()
+    }
+
+    private static func fileSystemType(_ fs: inout statfs) -> String {
+        var name = fs.f_fstypename
+        return withUnsafePointer(to: &name) { pointer in
+            pointer.withMemoryRebound(
+                to: CChar.self,
+                capacity: MemoryLayout.size(ofValue: name)
+            ) {
+                String(cString: $0)
+            }
+        }
+    }
+
+    /// uid/gid/mode/flags/errno/writability, real write/open probes, xattr/ACL,
+    /// filesystem type and sandbox probe state for the live DB, its sidecars and
+    /// folder. Included in write failures so the exact blocker is visible without
+    /// a log.
     static func livePermissionSummary() -> String {
-        var parts: [String] = []
-        func describe(_ path: String) -> String {
+        var parts: [String] = [
+            "uid=\(getuid()) euid=\(geteuid())",
+            "sandbox[\(vesper_sandbox_probe_summary())]",
+            "token-cache=\(vesper_tokens_cached_for_boot() ? "present" : "empty")"
+        ]
+        func describe(_ path: String, isDirectory: Bool) -> String {
             var st = stat()
+            errno = 0
             guard lstat(path, &st) == 0 else {
-                return "\(path): missing (errno \(errno))"
+                let code = errno
+                return "\(path): missing (lstat errno \(code) \(String(cString: strerror(code))))"
             }
             let mode = String(st.st_mode & 0o7777, radix: 8)
             let flags = String(st.st_flags, radix: 16)
-            let write = access(path, W_OK) == 0 ? "writable" : "not-writable"
-            return "\(path): \(st.st_uid):\(st.st_gid) mode 0\(mode) flags 0x\(flags) \(write)"
+
+            errno = 0
+            let accessOK = access(path, W_OK) == 0
+            let accessCode = errno
+            let write = accessOK
+                ? "writable"
+                : "not-writable(errno \(accessCode) \(String(cString: strerror(accessCode))))"
+
+            var probeText: String
+            if isDirectory {
+                let probe = path + "/.vesper_misdb_probe_\(getpid())"
+                errno = 0
+                let fd = open(probe, O_WRONLY | O_CREAT | O_EXCL, 0600)
+                if fd >= 0 {
+                    close(fd)
+                    unlink(probe)
+                    probeText = "probe=writable"
+                } else {
+                    let code = errno
+                    probeText = "probe=errno \(code) \(String(cString: strerror(code)))"
+                }
+            } else {
+                errno = 0
+                let fd = open(path, O_WRONLY)
+                if fd >= 0 {
+                    close(fd)
+                    probeText = "open-wronly=ok"
+                } else {
+                    let code = errno
+                    probeText = "open-wronly=errno \(code) \(String(cString: strerror(code)))"
+                }
+            }
+
+            var xattrText = "xattr=?"
+            errno = 0
+            let namesSize = listxattr(path, nil, 0, 0)
+            if namesSize >= 0 {
+                let aclSize = getxattr(path, "com.apple.system.Security", nil, 0, 0, 0)
+                let aclCode = errno
+                let acl = aclSize >= 0
+                    ? "acl=\(aclSize)B"
+                    : "acl=errno \(aclCode)"
+                xattrText = "xattr=\(namesSize)B \(acl)"
+            } else {
+                xattrText = "xattr=errno \(errno)"
+            }
+
+            var fsText = "fs=?"
+            var fs = statfs()
+            if statfs(path, &fs) == 0 {
+                fsText = "fs=\(fileSystemType(&fs)) flags=0x\(String(fs.f_flags, radix: 16))"
+            } else {
+                fsText = "fs=errno \(errno)"
+            }
+
+            var realText = "realpath=?"
+            if let resolved = path.withCString({ realpath($0, nil) }) {
+                realText = "realpath=\(String(cString: resolved))"
+                free(resolved)
+            } else {
+                realText = "realpath=errno \(errno)"
+            }
+
+            return "\(path): \(st.st_uid):\(st.st_gid) mode 0\(mode) flags 0x\(flags) \(write) \(probeText) \(xattrText) \(fsText) \(realText)"
         }
-        parts.append(describe(dbDirectory))
-        parts.append(contentsOf: livePaths.map(describe))
+        parts.append(describe(dbDirectory, isDirectory: true))
+        parts.append(contentsOf: livePaths.map { describe($0, isDirectory: false) })
         return parts.joined(separator: "; ")
     }
 
@@ -362,7 +453,7 @@ enum MisDBSQL {
             }
 
             var (source, sourceErr) = open(sourcePath, readonly: sourceReadonly, busyMS: 5000)
-            if source == nil, vesper_has_sandbox_access(), !sourceForceTried {
+            if source == nil, ensureSandboxAccess(), !sourceForceTried {
                 sourceForceTried = true
                 let note = ownershipFallback(for: sourcePath, force: true)
                 if let note { ownNote = note }
@@ -382,7 +473,7 @@ enum MisDBSQL {
             guard let destination else {
                 var message = annotate(destErr ?? "Could not open destination database.", with: ownNote)
                 sqlite3_close(source)
-                if !destForceTried && vesper_has_sandbox_access() && destinationPath == dbPath {
+                if !destForceTried && ensureSandboxAccess() && destinationPath == dbPath {
                     destForceTried = true
                     let note = ensureLiveWritable(force: true)
                     if let note { ownNote = note }
@@ -406,14 +497,14 @@ enum MisDBSQL {
                 }
                 let retryDestination = destinationPath == dbPath &&
                     !destForceTried && isReadonlyOrPermissionFailure(message)
-                if retryDestination && vesper_has_sandbox_access() {
+                if retryDestination && ensureSandboxAccess() {
                     destForceTried = true
                     let note = ensureLiveWritable(force: true)
                     if let note { ownNote = note }
                     usleep(150_000)
                     continue
                 }
-                if !sourceForceTried && vesper_has_sandbox_access() {
+                if !sourceForceTried && ensureSandboxAccess() {
                     sourceForceTried = true
                     let note = ownershipFallback(for: sourcePath, force: true)
                     if let note { ownNote = note }
@@ -459,14 +550,14 @@ enum MisDBSQL {
             }
             if destinationPath == dbPath && !destForceTried &&
                 (isReadonlyOrPermissionFailure(lastMessage) || destCode == SQLITE_READONLY) &&
-                vesper_has_sandbox_access() {
+                ensureSandboxAccess() {
                 destForceTried = true
                 let note = ensureLiveWritable(force: true)
                 if let note { ownNote = note }
                 usleep(150_000)
                 continue
             }
-            if !sourceForceTried && vesper_has_sandbox_access() {
+            if !sourceForceTried && ensureSandboxAccess() {
                 sourceForceTried = true
                 let note = ownershipFallback(for: sourcePath, force: true)
                 if let note { ownNote = note }
@@ -642,6 +733,7 @@ enum MisDBSQL {
             return (false, "mis.db was not found at \(dbPath).")
         }
         // Make mis.db (and its WAL/SHM/dir) writable before SQLite opens it.
+        _ = ensureSandboxAccess()
         var ownNote = ensureLiveWritable(force: false)
         // Always take a verified backup before changing the live database.
         let backedUp = backupLiveDetailed()
@@ -659,7 +751,7 @@ enum MisDBSQL {
         for attempt in 0..<3 {
             let (dbOpt, openErr) = open(dbPath, readonly: false, busyMS: 5000)
             guard let db = dbOpt else {
-                if attempt < 2, vesper_has_sandbox_access() {
+                if attempt < 2, ensureSandboxAccess() {
                     let forced = ensureLiveWritable(force: true)
                     if let forced { ownNote = forced }
                     usleep(200_000)
@@ -672,7 +764,7 @@ enum MisDBSQL {
                                    backupName: backupName)
             sqlite3_close(db)
             if result.ok { return (true, result.message) }
-            if result.retryable && attempt < 2 && vesper_has_sandbox_access() {
+            if result.retryable && attempt < 2 && ensureSandboxAccess() {
                 let forced = ensureLiveWritable(force: true)
                 if let forced { ownNote = forced }
                 usleep(200_000)
@@ -720,11 +812,12 @@ enum MisDBSQL {
         guard FileManager.default.fileExists(atPath: dbPath) else {
             return (false, "mis.db was not found at \(dbPath).")
         }
+        _ = ensureSandboxAccess()
         var ownNote = ensureLiveWritable(force: false)
         for attempt in 0..<3 {
             let (dbOpt, openErr) = open(dbPath, readonly: false, busyMS: 5000)
             guard let db = dbOpt else {
-                if attempt < 2, vesper_has_sandbox_access() {
+                if attempt < 2, ensureSandboxAccess() {
                     let forced = ensureLiveWritable(force: true)
                     if let forced { ownNote = forced }
                     usleep(200_000)
@@ -736,7 +829,7 @@ enum MisDBSQL {
             let result = removeOn(db)
             sqlite3_close(db)
             if result.ok { return (true, result.message) }
-            if result.retryable && attempt < 2 && vesper_has_sandbox_access() {
+            if result.retryable && attempt < 2 && ensureSandboxAccess() {
                 let forced = ensureLiveWritable(force: true)
                 if let forced { ownNote = forced }
                 usleep(200_000)
@@ -757,7 +850,7 @@ enum MisDBSQL {
     static func rawSnapshotBackup(to dir: URL) -> String? {
         let fm = FileManager.default
         let destination = dir.appendingPathComponent("mis.db")
-        if vesper_has_sandbox_access() {
+        if ensureSandboxAccess() {
             _ = FileTools.makeReadable([dbPath, dbPath + "-wal", dbPath + "-journal"])
         }
         var lastVerification = "copy failed"
@@ -797,11 +890,11 @@ enum MisDBSQL {
         let destination = dir.appendingPathComponent("mis.db")
 
         var ownNote: String?
-        if vesper_has_sandbox_access() {
+        if ensureSandboxAccess() {
             ownNote = ensureLiveWritable(force: false)
         }
         var onlineError = backupDatabase(from: dbPath, to: destination.path)
-        if onlineError != nil, vesper_has_sandbox_access() {
+        if onlineError != nil, ensureSandboxAccess() {
             let forced = ensureLiveWritable(force: true)
             if let forced { ownNote = forced }
             for suffix in ["-wal", "-shm", "-journal", ""] {
@@ -841,6 +934,7 @@ enum MisDBSQL {
         if let error = verifyDatabase(source) {
             return (false, "Backup rejected: \(error)")
         }
+        _ = ensureSandboxAccess()
         var ownNote = ensureLiveWritable(force: false)
         // Keep a safety copy of the live database before replacing it.
         _ = backupLive()

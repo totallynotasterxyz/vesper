@@ -38,15 +38,23 @@ FOUNDATION_EXPORT NSString * _Nullable vesper_persisted_status(void);
 
 /// Run the full Terminus bring-up: kernelcache download (if needed), KPF
 /// offset derivation (if no static row), KASLR slide resolution, ANE
-/// primitive init, sandbox token issue for "/" and "/private/var", token
-/// consumption. Returns 0 on success.
+/// primitive init, sandbox token issue for "/" and "/private/var", then
+/// process-lifetime sandbox drop (NULL cred label sandbox pointer), with
+/// token consumption as fallback. Returns 0 on success.
 FOUNDATION_EXPORT int vesper_sandbox_escape(void);
 
 /// Last one-line status, safe to display in the UI.
 FOUNDATION_EXPORT NSString *vesper_last_status(void);
 
-/// Live check: can this process write outside its container right now?
+/// Live check: can this process write outside its container and reach the
+/// protected MobileDevice paths without a sandbox denial right now?
 FOUNDATION_EXPORT bool vesper_has_sandbox_access(void);
+
+/// One-line live write-probe report for /private/var/mobile,
+/// /private/var/MobileDevice and .../ProvisioningProfiles. Each entry is
+/// writable, dac-blocked, sandbox-blocked, missing, read-only-fs or error
+/// with the errno, separated by "; ".
+FOUNDATION_EXPORT NSString *vesper_sandbox_probe_summary(void);
 
 /// Clears panic/failure counters so the user can retry after a reboot.
 FOUNDATION_EXPORT void vesper_reset_attempts(void);

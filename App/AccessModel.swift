@@ -86,13 +86,18 @@ final class AccessModel: ObservableObject {
     func restoreCachedIfPossible() {
         guard !isReady, !isPreparing, supported else { return }
         tokensCached = vesper_tokens_cached_for_boot()
+        let hadCache = tokensCached
         if vesper_has_sandbox_access() || vesper_consume_cached_tokens() {
             isReady = true
             lastError = nil
             progress = 1
-            statusLine = "Access ready — sandbox tokens restored for this boot."
+            statusLine = "Access ready — sandbox access restored for this boot."
             tokensCached = vesper_tokens_cached_for_boot()
             refreshAttemptState()
+        } else if hadCache {
+            tokensCached = vesper_tokens_cached_for_boot()
+            statusLine = "Cached tokens do not cover the protected mis.db paths — tap Prepare Access."
+            lastError = "Cached sandbox tokens could not open /private/var/MobileDevice/ProvisioningProfiles in this process."
         }
     }
 
@@ -142,7 +147,7 @@ final class AccessModel: ObservableObject {
                 guard let self else { return }
                 if status == 0 {
                     self.finish(success: true,
-                                message: "Access ready — / and /private/var are writable.")
+                                message: "Access ready — sandbox bypass is live for / and /private/var.")
                 } else {
                     self.finish(success: false, message: detail)
                 }

@@ -24,6 +24,15 @@ krw_sandbox_issue_tokens(NSArray<NSString *> *paths,
                          krw_log_block_t _Nullable logger,
                          NSString *_Nullable *_Nullable failure);
 
+/// Drops this process's sandbox for the rest of its lifetime by clearing the
+/// sandbox pointer in its cred label (cred->cr_label->l_sandbox). Must be
+/// called after any extension issuance/release and before krw_deinit; never
+/// call sandbox_extension_consume/release after this succeeds. Unix
+/// permissions and APFS flags still apply. Returns YES when the slot is NULL
+/// (including when it was already NULL); sets `failure` on error.
+FOUNDATION_EXPORT BOOL krw_sandbox_drop(krw_log_block_t _Nullable logger,
+                                        NSString *_Nullable *_Nullable failure);
+
 /// Makes `owner` the owner of each path by rewriting the uid in the file's
 /// in-memory APFS inode. With `group` (gid_t)-1 the group is kept, except
 /// group 0, which follows the owner; any other value is set as given. Needs an initialized session. Paths on a read-only volume, symlinks

@@ -57,12 +57,25 @@ enum MisDBSQL {
         [dbPath, dbPath + "-wal", dbPath + "-shm", dbPath + "-journal"]
     }
 
+    /// Run `body` with the mis.db directory-vnode path window open. Nested
+    /// calls reuse the outer window; the original directory name is restored
+    /// when the outermost call leaves.
+    static func withWindow<T>(_ body: () -> T) -> T {
+        _ = vesper_misdb_window_enter()
+        defer { vesper_misdb_window_leave() }
+        return body()
+    }
+
     /// The database and any WAL/SHM/journal sidecars are usually root-owned or
     /// sit in a root-owned directory. SQLite needs write access to the live
     /// database, its sidecars and the containing directory (to create or
     /// remove WAL/SHM files). Only requests ownership when access() shows a
     /// blocker; `force` is used after an open/write returned a permission error.
     static func ensureLiveWritable(force: Bool = false) -> String? {
+        withWindow { ensureLiveWritableBody(force: force) }
+    }
+
+    private static func ensureLiveWritableBody(force: Bool) -> String? {
         let fm = FileManager.default
         let existing = livePaths.filter { fm.fileExists(atPath: $0) }
         // Even with no visible sidecars, the folder may need ownership (to
@@ -93,6 +106,7 @@ enum MisDBSQL {
     /// from background work; returns true if access is live afterwards.
     static func ensureSandboxAccess() -> Bool {
         if vesper_has_sandbox_access() { return true }
+        if vesper_consume_cached_tokens() { return true }
         let rc = vesper_sandbox_escape()
         return rc == 0 || vesper_has_sandbox_access()
     }
@@ -115,8 +129,11 @@ enum MisDBSQL {
         var parts: [String] = [
             "uid=\(getuid()) euid=\(geteuid())",
             "sandbox[\(vesper_sandbox_probe_summary())]",
+            "window=\(vesper_misdb_window_state())",
             "token-cache=\(vesper_tokens_cached_for_boot() ? "present" : "empty")"
         ]
+        let windowError = vesper_misdb_window_error()
+        if !windowError.isEmpty { parts.append("window-error=\(windowError)") }
         func describe(_ path: String, isDirectory: Bool) -> String {
             var st = stat()
             errno = 0
@@ -136,13 +153,22 @@ enum MisDBSQL {
 
             var probeText: String
             if isDirectory {
-                let probe = path + "/.vesper_misdb_probe_\(getpid())"
+                let probe = path + "/.vesper_sbx_probe"
                 errno = 0
-                let fd = Darwin.open(probe, O_WRONLY | O_CREAT | O_EXCL, 0600)
+                var fd = Darwin.open(probe, O_WRONLY | O_CREAT | O_EXCL, 0600)
+                if fd < 0 && errno == EEXIST {
+                    errno = 0
+                    fd = Darwin.open(probe, O_WRONLY | O_CLOEXEC)
+                }
                 if fd >= 0 {
                     close(fd)
-                    unlink(probe)
-                    probeText = "probe=writable"
+                    errno = 0
+                    if unlink(probe) == 0 {
+                        probeText = "probe=writable"
+                    } else {
+                        let code = errno
+                        probeText = "probe=writable unlink=errno \(code) \(String(cString: strerror(code)))"
+                    }
                 } else {
                     let code = errno
                     probeText = "probe=errno \(code) \(String(cString: strerror(code)))"
@@ -438,6 +464,14 @@ enum MisDBSQL {
     /// database (the backup API overwrites its contents in place).
     static func backupDatabase(from sourcePath: String, to destinationPath: String,
                                removeDestination: Bool = true) -> String? {
+        withWindow {
+            backupDatabaseBody(from: sourcePath, to: destinationPath,
+                               removeDestination: removeDestination)
+        }
+    }
+
+    private static func backupDatabaseBody(from sourcePath: String, to destinationPath: String,
+                               removeDestination: Bool) -> String? {
         let fm = FileManager.default
         var ownNote: String?
         var sourceForceTried = false
@@ -621,10 +655,43 @@ enum MisDBSQL {
         st.checked = true
         guard FileManager.default.fileExists(atPath: dbPath) else { return st }
         st.exists = true
+        // Try a direct read-only open and query first; when the tokens already
+        // cover reads this avoids bringing up a kernel session just to show
+        // status.
+        let direct = open(dbPath, readonly: true, busyMS: 700)
+        if let db = direct.0 {
+            let first = statusFrom(db)
+            sqlite3_close(db)
+            if let readError = first.error {
+                if vesper_has_sandbox_access() {
+                    // A WAL/sidecar sandbox failure can surface only at query
+                    // time; retry the whole open+query inside the path window.
+                    return withWindow { statusBody() }
+                }
+                var out = first.status
+                out.error = readError
+                return out
+            }
+            return first.status
+        }
+        if vesper_has_sandbox_access() {
+            return withWindow { statusBody() }
+        }
+        st.error = direct.1 ?? "Could not open mis.db."
+        return st
+    }
+
+    /// Open and read mis.db. Must run inside `withWindow` so any ownership
+    /// fallback and the retried open/query all execute while a path window
+    /// (when one is needed) is open.
+    private static func statusBody() -> MisDBStatus {
+        var st = MisDBStatus()
+        st.checked = true
+        st.exists = true
         var ownNote: String?
 
         var (dbOpt, openErr) = open(dbPath, readonly: true, busyMS: 700)
-        if dbOpt == nil, vesper_has_sandbox_access() {
+        if dbOpt == nil {
             ownNote = ensureLiveWritable(force: false)
             (dbOpt, openErr) = open(dbPath, readonly: true, busyMS: 700)
             if dbOpt == nil {
@@ -637,7 +704,7 @@ enum MisDBSQL {
         }
         let first = statusFrom(db)
         sqlite3_close(db)
-        if let readError = first.error, vesper_has_sandbox_access() {
+        if let readError = first.error {
             // A readonly connection can open a root-owned WAL database yet fail
             // on the first query; force ownership/dir access and retry once.
             let forceNote = ensureLiveWritable(force: true)
@@ -657,10 +724,6 @@ enum MisDBSQL {
                 return out
             }
             return second.status
-        }
-        if let readError = first.error {
-            st.error = annotate(readError, with: ownNote)
-            return st
         }
         return first.status
     }
@@ -730,6 +793,11 @@ enum MisDBSQL {
         guard FileManager.default.fileExists(atPath: dbPath) else {
             return (false, "mis.db was not found at \(dbPath).")
         }
+        _ = ensureSandboxAccess()
+        return withWindow { installBypassBody(cleanRejections: cleanRejections) }
+    }
+
+    private static func installBypassBody(cleanRejections: Bool) -> (ok: Bool, message: String) {
         // Make mis.db (and its WAL/SHM/dir) writable before SQLite opens it.
         _ = ensureSandboxAccess()
         var ownNote = ensureLiveWritable(force: false)
@@ -811,6 +879,11 @@ enum MisDBSQL {
             return (false, "mis.db was not found at \(dbPath).")
         }
         _ = ensureSandboxAccess()
+        return withWindow { removeBypassBody() }
+    }
+
+    private static func removeBypassBody() -> (ok: Bool, message: String) {
+        _ = ensureSandboxAccess()
         var ownNote = ensureLiveWritable(force: false)
         for attempt in 0..<3 {
             let (dbOpt, openErr) = open(dbPath, readonly: false, busyMS: 5000)
@@ -846,6 +919,10 @@ enum MisDBSQL {
     /// verified copy yields a consistent database even if the online backup
     /// API is blocked by locks or a read-only WAL connection.
     static func rawSnapshotBackup(to dir: URL) -> String? {
+        withWindow { rawSnapshotBackupBody(to: dir) }
+    }
+
+    private static func rawSnapshotBackupBody(to dir: URL) -> String? {
         let fm = FileManager.default
         let destination = dir.appendingPathComponent("mis.db")
         if ensureSandboxAccess() {
@@ -877,10 +954,15 @@ enum MisDBSQL {
     }
 
     static func backupLiveDetailed() -> (backup: MisDBBackup?, error: String?) {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: dbPath) else {
+        guard FileManager.default.fileExists(atPath: dbPath) else {
             return (nil, "mis.db was not found at \(dbPath).")
         }
+        _ = ensureSandboxAccess()
+        return withWindow { backupLiveDetailedBody() }
+    }
+
+    private static func backupLiveDetailedBody() -> (backup: MisDBBackup?, error: String?) {
+        let fm = FileManager.default
         let parent = FileTools.backupFolder(for: "MisDB")
         guard let dir = FileTools.uniqueDirectory(in: parent, stamp: FileTools.stamp()) else {
             return (nil, "Could not create a backup folder in Documents/ModBackups/MisDB.")
@@ -933,6 +1015,11 @@ enum MisDBSQL {
             return (false, "Backup rejected: \(error)")
         }
         _ = ensureSandboxAccess()
+        return withWindow { restoreBody(from: backupURL) }
+    }
+
+    private static func restoreBody(from backupURL: URL) -> (ok: Bool, message: String) {
+        let source = backupURL.path
         var ownNote = ensureLiveWritable(force: false)
         // Keep a safety copy of the live database before replacing it.
         _ = backupLive()
@@ -976,8 +1063,15 @@ final class MisDBStore: ObservableObject {
 
     func refresh() {
         guard !isBusy else { return }
-        status = MisDBSQL.status()
-        backups = MisDBSQL.listBackups()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let nextStatus = MisDBSQL.status()
+            let nextBackups = MisDBSQL.listBackups()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isBusy else { return }
+                self.status = nextStatus
+                self.backups = nextBackups
+            }
+        }
     }
 
     func backupNow() {
@@ -998,8 +1092,7 @@ final class MisDBStore: ObservableObject {
                     self.bannerIsError = true
                     UINotificationFeedbackGenerator().notificationOccurred(.error)
                 }
-                self.status = MisDBSQL.status()
-                self.backups = MisDBSQL.listBackups()
+                self.refresh()
             }
         }
     }
@@ -1044,8 +1137,7 @@ final class MisDBStore: ObservableObject {
         isBusy = false
         banner = result.message
         bannerIsError = !result.ok
-        status = MisDBSQL.status()
-        backups = MisDBSQL.listBackups()
         UINotificationFeedbackGenerator().notificationOccurred(result.ok ? .success : .error)
+        refresh()
     }
 }

@@ -390,20 +390,58 @@ NSDictionary<NSString *, NSString *> *krw_sandbox_issue_tokens(
             // and the bridge caches them for later launches in this boot.
             Log(walk, @"issuing %lu sandbox token(s) from widened extension",
                 (unsigned long)paths.count);
+            static const char *const kFallbackClass =
+                "com.apple.security.exception.files.absolute-path.read-write";
             for (NSString *path in paths) {
-                errno = 0;
-                char *token = sandbox_extension_issue_file(
-                    kReadWriteClass, path.fileSystemRepresentation, 0);
-                if (token) {
-                    tokens[path] = @(token);
-                    free(token);
-                    Log(walk, @"token issued for %@", path);
-                } else {
-                    Log(walk, @"token for %@ refused (errno %d)", path, errno);
+                const char *classes[2] = {kReadWriteClass, kFallbackClass};
+                for (unsigned c = 0; c < 2 && !tokens[path]; ++c) {
+                    errno = 0;
+                    char *token = sandbox_extension_issue_file(
+                        classes[c], path.fileSystemRepresentation, 0);
+                    if (token) {
+                        tokens[path] = @(token);
+                        free(token);
+                        Log(walk, @"token issued for %@ (%s)", path, classes[c]);
+                    } else {
+                        Log(walk, @"token for %@ refused by %s (errno %d)",
+                            path, classes[c], errno);
+                    }
                 }
             }
             if (tokens.count > 0) {
                 patched = YES;
+                // Diagnostic: does the widened own handle (still active here)
+                // itself authorize the protected mis.db directory? If not, the
+                // EPERM is a path-specific deny or flag, not extension scope.
+                // One fixed hidden name (reused if a profile denies unlink) so
+                // probes never accumulate files in system directories.
+                NSString *probe =
+                    @"/private/var/MobileDevice/ProvisioningProfiles/"
+                    @".vesper_sbx_wide_probe";
+                errno = 0;
+                int pfd = open(probe.fileSystemRepresentation,
+                               O_WRONLY | O_CREAT | O_EXCL, 0600);
+                if (pfd < 0 && errno == EEXIST) {
+                    errno = 0;
+                    pfd = open(probe.fileSystemRepresentation,
+                               O_WRONLY | O_CLOEXEC);
+                }
+                int pcode = errno;
+                if (pfd >= 0) {
+                    close(pfd);
+                    if (unlink(probe.fileSystemRepresentation) != 0) {
+                        Log(walk, @"probe under widened handle at "
+                            @"ProvisioningProfiles: writable, unlink errno %d",
+                            errno);
+                    } else {
+                        Log(walk, @"probe under widened handle at "
+                            @"ProvisioningProfiles: writable");
+                    }
+                } else {
+                    Log(walk, @"probe under widened handle at "
+                        @"ProvisioningProfiles: errno %d %s", pcode,
+                        strerror(pcode));
+                }
             } else {
                 // No token could be issued: fall back to keeping the widened
                 // own extension active, and prove it with a live write probe.
@@ -663,4 +701,237 @@ NSArray<NSString *> *krw_apfs_take_ownership(NSArray<NSString *> *paths,
         ElapsedMilliseconds(start));
     if (failure) *failure = walk->failure;
     return changed;
+}
+
+#pragma mark - Directory vnode path window
+
+// Temporarily replace one directory vnode's cached name pointer (v_name at
+// vnode+0xb8) with the name pointer of another directory's vnode. Paths the
+// kernel builds for children of `directory` (for sandbox/AMFI checks and
+// vn_getpath) then read as if the directory were `standIn`, while namecache
+// lookups still use the real directory entry. Adapted from FilzaJailed27's
+// krw_bundle_window.
+//
+// Only the pointer inside the vnode is written. On H18/A19 the composed
+// unsigned-max carrier reads four bytes 0x40 past its target; for a vnode that
+// is vnode+0xf8, still inside the 0x100-byte vnode allocation, so the MTE tag
+// check stays valid (unlike a small extension record or name string). When the
+// replacement pointer is numerically greater than the original the atomic
+// unsigned-max store is used directly (no transient NULL); otherwise the
+// composed clear-then-max write is used. Both vnodes stay pinned by open
+// directory descriptors for the life of the process.
+static const uint64_t kVnodeNameOffset = 0xb8;
+
+static NSString *gPWDirectory;
+static NSString *gPWStandIn;
+static int gPWFD = -1;
+static int gPWStandInFD = -1;
+static uint64_t gPWSlot;
+static uint64_t gPWOriginal;
+static uint64_t gPWReplacement;
+
+static BOOL PWNameSlot(SandboxWalk *walk, uint64_t proc, int fd,
+                       const char *expected, uint64_t *slotOut,
+                       uint64_t *rawOut) {
+    uint64_t vnode = 0, raw = 0;
+    const size_t length = strlen(expected);
+    if (length < 1 || length > 200) return NO;
+    if (!VnodeForDescriptor(walk, proc, fd, &vnode) ||
+        !Read(walk, vnode + kVnodeNameOffset, &raw, sizeof raw, "v_name")) {
+        return NO;
+    }
+    char text[256] = {0};
+    const size_t textSize = (length + 8) & ~(size_t)7;
+    if (textSize > sizeof text || !IsKernelPointer(Strip(raw)) ||
+        !Read(walk, Strip(raw), text, textSize, "name text")) return NO;
+    if (memcmp(text, expected, length + 1) != 0) {
+        return Fail(walk, @"window: vnode+%#llx is not the name \"%s\"",
+                    kVnodeNameOffset, expected);
+    }
+    *slotOut = vnode + kVnodeNameOffset;
+    *rawOut = raw;
+    return YES;
+}
+
+BOOL krw_path_window_is_open(NSString *directory) {
+    if (![directory isKindOfClass:NSString.class] || !directory.length) {
+        return NO;
+    }
+    const char *path = directory.fileSystemRepresentation;
+    int fd = -1;
+    if (gPWDirectory && [gPWDirectory isEqualToString:directory] &&
+        gPWFD >= 0) {
+        fd = gPWFD;
+    } else {
+        fd = open(path, O_RDONLY | O_DIRECTORY);
+        if (fd < 0) return NO;
+    }
+    char seen[PATH_MAX] = "";
+    BOOL known = fcntl(fd, F_GETPATH, seen) == 0;
+    if (fd != gPWFD) close(fd);
+    return known && strcmp(seen, path) != 0;
+}
+
+int krw_path_window(NSString *directory, NSString *standIn, BOOL open_,
+                    uint64_t savedOriginal,
+                    void (^willOpen)(uint64_t original),
+                    krw_log_block_t logger, NSString **failure) {
+    SandboxWalk state = {.logger = logger};
+    SandboxWalk *walk = &state;
+    int result = -1;
+    if (![directory isKindOfClass:NSString.class] || !directory.length ||
+        ![standIn isKindOfClass:NSString.class] || !standIn.length) {
+        Fail(walk, @"window: invalid directory or stand-in");
+        if (failure) *failure = walk->failure;
+        return -1;
+    }
+    KRWProcessLayout layout = {0};
+    KRWInfo info = krw_info();
+    if (!krw_is_ready() || !krw_process_layout(&layout)) {
+        Fail(walk, @"kernel read/write or the process layout is unavailable");
+        if (failure) *failure = walk->failure;
+        return -1;
+    }
+    const BOOL sameWindow = gPWFD >= 0 && gPWStandInFD >= 0 &&
+        gPWDirectory && [gPWDirectory isEqualToString:directory] &&
+        gPWStandIn && [gPWStandIn isEqualToString:standIn];
+    if (!sameWindow) {
+        // Only one window pair is pinned at a time; the bridge closes a
+        // window before switching directory or stand-in.
+        if (gPWFD >= 0) close(gPWFD);
+        if (gPWStandInFD >= 0) close(gPWStandInFD);
+        gPWFD = gPWStandInFD = -1;
+        gPWSlot = gPWOriginal = gPWReplacement = 0;
+        gPWDirectory = [directory copy];
+        gPWStandIn = [standIn copy];
+        gPWFD = open(directory.fileSystemRepresentation,
+                     O_RDONLY | O_DIRECTORY);
+        gPWStandInFD = open(standIn.fileSystemRepresentation,
+                            O_RDONLY | O_DIRECTORY);
+        if (gPWFD < 0 || gPWStandInFD < 0) {
+            int code = errno;
+            if (gPWFD >= 0) close(gPWFD);
+            if (gPWStandInFD >= 0) close(gPWStandInFD);
+            gPWFD = gPWStandInFD = -1;
+            gPWSlot = gPWOriginal = gPWReplacement = 0;
+            gPWDirectory = nil;
+            gPWStandIn = nil;
+            Fail(walk, @"window: cannot open %@ or %@ (errno %d)",
+                 directory, standIn, code);
+            if (failure) *failure = walk->failure;
+            return -1;
+        }
+    }
+    BOOL openedSession = info.bulkReadWindowSize != 0 &&
+        krw_kread_bulk_session_begin() == KRWStatusOK;
+    do {
+        if (!gPWSlot) {
+            uint64_t proc = 0, vnode = 0, raw = 0, unused = 0, stand = 0;
+            uint64_t text[4] = {0, 0, 0, 0};
+            const char *name =
+                directory.lastPathComponent.fileSystemRepresentation;
+            const size_t nameLength = strlen(name);
+            const size_t textSize = (nameLength + 8) & ~(size_t)7;
+            if (!FindSelfProc(walk, &layout, info.kernelSlide, &proc) ||
+                !PWNameSlot(walk, proc, gPWStandInFD,
+                    standIn.lastPathComponent.fileSystemRepresentation,
+                    &unused, &stand) ||
+                !VnodeForDescriptor(walk, proc, gPWFD, &vnode) ||
+                !Read(walk, vnode + kVnodeNameOffset, &raw, sizeof raw,
+                      "v_name")) {
+                if (!walk->failure) Fail(walk, @"window: names not located");
+                break;
+            }
+            // An earlier run of the app may have left the name swapped (for
+            // example if the process was killed while the window was open).
+            // The original pointer was persisted before the write.
+            if (raw == stand && savedOriginal) raw = savedOriginal;
+            if (nameLength < 1 || textSize > sizeof text ||
+                !IsKernelPointer(Strip(raw)) ||
+                !Read(walk, Strip(raw), text, textSize, "name text")) {
+                if (!walk->failure) Fail(walk, @"window: bad name pointer");
+                break;
+            }
+            if (memcmp(text, name, nameLength + 1) != 0) {
+                Fail(walk, @"window: vnode+%#llx is not the name \"%s\"",
+                     kVnodeNameOffset, name);
+                break;
+            }
+            gPWSlot = vnode + kVnodeNameOffset;
+            gPWOriginal = raw;
+            gPWReplacement = stand;
+            gPWDirectory = [directory copy];
+            gPWStandIn = [standIn copy];
+            Log(walk, @"window: %@ slot %#llx name %#llx stand-in %#llx",
+                directory, gPWSlot, gPWOriginal, gPWReplacement);
+        }
+        const uint64_t value = open_ ? gPWReplacement : gPWOriginal;
+        if (open_ && willOpen) willOpen(gPWOriginal);
+        BOOL written = NO;
+        for (int attempt = 0; attempt < 3 && !written; ++attempt) {
+            uint64_t current = 0;
+            if (!Read(walk, gPWSlot, &current, sizeof current,
+                      "name slot before write")) break;
+            if (current == value) {
+                written = YES;
+                break;
+            }
+            int status = KRWStatusInvalidArgument;
+            if (value > current) {
+                // The max carrier writes the exact value without a transient
+                // zero, but it is unavailable on some transport profiles.
+                status = krw_kmax64(gPWSlot, value);
+            }
+            if (status != KRWStatusOK) {
+                status = krw_kwritebuf(gPWSlot, &value, sizeof value);
+            }
+            if (status != KRWStatusOK) {
+                Log(walk, @"window: %s write attempt %d failed: %@",
+                    open_ ? "open" : "close", attempt + 1, krw_last_error());
+                usleep(100 * 1000);
+                continue;
+            }
+            // H18 stores can become visible after the model load returns.
+            for (int poll = 0; poll < 12 && !written; ++poll) {
+                uint64_t seen = 0;
+                if (Read(walk, gPWSlot, &seen, sizeof seen,
+                         "name slot readback") && seen == value) {
+                    written = YES;
+                    break;
+                }
+                usleep(250 * 1000);
+            }
+        }
+        if (!written) {
+            // Never leave the slot with the wrong pointer: put the real name
+            // back if it moved.
+            uint64_t current = 0;
+            if (Read(walk, gPWSlot, &current, sizeof current,
+                     "name slot restore") && current != gPWOriginal) {
+                int restoreStatus = KRWStatusInvalidArgument;
+                if (gPWOriginal > current) {
+                    restoreStatus = krw_kmax64(gPWSlot, gPWOriginal);
+                }
+                if (restoreStatus != KRWStatusOK) {
+                    restoreStatus = krw_kwritebuf(gPWSlot, &gPWOriginal,
+                                                  sizeof gPWOriginal);
+                }
+                uint64_t back = 0;
+                BOOL backOK = restoreStatus == KRWStatusOK &&
+                    Read(walk, gPWSlot, &back, sizeof back,
+                         "name slot restored") && back == gPWOriginal;
+                Log(walk, @"window: emergency restore status=%d ok=%d",
+                    restoreStatus, backOK);
+            }
+            Fail(walk, @"window: %s failed at slot %#llx",
+                 open_ ? "open" : "close", gPWSlot);
+            break;
+        }
+        Log(walk, @"window: %s %@ (slot %#llx value %#llx)",
+            open_ ? "open" : "closed", directory, gPWSlot, value);
+        result = 1;
+    } while (0);
+    if (openedSession) krw_kread_bulk_session_end();
+    if (failure) *failure = walk->failure;
+    return result;
 }

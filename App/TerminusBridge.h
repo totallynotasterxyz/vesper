@@ -38,9 +38,12 @@ FOUNDATION_EXPORT NSString * _Nullable vesper_persisted_status(void);
 
 /// Run the full Terminus bring-up: kernelcache download (if needed), KPF
 /// offset derivation (if no static row), KASLR slide resolution, ANE
-/// primitive init, then in-place patching of this process's own read-write
-/// sandbox extension (path "/" + length 1, no cred/label/list writes), with
-/// a cached "/" token issued for later launches. Returns 0 on success.
+/// primitive init, then in-place zeroing of this process's own read-write
+/// sandbox extension length (no cred/label/list/path writes). While widened,
+/// "/", "/private/var" and the exact mis.db directory tokens are issued and
+/// cached for later launches. If ProvisioningProfiles still returns EPERM
+/// with the tokens live, a temporary directory-vnode path window is probed
+/// and remembered for mis.db operations. Returns 0 on success.
 FOUNDATION_EXPORT int vesper_sandbox_escape(void);
 
 /// Last one-line status, safe to display in the UI.
@@ -51,10 +54,29 @@ FOUNDATION_EXPORT NSString *vesper_last_status(void);
 FOUNDATION_EXPORT bool vesper_has_sandbox_access(void);
 
 /// One-line live write-probe report for /private/var/mobile,
-/// /private/var/MobileDevice and .../ProvisioningProfiles. Each entry is
-/// writable, dac-blocked, sandbox-blocked, missing, read-only-fs or error
-/// with the errno, separated by "; ".
+/// /private/var/MobileDevice and .../ProvisioningProfiles (plus mis.db
+/// O_RDWR, ownership/mode/flags and the validated path window). Each entry
+/// is writable, traversable, dac-blocked, sandbox-blocked, missing,
+/// read-only-fs or error with the errno, separated by "; ".
 FOUNDATION_EXPORT NSString *vesper_sandbox_probe_summary(void);
+
+/// YES when writes to mis.db's directory need the directory-vnode path
+/// window (a validated window is remembered for this boot/build).
+FOUNDATION_EXPORT bool vesper_misdb_window_available(void);
+
+/// Human-readable window state: "none", "ProvisioningProfiles",
+/// "MobileDevice" or another directory name.
+FOUNDATION_EXPORT NSString *vesper_misdb_window_state(void);
+
+/// Last path-window error, or an empty string.
+FOUNDATION_EXPORT NSString *vesper_misdb_window_error(void);
+
+/// Wrap a mis.db operation. Returns 1 when a path window is open for the
+/// caller (must pair with vesper_misdb_window_leave), 0 when direct writes
+/// already work or tokens are not live, -1 when the window could not open.
+/// Calls may nest; the window is restored when the outermost call leaves.
+FOUNDATION_EXPORT int vesper_misdb_window_enter(void);
+FOUNDATION_EXPORT void vesper_misdb_window_leave(void);
 
 /// Clears panic/failure counters so the user can retry after a reboot.
 FOUNDATION_EXPORT void vesper_reset_attempts(void);

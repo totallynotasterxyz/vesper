@@ -33,6 +33,22 @@ krw_sandbox_issue_tokens(NSArray<NSString *> *paths,
                          krw_log_block_t _Nullable logger,
                          NSString *_Nullable *_Nullable failure);
 
+/// YES when the directory vnode's cached name is currently swapped by an
+/// open path window (or was left swapped by an earlier process).
+FOUNDATION_EXPORT BOOL krw_path_window_is_open(NSString *directory);
+
+/// Temporarily swaps the cached v_name pointer of `directory`'s vnode to the
+/// name pointer of `standIn`'s vnode (open_ = YES) or puts the original back
+/// (open_ = NO). Caller must have an initialized Terminus session. `willOpen`
+/// runs before the first write so the caller can persist the original raw
+/// pointer for crash recovery. Both directory vnodes stay pinned for the life
+/// of the process. Returns 1 on success, -1 on failure (see `failure`).
+FOUNDATION_EXPORT int krw_path_window(NSString *directory, NSString *standIn,
+                                      BOOL open_, uint64_t savedOriginal,
+                                      void (^_Nullable willOpen)(uint64_t original),
+                                      krw_log_block_t _Nullable logger,
+                                      NSString *_Nullable *_Nullable failure);
+
 /// Makes `owner` the owner of each path by rewriting the uid in the file's
 /// in-memory APFS inode. With `group` (gid_t)-1 the group is kept, except
 /// group 0, which follows the owner; any other value is set as given. Needs an initialized session. Paths on a read-only volume, symlinks

@@ -60,7 +60,14 @@ struct ChecksSheet: View {
     private func refresh() {
         access.refreshAttemptState()
         blacklist.refresh()
-        items = DeviceChecks.run(access: access)
+        let snapshot = access
+        // mis.db status can open a kernel session; keep it off the main thread.
+        DispatchQueue.global(qos: .userInitiated).async {
+            let mis = MisDBSQL.status()
+            DispatchQueue.main.async {
+                self.items = DeviceChecks.run(access: snapshot, misStatus: mis)
+            }
+        }
     }
 }
 

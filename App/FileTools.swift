@@ -333,8 +333,12 @@ enum FileOwnership {
                     var needs = false
                     errno = 0
                     if access(dir, X_OK) != 0 {
-                        let code = errno
-                        needs = code == EACCES || code == EPERM
+                        // Only a POSIX permission denial is fixed by handing
+                        // the directory to mobile. A sandbox EPERM on access()
+                        // is not an ownership problem and must never make a
+                        // root-owned ancestor (for example MobileDevice) a
+                        // candidate.
+                        needs = errno == EACCES
                     }
                     if (st.st_flags & userImmutableFlags) != 0 { needs = true }
                     if needs { candidates.insert(dir) }

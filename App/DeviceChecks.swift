@@ -15,7 +15,7 @@ struct CheckItem: Identifiable, Sendable {
 /// lists. Shown in the Checks sheet and safe to run at any time.
 enum DeviceChecks {
     @MainActor
-    static func run(access: AccessModel) -> [CheckItem] {
+    static func run(access: AccessModel, misStatus: MisDBStatus? = nil) -> [CheckItem] {
         access.refreshAttemptState()
         var items: [CheckItem] = []
 
@@ -58,10 +58,13 @@ enum DeviceChecks {
         // 3. Sandbox access, verified live
         if access.isReady {
             if vesper_has_sandbox_access() {
+                let window = vesper_misdb_window_state()
                 items.append(CheckItem(
                     id: "sandbox",
                     title: "Sandbox access",
-                    detail: "Open — a live write test outside the app container succeeded.",
+                    detail: window == "none"
+                        ? "Open — a live write test outside the app container succeeded."
+                        : "Open — sandbox tokens are live; mis.db writes use the \(window) directory path window.",
                     status: .pass))
             } else {
                 items.append(CheckItem(
@@ -189,7 +192,7 @@ enum DeviceChecks {
         }
 
         // 7. Mis.db revocation / expiry state and Mod backups
-        let mis = MisDBSQL.status()
+        let mis = misStatus ?? MisDBSQL.status()
         if !access.isReady && !mis.accessible {
             items.append(CheckItem(
                 id: "misdb",

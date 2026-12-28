@@ -91,7 +91,10 @@ final class AccessModel: ObservableObject {
             isReady = true
             lastError = nil
             progress = 1
-            statusLine = "Access ready — sandbox access restored for this boot."
+            let window = vesper_misdb_window_state()
+            statusLine = window == "none"
+                ? "Access ready — sandbox access restored for this boot."
+                : "Access ready — sandbox tokens restored; mis.db uses the \(window) path window."
             tokensCached = vesper_tokens_cached_for_boot()
             refreshAttemptState()
         } else if hadCache {
@@ -134,20 +137,26 @@ final class AccessModel: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             let cached = vesper_consume_cached_tokens()
             if cached {
+                let window = vesper_misdb_window_state()
                 DispatchQueue.main.async { [weak self] in
-                    self?.finish(success: true,
-                                 message: "Access ready — tokens restored for this boot.")
+                    let message = window == "none"
+                        ? "Access ready — tokens restored for this boot."
+                        : "Access ready — tokens restored; mis.db uses the \(window) path window."
+                    self?.finish(success: true, message: message)
                 }
                 return
             }
 
             let status = vesper_sandbox_escape()
             let detail = vesper_last_status()
+            let window = vesper_misdb_window_state()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 if status == 0 {
-                    self.finish(success: true,
-                                message: "Access ready — sandbox bypass is live for / and /private/var.")
+                    let message = window == "none"
+                        ? "Access ready — sandbox bypass is live for / and /private/var."
+                        : "Access ready — sandbox tokens live; mis.db uses the \(window) path window."
+                    self.finish(success: true, message: message)
                 } else {
                     self.finish(success: false, message: detail)
                 }
@@ -172,6 +181,9 @@ final class AccessModel: ObservableObject {
         lines.append("Supported: \(supported ? "yes" : "no")")
         lines.append("Access ready: \(isReady ? "yes" : "no")")
         lines.append("Token cache: \(tokensCached ? "present for this boot" : "empty")")
+        lines.append("mis.db path window: \(vesper_misdb_window_state())")
+        let windowErr = vesper_misdb_window_error()
+        if !windowErr.isEmpty { lines.append("Last window error: \(windowErr)") }
         lines.append("Interrupted runs: \(interruptedRuns) of 2\(attemptsBlocked ? " (paused)" : "")")
         lines.append("Ownership guard: \(ownershipGuardTripped ? "tripped (paused)" : "clear")")
         let ownErr = vesper_ownership_error()
@@ -250,8 +262,8 @@ final class AccessModel: ObservableObject {
             bump(0.74, "Bringing up the ANE kernel primitive…")
         } else if lower.contains("krw") {
             bump(0.80, "Kernel R/W coming up…")
-        } else if lower.contains("token") || lower.contains("sandbox") {
-            bump(0.90, "Issuing sandbox extensions for / and /private/var…")
+        } else if lower.contains("token") || lower.contains("sandbox") || lower.contains("window") {
+            bump(0.90, "Issuing sandbox extensions for the protected paths…")
         }
     }
 

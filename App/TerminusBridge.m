@@ -122,6 +122,7 @@ static NSString *const kWindowOriginalFile = @".terminus_window_orig";
 // Window-open state is read by VSPathWindowAvailable() during probes while
 // an operation is inside the window.
 static BOOL gWindowOpenNow;
+static NSInteger gWindowDepth;
 
 static NSDictionary *VSValidStateRecord(NSString *name);
 static NSDictionary *VSValidBootRecord(NSString *name);
@@ -614,7 +615,6 @@ static NSRecursiveLock *VSWindowOperationLock(void) {
     return lock;
 }
 
-static NSInteger gWindowDepth;
 static BOOL gWindowKernelHeld;
 static NSString *gWindowDirectory;
 static NSString *gWindowStandIn;

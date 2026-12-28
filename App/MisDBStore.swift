@@ -65,7 +65,11 @@ enum MisDBSQL {
     static func ensureLiveWritable(force: Bool = false) -> String? {
         let fm = FileManager.default
         let existing = livePaths.filter { fm.fileExists(atPath: $0) }
-        guard !existing.isEmpty else { return nil }
+        // Even with no visible sidecars, the folder may need ownership (to
+        // create WAL/SHM files or to make mis.db itself reachable).
+        if existing.isEmpty && !force && !fm.fileExists(atPath: dbDirectory) {
+            return nil
+        }
         return FileTools.makeWritable(items: existing,
                                       parent: dbDirectory,
                                       forceItems: force,
@@ -652,13 +656,13 @@ enum MisDBSQL {
         // database" at CREATE TRIGGER. open() rejects that connection now,
         // and any read-only/permission error triggers a forced ownership
         // retry (including files/sidecars recreated by a daemon).
-        for attempt in 0..<2 {
+        for attempt in 0..<3 {
             let (dbOpt, openErr) = open(dbPath, readonly: false, busyMS: 5000)
             guard let db = dbOpt else {
-                if attempt == 0, vesper_has_sandbox_access() {
+                if attempt < 2, vesper_has_sandbox_access() {
                     let forced = ensureLiveWritable(force: true)
                     if let forced { ownNote = forced }
-                    usleep(150_000)
+                    usleep(200_000)
                     continue
                 }
                 let detail = "\(openErr ?? "unknown error"). \(livePermissionSummary())"
@@ -668,10 +672,10 @@ enum MisDBSQL {
                                    backupName: backupName)
             sqlite3_close(db)
             if result.ok { return (true, result.message) }
-            if result.retryable && attempt == 0 && vesper_has_sandbox_access() {
+            if result.retryable && attempt < 2 && vesper_has_sandbox_access() {
                 let forced = ensureLiveWritable(force: true)
                 if let forced { ownNote = forced }
-                usleep(150_000)
+                usleep(200_000)
                 continue
             }
             let suffix = result.retryable ? " \(livePermissionSummary())" : ""
@@ -717,13 +721,13 @@ enum MisDBSQL {
             return (false, "mis.db was not found at \(dbPath).")
         }
         var ownNote = ensureLiveWritable(force: false)
-        for attempt in 0..<2 {
+        for attempt in 0..<3 {
             let (dbOpt, openErr) = open(dbPath, readonly: false, busyMS: 5000)
             guard let db = dbOpt else {
-                if attempt == 0, vesper_has_sandbox_access() {
+                if attempt < 2, vesper_has_sandbox_access() {
                     let forced = ensureLiveWritable(force: true)
                     if let forced { ownNote = forced }
-                    usleep(150_000)
+                    usleep(200_000)
                     continue
                 }
                 let detail = "\(openErr ?? "unknown error"). \(livePermissionSummary())"
@@ -732,10 +736,10 @@ enum MisDBSQL {
             let result = removeOn(db)
             sqlite3_close(db)
             if result.ok { return (true, result.message) }
-            if result.retryable && attempt == 0 && vesper_has_sandbox_access() {
+            if result.retryable && attempt < 2 && vesper_has_sandbox_access() {
                 let forced = ensureLiveWritable(force: true)
                 if let forced { ownNote = forced }
-                usleep(150_000)
+                usleep(200_000)
                 continue
             }
             let suffix = result.retryable ? " \(livePermissionSummary())" : ""

@@ -43,8 +43,15 @@ enum TweakBackup {
                 return "Could not back up \(target): \(error)"
             }
         } else {
-            _ = FileTools.overwriteInPlace(path: missingMarker(folder: folder, target: target).path,
-                                           data: Data("missing".utf8), createIfMissing: true, mode: 0o600)
+            let marker = missingMarker(folder: folder, target: target)
+            if let error = FileTools.overwriteInPlace(path: marker.path,
+                                                      data: Data("missing".utf8),
+                                                      createIfMissing: true, mode: 0o600) {
+                return "Could not record that \(target) was originally missing: \(error)"
+            }
+            guard FileManager.default.fileExists(atPath: marker.path) else {
+                return "Could not verify the missing-file marker for \(target)."
+            }
         }
         return nil
     }
@@ -63,7 +70,8 @@ enum TweakBackup {
         guard let data = FileTools.readData(url.path) else {
             return (false, "No backup exists yet for \(target).")
         }
-        if let error = FileTools.overwriteInPlace(path: target, data: data) {
+        if let error = FileTools.overwriteInPlace(path: target, data: data,
+                                                  createIfMissing: true, mode: 0o644) {
             return (false, "Restore failed: \(error)")
         }
         guard FileTools.readData(target) == data else {
@@ -140,9 +148,17 @@ enum PlistEdit {
             return (false, "Could not serialize the property list.")
         }
         let original = FileTools.readData(path)
+        func rollback() {
+            if let original {
+                _ = FileTools.overwriteInPlace(path: path, data: original,
+                                               createIfMissing: true, mode: 0o644)
+            } else if FileManager.default.fileExists(atPath: path) {
+                _ = FileTools.removeItem(atPath: path)
+            }
+        }
         if let error = FileTools.overwriteInPlace(path: path, data: data,
                                                   createIfMissing: createIfMissing, mode: 0o644) {
-            if let original { _ = FileTools.overwriteInPlace(path: path, data: original) }
+            rollback()
             return (false, "Write failed: \(error)")
         }
         guard let checkData = FileTools.readData(path),
@@ -151,11 +167,11 @@ enum PlistEdit {
               ),
               let check = parsed as? NSMutableDictionary,
               checkData == data else {
-            if let original { _ = FileTools.overwriteInPlace(path: path, data: original) }
+            rollback()
             return (false, "Read-back did not verify; original restored.")
         }
         if let postWrite, !postWrite(check) {
-            if let original { _ = FileTools.overwriteInPlace(path: path, data: original) }
+            rollback()
             return (false, "Post-write verification failed; original restored.")
         }
         return (true, "written")
@@ -241,8 +257,38 @@ enum SupervisionOps {
         guard TweakBackup.hasBackup(folder: folder, target: path) else {
             return (false, "No Vesper supervision backup exists; refusing to remove someone else's supervision.")
         }
-        let result = TweakBackup.restore(folder: folder, target: path)
-        return result
+        guard let current = read() else {
+            return (false, "CloudConfigurationDetails.plist could not be parsed; nothing was changed.")
+        }
+        // Only revert the two keys Vesper writes; newer unrelated cloud
+        // configuration keys stay untouched. Use the full backup for that.
+        let backupURL = TweakBackup.backupURL(folder: folder, target: path)
+        let originalDict: NSDictionary?
+        if let data = FileTools.readData(backupURL.path),
+           let object = try? PropertyListSerialization.propertyList(
+            from: data, options: [], format: nil
+           ) as? NSDictionary {
+            originalDict = object
+        } else {
+            originalDict = nil
+        }
+        for key in ["IsSupervised", "OrganizationName"] {
+            if let value = originalDict?[key] {
+                current.dict[key] = value
+            } else {
+                current.dict.removeObject(forKey: key)
+            }
+        }
+        let result = PlistEdit.writeVerified(path: path, dict: current.dict, format: current.format) { check in
+            let wantSupervised = (originalDict?["IsSupervised"] as? Bool) ?? false
+            let currentSupervised = (check["IsSupervised"] as? Bool) ?? false
+            let wantOrg = originalDict?["OrganizationName"] as? String
+            return currentSupervised == wantSupervised
+                && (check["OrganizationName"] as? String) == wantOrg
+        }
+        guard result.ok else { return (false, result.message) }
+        VesperNotify.flushCfprefsd()
+        return (true, "Supervision deactivated (other cloud configuration keys kept). Reopen Settings to see it.")
     }
 
     static func restoreBackup() -> (ok: Bool, message: String) {
@@ -295,9 +341,23 @@ enum WatchPairingOps {
         return vals
     }
 
+    /// Resolve the compatibility index next to nanoregistryd's latestAssetURL.
+    static func compatibilityIndexPath() -> String? {
+        guard let dRead = PlistEdit.read(daemonPlistPath), dRead.exists,
+              let urlString = dRead.dict["latestAssetURL"] as? String, !urlString.isEmpty else {
+            return nil
+        }
+        var assetPath = urlString
+        if let url = URL(string: urlString), url.isFileURL { assetPath = url.path }
+        return assetPath.hasSuffix("/") ? assetPath + assetName : assetPath + "/" + assetName
+    }
+
     static func state() -> State {
         var st = State()
         st.backup = TweakBackup.hasBackup(folder: folder, target: plistPath)
+        if !st.backup, let compat = compatibilityIndexPath() {
+            st.backup = TweakBackup.hasBackup(folder: folder, target: compat)
+        }
         guard vesper_has_sandbox_access() else { return st }
         guard let read = PlistEdit.read(plistPath), read.exists else { return st }
         let dict = read.dict
@@ -321,6 +381,7 @@ enum WatchPairingOps {
         }
         try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path)
         VesperNotify.post(notifyName)
+        VesperNotify.flushCfprefsd()
         return (true, "written")
     }
 
@@ -351,11 +412,9 @@ enum WatchPairingOps {
 
     static func clear() -> (ok: Bool, message: String) {
         guard vesper_has_sandbox_access() else { return (false, "Prepare access first.") }
-        if TweakBackup.hasBackup(folder: folder, target: plistPath) {
-            let restored = TweakBackup.restore(folder: folder, target: plistPath)
-            if restored.ok { VesperNotify.post(notifyName) }
-            return restored
-        }
+        // Remove only the four override keys from the current plist instead
+        // of restoring the whole first-run snapshot, which would discard
+        // unrelated registry data written since.
         guard let read = PlistEdit.read(plistPath), read.exists else {
             return (false, "No pairing override plist exists.")
         }
@@ -367,25 +426,37 @@ enum WatchPairingOps {
         guard removed > 0 else { return (true, "There were no override keys to clear.") }
         let result = writePairingPlist(plistPath, dict: read.dict)
         guard result.ok else { return (false, result.message) }
-        return (true, "Cleared \(removed) override key(s).")
+        return (true, "Cleared \(removed) override key(s). Respring to apply.")
     }
 
     static func restoreBackup() -> (ok: Bool, message: String) {
         guard vesper_has_sandbox_access() else { return (false, "Prepare access first.") }
-        let result = TweakBackup.restore(folder: folder, target: plistPath)
-        if result.ok { VesperNotify.post(notifyName) }
-        return result
+        var restored: [String] = []
+        var failures: [String] = []
+        if TweakBackup.hasBackup(folder: folder, target: plistPath) {
+            let result = TweakBackup.restore(folder: folder, target: plistPath)
+            if result.ok { restored.append("NanoRegistry.plist") } else { failures.append(result.message) }
+        }
+        if let compat = compatibilityIndexPath(),
+           TweakBackup.hasBackup(folder: folder, target: compat) {
+            let result = TweakBackup.restore(folder: folder, target: compat)
+            if result.ok { restored.append(assetName) } else { failures.append(result.message) }
+        }
+        if restored.isEmpty && failures.isEmpty {
+            return (false, "No Watch Pairing backups exist yet.")
+        }
+        if !restored.isEmpty { VesperNotify.post(notifyName) }
+        if failures.isEmpty {
+            return (true, "Restored \(restored.joined(separator: " and ")). Respring to apply.")
+        }
+        return (false, "Restored \(restored.count) file(s); \(failures.prefix(2).joined(separator: "; "))")
     }
 
     static func seedCompatibilityIndex(maxValue: Int) -> (ok: Bool, message: String) {
         guard vesper_has_sandbox_access() else { return (false, "Prepare access first.") }
-        guard let dRead = PlistEdit.read(daemonPlistPath), dRead.exists,
-              let urlString = dRead.dict["latestAssetURL"] as? String, !urlString.isEmpty else {
+        guard let compatPath = compatibilityIndexPath() else {
             return (false, "No latestAssetURL found in com.apple.nanoregistryd.plist.")
         }
-        var assetPath = urlString
-        if let url = URL(string: urlString), url.isFileURL { assetPath = url.path }
-        let compatPath = assetPath.hasSuffix("/") ? assetPath + assetName : assetPath + "/" + assetName
         guard let read = PlistEdit.read(compatPath), read.exists,
               let iphone = read.dict["iPhone"] as? NSMutableDictionary else {
             return (false, "Compatibility index missing or unreadable at \(compatPath).")
@@ -424,7 +495,7 @@ enum CallRecordingOps {
         let fm = FileManager.default
         var backup = false
         for name in names {
-            if fm.fileExists(atPath: TweakBackup.backupURL(folder: folder, target: targetDir + "/" + name).path) {
+            if TweakBackup.hasBackup(folder: folder, target: targetDir + "/" + name) {
                 backup = true
             }
         }
@@ -453,7 +524,8 @@ enum CallRecordingOps {
                 continue
             }
             let original = FileTools.readData(target)
-            if let error = FileTools.overwriteInPlace(path: target, data: payload) {
+            if let error = FileTools.overwriteInPlace(path: target, data: payload,
+                                                      createIfMissing: true, mode: 0o644) {
                 if let original { _ = FileTools.overwriteInPlace(path: target, data: original) }
                 failures.append("\(name): \(error)")
                 continue
@@ -529,11 +601,8 @@ enum LockScreenDurationOps {
 
     static func remove() -> (ok: Bool, message: String) {
         guard vesper_has_sandbox_access() else { return (false, "Prepare access first.") }
-        if TweakBackup.hasBackup(folder: folder, target: path) {
-            let restored = TweakBackup.restore(folder: folder, target: path)
-            if restored.ok { VesperNotify.flushCfprefsd() }
-            return restored
-        }
+        // Remove only Vesper's key; SpringBoard writes plenty of other keys
+        // after the first backup was taken.
         guard let read = PlistEdit.read(path), read.exists else {
             return (false, "com.apple.springboard.plist does not exist; nothing to remove.")
         }
@@ -568,9 +637,9 @@ enum HiddenIconsOps {
 
     static func state() -> (enabled: Bool, backup: Bool, dbBytes: Int64) {
         let fm = FileManager.default
-        var backup = fm.fileExists(atPath: TweakBackup.backupURL(folder: folder, target: globalPrefs).path)
+        var backup = TweakBackup.hasBackup(folder: folder, target: globalPrefs)
         for path in stateDBSiblings {
-            if fm.fileExists(atPath: TweakBackup.backupURL(folder: folder, target: path).path) { backup = true }
+            if TweakBackup.hasBackup(folder: folder, target: path) { backup = true }
         }
         var bytes: Int64 = 0
         for path in stateDBSiblings {
@@ -679,16 +748,23 @@ final class SystemTweaksStore: ObservableObject {
     @Published private(set) var isBusy = false
     @Published private(set) var banner: String?
     @Published private(set) var bannerIsError = false
+    private var watchFieldsLoaded = false
 
-    func refresh() {
+    /// Refresh state from disk. `reloadWatch` reloads the four stepper fields
+    /// from disk (after apply/clear/restore); other refreshes keep whatever
+    /// the user has typed.
+    func refresh(reloadWatch: Bool = false) {
         var st = SystemTweaksStatus()
         st.supervision = SupervisionOps.state()
         st.watch = WatchPairingOps.state()
         st.watch.values = WatchPairingOps.readCurrent()
-        watchMax = st.watch.values.max
-        watchMin = st.watch.values.min
-        watchChip = st.watch.values.chip
-        watchQuick = st.watch.values.quick
+        if vesper_has_sandbox_access() && (reloadWatch || !watchFieldsLoaded) {
+            watchMax = st.watch.values.max
+            watchMin = st.watch.values.min
+            watchChip = st.watch.values.chip
+            watchQuick = st.watch.values.quick
+            watchFieldsLoaded = true
+        }
         let call = CallRecordingOps.state()
         st.callSilenced = call.silenced
         st.callBackup = call.backup
@@ -701,7 +777,8 @@ final class SystemTweaksStore: ObservableObject {
         status = st
     }
 
-    func run(clearBanner: Bool = true, _ work: @escaping () -> (ok: Bool, message: String)) {
+    func run(clearBanner: Bool = true, reloadWatch: Bool = false,
+             _ work: @escaping () -> (ok: Bool, message: String)) {
         guard !isBusy else { return }
         isBusy = true
         if clearBanner { banner = nil }
@@ -712,7 +789,7 @@ final class SystemTweaksStore: ObservableObject {
                 self.isBusy = false
                 self.banner = result.message
                 self.bannerIsError = !result.ok
-                self.refresh()
+                self.refresh(reloadWatch: reloadWatch)
             }
         }
     }
@@ -723,10 +800,10 @@ final class SystemTweaksStore: ObservableObject {
 
     func applyWatchOverride() {
         let vals = WatchPairingOps.Values(max: watchMax, min: watchMin, chip: watchChip, quick: watchQuick)
-        run { WatchPairingOps.apply(vals) }
+        run(reloadWatch: true) { WatchPairingOps.apply(vals) }
     }
-    func clearWatchOverride() { run { WatchPairingOps.clear() } }
-    func restoreWatchBackup() { run { WatchPairingOps.restoreBackup() } }
+    func clearWatchOverride() { run(reloadWatch: true) { WatchPairingOps.clear() } }
+    func restoreWatchBackup() { run(reloadWatch: true) { WatchPairingOps.restoreBackup() } }
     func seedWatchIndex() {
         let maxV = watchMax
         run { WatchPairingOps.seedCompatibilityIndex(maxValue: maxV) }
@@ -747,10 +824,78 @@ final class SystemTweaksStore: ObservableObject {
 // MARK: - Views
 
 struct SystemTweaksView: View {
+    private enum PendingAction: String, Identifiable {
+        case deactivateSupervision, restoreSupervision, clearWatch, restoreWatch
+        case restoreCall, removeLock, restoreLock, restoreHidden
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .deactivateSupervision: return "Deactivate supervision?"
+            case .restoreSupervision: return "Restore CloudConfigurationDetails backup?"
+            case .clearWatch: return "Clear Watch pairing override?"
+            case .restoreWatch: return "Restore Watch pairing backups?"
+            case .restoreCall: return "Restore call recording sounds?"
+            case .removeLock: return "Remove Lock Screen duration?"
+            case .restoreLock: return "Restore SpringBoard plist backup?"
+            case .restoreHidden: return "Restore hidden icons backups?"
+            }
+        }
+
+        var message: String {
+            switch self {
+            case .deactivateSupervision:
+                return "Reverts IsSupervised and OrganizationName in CloudConfigurationDetails.plist to their backed-up state. Other keys are kept."
+            case .restoreSupervision:
+                return "Overwrites CloudConfigurationDetails.plist with the full original backup, including any cloud configuration keys changed since."
+            case .clearWatch:
+                return "Removes the four pairing compatibility keys from com.apple.NanoRegistry.plist. Other registry keys are kept."
+            case .restoreWatch:
+                return "Restores NanoRegistry.plist and/or the compatibility index from Vesper's backups, replacing their current contents."
+            case .restoreCall:
+                return "Writes the backed-up disclosure sounds back over the current files."
+            case .removeLock:
+                return "Removes SBMinimumLockscreenIdleTime from com.apple.springboard.plist. Other SpringBoard keys are kept."
+            case .restoreLock:
+                return "Overwrites com.apple.springboard.plist with the full original backup, discarding any SpringBoard preferences saved since then."
+            case .restoreHidden:
+                return "Restores the backed-up GlobalPreferences and Application State DB files, replacing their current contents."
+            }
+        }
+
+        var confirmTitle: String {
+            switch self {
+            case .deactivateSupervision: return "Deactivate"
+            case .clearWatch: return "Clear"
+            case .removeLock: return "Remove"
+            default: return "Restore"
+            }
+        }
+    }
+
     @EnvironmentObject private var access: AccessModel
     @EnvironmentObject private var store: SystemTweaksStore
     @State private var lockText = "30"
     @State private var showRebuildConfirm = false
+    @State private var pendingAction: PendingAction?
+
+    private func locked(_ value: String) -> String {
+        access.isReady ? value : "Locked"
+    }
+
+    private func perform(_ action: PendingAction) {
+        switch action {
+        case .deactivateSupervision: store.deactivateSupervision()
+        case .restoreSupervision: store.restoreSupervisionBackup()
+        case .clearWatch: store.clearWatchOverride()
+        case .restoreWatch: store.restoreWatchBackup()
+        case .restoreCall: store.restoreCallRecording()
+        case .removeLock: store.removeLockDuration()
+        case .restoreLock: store.restoreLockBackup()
+        case .restoreHidden: store.restoreHiddenIcons()
+        }
+    }
 
     var body: some View {
         ZStack {
@@ -785,10 +930,10 @@ struct SystemTweaksView: View {
         .toolbarBackground(VColor.ink, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
         .onAppear {
-            if access.isReady { store.refresh() }
+            store.refresh()
         }
-        .onChange(of: access.isReady) { _, ready in
-            if ready { store.refresh() }
+        .onChange(of: access.isReady) { _, _ in
+            store.refresh()
         }
         .alert("Rebuild Application State DB?", isPresented: $showRebuildConfirm) {
             Button("Cancel", role: .cancel) {}
@@ -797,6 +942,18 @@ struct SystemTweaksView: View {
             }
         } message: {
             Text("Truncates SpringBoard's applicationState.db and its -wal/-shm siblings after backing them up. Reboot afterward; respring can leave a black screen and widget configuration may reset.")
+        }
+        .alert(pendingAction?.title ?? "", isPresented: Binding(
+            get: { pendingAction != nil },
+            set: { if !$0 { pendingAction = nil } }
+        )) {
+            Button("Cancel", role: .cancel) { pendingAction = nil }
+            Button(pendingAction?.confirmTitle ?? "Continue", role: .destructive) {
+                if let action = pendingAction { perform(action) }
+                pendingAction = nil
+            }
+        } message: {
+            Text(pendingAction?.message ?? "")
         }
     }
 
@@ -807,9 +964,9 @@ struct SystemTweaksView: View {
         return tweakCard(icon: "building.2", title: "Supervision",
                          subtitle: "Marks this device as supervised by Vesper in CloudConfigurationDetails.plist. Refuses to overwrite supervision from a real organization.") {
             VStack(spacing: 9) {
-                KeyRow(label: "STATE", value: s.error ?? (s.supervised
+                KeyRow(label: "STATE", value: locked(s.error ?? (s.supervised
                         ? (s.organization == SupervisionOps.organization ? "Supervised by Vesper" : "Supervised by \(s.organization.isEmpty ? "other" : s.organization)")
-                        : (s.exists ? "Not supervised" : "Plist missing")),
+                        : (s.exists ? "Not supervised" : "Plist missing"))),
                        tint: s.supervised && s.organization == SupervisionOps.organization ? VColor.signal : VColor.muted)
                 KeyRow(label: "BACKUP", value: s.backup ? "Saved" : "None yet",
                        tint: s.backup ? VColor.signal : VColor.muted)
@@ -820,11 +977,11 @@ struct SystemTweaksView: View {
                     }
                     ActionButton(title: "Deactivate", icon: "xmark.shield", tint: VColor.raised, filled: false,
                                  fullWidth: true, enabled: canEdit && s.supervised && s.organization == SupervisionOps.organization) {
-                        store.deactivateSupervision()
+                        pendingAction = .deactivateSupervision
                     }
                 }
                 Button {
-                    store.restoreSupervisionBackup()
+                    pendingAction = .restoreSupervision
                 } label: {
                     SecondaryLabel(icon: "arrow.uturn.backward", title: "Restore plist backup")
                 }
@@ -841,7 +998,7 @@ struct SystemTweaksView: View {
         return tweakCard(icon: "applewatch", title: "Watch Pairing Override",
                          subtitle: "Widens the pairing protocol range in com.apple.NanoRegistry.plist (99/23/10/6) and posts the NanoRegistry compatibility notification.") {
             VStack(spacing: 9) {
-                KeyRow(label: "OVERRIDE", value: s.hasOverride ? "Present" : "Not set",
+                KeyRow(label: "OVERRIDE", value: locked(s.hasOverride ? "Present" : "Not set"),
                        tint: s.hasOverride ? VColor.copper : VColor.muted)
                 KeyRow(label: "BACKUP", value: s.backup ? "Saved" : "None yet",
                        tint: s.backup ? VColor.signal : VColor.muted)
@@ -856,7 +1013,7 @@ struct SystemTweaksView: View {
                     }
                     ActionButton(title: "Clear", icon: "trash", tint: VColor.raised, filled: false,
                                  fullWidth: true, enabled: canEdit) {
-                        store.clearWatchOverride()
+                        pendingAction = .clearWatch
                     }
                 }
                 HStack(spacing: 8) {
@@ -868,7 +1025,7 @@ struct SystemTweaksView: View {
                     .buttonStyle(PressStyle())
                     .disabled(!canEdit)
                     Button {
-                        store.restoreWatchBackup()
+                        pendingAction = .restoreWatch
                     } label: {
                         SecondaryLabel(icon: "arrow.uturn.backward", title: "Restore")
                     }
@@ -883,7 +1040,7 @@ struct SystemTweaksView: View {
         tweakCard(icon: "phone.badge.waveform", title: "Call Recording Sound",
                   subtitle: "Replaces the two call-recording disclosure sounds with a short silent clip. Originals are backed up in Documents/ModBackups/CallRecordingSound.") {
             VStack(spacing: 9) {
-                KeyRow(label: "STATE", value: store.status.callSilenced ? "Silenced" : "Stock",
+                KeyRow(label: "STATE", value: locked(store.status.callSilenced ? "Silenced" : "Stock"),
                        tint: store.status.callSilenced ? VColor.copper : VColor.signal)
                 KeyRow(label: "BACKUP", value: store.status.callBackup ? "Saved" : "None yet",
                        tint: store.status.callBackup ? VColor.signal : VColor.muted)
@@ -894,7 +1051,7 @@ struct SystemTweaksView: View {
                     }
                     ActionButton(title: "Restore", icon: "arrow.counterclockwise", tint: VColor.raised, filled: false,
                                  fullWidth: true, enabled: canEdit && store.status.callBackup) {
-                        store.restoreCallRecording()
+                        pendingAction = .restoreCall
                     }
                 }
             }
@@ -905,7 +1062,7 @@ struct SystemTweaksView: View {
         tweakCard(icon: "timer", title: "Lock Screen Duration",
                   subtitle: "Extends SpringBoard's own Lock Screen dim/sleep floor with SBMinimumLockscreenIdleTime in com.apple.springboard.plist. Separate from Auto-Lock; respring to apply.") {
             VStack(spacing: 9) {
-                KeyRow(label: "CURRENT", value: store.status.lockSeconds > 0 ? "\(store.status.lockSeconds)s" : "Stock",
+                KeyRow(label: "CURRENT", value: locked(store.status.lockSeconds > 0 ? "\(store.status.lockSeconds)s" : "Stock"),
                        tint: store.status.lockSeconds > 0 ? VColor.copper : VColor.muted)
                 TextField("Seconds", text: $lockText)
                     .keyboardType(.numberPad)
@@ -922,11 +1079,11 @@ struct SystemTweaksView: View {
                     }
                     ActionButton(title: "Remove", icon: "trash", tint: VColor.raised, filled: false,
                                  fullWidth: true, enabled: canEdit) {
-                        store.removeLockDuration()
+                        pendingAction = .removeLock
                     }
                 }
                 Button {
-                    store.restoreLockBackup()
+                    pendingAction = .restoreLock
                 } label: {
                     SecondaryLabel(icon: "arrow.uturn.backward", title: "Restore plist backup")
                 }
@@ -942,7 +1099,7 @@ struct SystemTweaksView: View {
         tweakCard(icon: "app.badge", title: "Show Hidden Icons",
                   subtitle: "Writes SBIconVisibility to GlobalPreferences and can rebuild SpringBoard's Application State DB. Rebuild truncates applicationState.db and siblings after backing them up; reboot afterward.") {
             VStack(spacing: 9) {
-                KeyRow(label: "PREFERENCE", value: store.status.hiddenIcons ? "Enabled" : "Disabled",
+                KeyRow(label: "PREFERENCE", value: locked(store.status.hiddenIcons ? "Enabled" : "Disabled"),
                        tint: store.status.hiddenIcons ? VColor.signal : VColor.muted)
                 KeyRow(label: "APP STATE DB", value: store.status.hiddenDBBytes > 0 ? "\(store.status.hiddenDBBytes) bytes" : "Absent / empty")
                 ActionButton(title: store.status.hiddenIcons ? "Remove preference" : "Enable preference",
@@ -958,7 +1115,7 @@ struct SystemTweaksView: View {
                     }
                     ActionButton(title: "Restore", icon: "arrow.uturn.backward", tint: VColor.raised, filled: false,
                                  fullWidth: true, enabled: canEdit && store.status.hiddenBackup) {
-                        store.restoreHiddenIcons()
+                        pendingAction = .restoreHidden
                     }
                 }
             }
@@ -1002,6 +1159,8 @@ struct SystemTweaksView: View {
                     .frame(minWidth: 32, alignment: .trailing)
             }
             .labelsHidden()
+            .accessibilityLabel(title)
+            .accessibilityValue("\(value.wrappedValue)")
             .disabled(!canEdit)
             Text("\(value.wrappedValue)")
                 .font(.vsMono(12, weight: .semibold))

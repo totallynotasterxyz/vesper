@@ -56,17 +56,61 @@ enum FileTools {
         let code: Int32
     }
 
+    /// Read a just-written file back with O_NOFOLLOW and compare bytes.
+    private nonisolated static func verifyContents(path: String, data: Data) -> String? {
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            let code = errno
+            return "verify open: \(String(cString: strerror(code)))"
+        }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return "verify: target is not a regular file"
+        }
+        if Int64(st.st_size) != Int64(data.count) {
+            return "verify: size mismatch (wrote \(data.count), read \(st.st_size))"
+        }
+        let chunk = 65_536
+        var buffer = [UInt8](repeating: 0, count: min(chunk, max(data.count, 1)))
+        var offset = 0
+        while offset < data.count {
+            let want = min(chunk, data.count - offset)
+            let got = buffer.withUnsafeMutableBytes { raw -> ssize_t in
+                pread(fd, raw.baseAddress, want, off_t(offset))
+            }
+            if got < 0 {
+                if errno == EINTR { continue }
+                return "verify read: \(String(cString: strerror(errno)))"
+            }
+            if got == 0 { return "verify: unexpected end of file" }
+            let match = data.withUnsafeBytes { raw -> Bool in
+                guard let base = raw.baseAddress else { return got == 0 }
+                return memcmp(base.advanced(by: offset), buffer, got) == 0
+            }
+            if !match { return "verify: read-back bytes differ from written data" }
+            offset += got
+        }
+        return nil
+    }
+
     private nonisolated static func writeOnce(path: String, data: Data,
                                              createIfMissing: Bool,
                                              mode: mode_t) -> IOResult {
-        var flags = O_WRONLY | O_TRUNC
+        var flags = O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC
         if createIfMissing { flags |= O_CREAT }
-        let fd = open(path, flags, mode)
+        var fd = open(path, flags, mode)
         if fd < 0 {
             let code = errno
             return IOResult(error: "open: \(String(cString: strerror(code)))", code: code)
         }
-        defer { close(fd) }
+
+        var st = stat()
+        if fstat(fd, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG {
+            let code = errno == 0 ? EINVAL : errno
+            close(fd)
+            return IOResult(error: "open: target is not a regular file", code: code)
+        }
 
         var failure: String?
         var failureCode: Int32 = 0
@@ -88,8 +132,19 @@ enum FileTools {
                 offset += written
             }
         }
+        if failure == nil && fsync(fd) != 0 {
+            failureCode = errno
+            failure = "fsync: \(String(cString: strerror(failureCode)))"
+        }
+        if close(fd) != 0 && failure == nil {
+            failureCode = errno
+            failure = "close: \(String(cString: strerror(failureCode)))"
+        }
         if failure == nil {
-            fsync(fd)
+            if let mismatch = verifyContents(path: path, data: data) {
+                failure = mismatch
+                failureCode = EIO
+            }
         }
         return IOResult(error: failure, code: failureCode)
     }
@@ -210,7 +265,6 @@ enum FileTools {
     /// Serialize a plist dictionary as a binary plist and prove the bytes
     /// parse back to a dictionary before anyone writes them.
     nonisolated static func serializeBinaryPlist(_ dict: NSDictionary) -> PlistSerializeResult {
-        guard dict.count > 0 else { return .failure("Refusing to write an empty plist.") }
         guard PropertyListSerialization.propertyList(dict, isValidFor: .binary) else {
             return .failure("Plist is not valid for binary serialization.")
         }
@@ -221,7 +275,7 @@ enum FileTools {
         }
         guard let check = try? PropertyListSerialization.propertyList(
             from: data, options: [], format: nil
-        ) as? NSDictionary, check.count > 0 else {
+        ) as? NSDictionary, check.isEqual(dict) else {
             return .failure("Serialized plist did not verify.")
         }
         return .success(data)
@@ -280,9 +334,31 @@ enum FileOwnership {
         return st
     }
 
+    /// Resolve a path through symlinks, including a nonexistent final
+    /// component whose parent exists.
+    private static func resolvedPath(_ path: String) -> String? {
+        if let resolved = realpath(path, nil) {
+            defer { free(resolved) }
+            return String(cString: resolved)
+        }
+        let parent = (path as NSString).deletingLastPathComponent
+        guard let resolvedParent = realpath(parent, nil) else { return nil }
+        defer { free(resolvedParent) }
+        let name = (path as NSString).lastPathComponent
+        return (String(cString: resolvedParent) as NSString).appendingPathComponent(name)
+    }
+
+    private static func isSystemPath(_ path: String) -> Bool {
+        if path == "/System" || path.hasPrefix("/System/") { return true }
+        if path == "/private/preboot" || path.hasPrefix("/private/preboot/") { return true }
+        return false
+    }
+
     private static func eligible(_ path: String) -> Bool {
-        guard path.hasPrefix("/"), path != "/", path != "/System",
-              !path.hasPrefix("/System/") else { return false }
+        guard path.hasPrefix("/"), path != "/" else { return false }
+        if path.contains("/../") || path.hasSuffix("/..") { return false }
+        if isSystemPath(path) { return false }
+        if let resolved = resolvedPath(path), isSystemPath(resolved) { return false }
         let home = NSHomeDirectory()
         if path == home || path.hasPrefix(home + "/") { return false }
         if path.contains("/_CodeSignature") || path.contains("/SC_Info") { return false }
@@ -292,16 +368,35 @@ enum FileOwnership {
     /// Clear UF_IMMUTABLE/UF_APPEND and add the owner mode bits needed for the
     /// operation. Only works after the item belongs to the current user.
     private static func repair(_ path: String, wantWrite: Bool) -> String? {
-        guard var st = statPath(path), !isSymlink(st.st_mode) else { return nil }
-        guard st.st_uid == getuid() else { return nil }
+        guard let looked = statPath(path), !isSymlink(looked.st_mode) else { return nil }
+        guard looked.st_uid == getuid() else { return nil }
+        // Open the target without following symlinks and change flags/mode on
+        // the descriptor so a swapped path cannot redirect the repair.
+        var fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 && (looked.st_mode & 0o170000) != 0o040000 {
+            fd = open(path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC)
+        }
+        guard fd >= 0 else {
+            let code = errno
+            if code == EACCES || code == EPERM {
+                // Mode bits can block open() itself (for example 0o000); the
+                // owner can still repair flags/mode by path.
+                return repairByPath(path, looked, wantWrite: wantWrite)
+            }
+            return "could not open \(path) for permission repair: \(String(cString: strerror(code)))"
+        }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_uid == getuid(),
+              !isSymlink(st.st_mode) else { return nil }
         var failure: String?
         let clear = st.st_flags & userImmutableFlags
         if clear != 0 {
-            if chflags(path, st.st_flags & ~clear) != 0 {
+            if fchflags(fd, st.st_flags & ~clear) != 0 && errno != ENOTSUP {
                 let code = errno
                 failure = "could not clear flags on \(path): \(String(cString: strerror(code)))"
-            } else if let updated = statPath(path) {
-                st = updated
+            } else if fstat(fd, &st) != 0 {
+                return failure
             }
         }
         let dir = isDirectory(st.st_mode)
@@ -313,9 +408,32 @@ enum FileOwnership {
         }
         let current = st.st_mode & 0o7777
         if (current & wanted) != wanted {
-            if chmod(path, current | wanted) != 0 && failure == nil {
+            if fchmod(fd, current | wanted) != 0 && failure == nil {
                 let code = errno
                 failure = "could not fix permissions on \(path): \(String(cString: strerror(code)))"
+            }
+        }
+        return failure
+    }
+
+    private static func repairByPath(_ path: String, _ initial: stat,
+                                     wantWrite: Bool) -> String? {
+        var st = initial
+        var failure: String?
+        let clear = st.st_flags & userImmutableFlags
+        if clear != 0 {
+            if chflags(path, st.st_flags & ~clear) != 0 && errno != ENOTSUP {
+                failure = "could not clear flags on \(path): \(String(cString: strerror(errno)))"
+            } else if let updated = statPath(path) {
+                st = updated
+            }
+        }
+        let dir = isDirectory(st.st_mode)
+        let wanted: mode_t = wantWrite ? (dir ? 0o700 : 0o600) : (dir ? 0o500 : 0o400)
+        let current = st.st_mode & 0o7777
+        if (current & wanted) != wanted {
+            if chmod(path, current | wanted) != 0 && failure == nil {
+                failure = "could not fix permissions on \(path): \(String(cString: strerror(errno)))"
             }
         }
         return failure

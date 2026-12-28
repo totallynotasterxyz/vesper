@@ -15,6 +15,8 @@ struct ContentView: View {
     @EnvironmentObject private var systemTweaks: SystemTweaksStore
     @EnvironmentObject private var daemonManager: DaemonManagerStore
     @EnvironmentObject private var cacheCleaner: CacheCleanerStore
+    @EnvironmentObject private var deviceInfo: DeviceInfoStore
+    @EnvironmentObject private var backupBrowser: BackupBrowserStore
     @State private var showClearConfirm = false
     @State private var showMods = false
     @State private var showDeleteBackupsConfirm = false
@@ -106,6 +108,8 @@ struct ContentView: View {
                 .environmentObject(systemTweaks)
                 .environmentObject(daemonManager)
                 .environmentObject(cacheCleaner)
+                .environmentObject(deviceInfo)
+                .environmentObject(backupBrowser)
         }
     }
 

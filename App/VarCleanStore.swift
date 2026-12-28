@@ -31,11 +31,19 @@ enum VarCleanOps {
         let patterns: [String]
     }
 
-    static func loadRules() -> [Rule] {
-        guard let url = Bundle.main.url(forResource: rulesResource, withExtension: "json"),
-              let data = try? Data(contentsOf: url),
-              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return []
+    /// Load VarCleanRules.json. Returns an error string when the bundled
+    /// resource is missing or unreadable so the UI can say the scan did not
+    /// actually run instead of reporting a clean device.
+    static func loadRules() -> (rules: [Rule], error: String?) {
+        guard let url = Bundle.main.url(forResource: rulesResource, withExtension: "json") else {
+            return ([], "VarCleanRules.json is missing from the app bundle.")
+        }
+        guard let data = try? Data(contentsOf: url) else {
+            return ([], "VarCleanRules.json could not be read.")
+        }
+        guard let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              !raw.isEmpty else {
+            return ([], "VarCleanRules.json is not a valid rule set.")
         }
         var rules: [Rule] = []
         for base in raw.keys.sorted(by: { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }) {
@@ -48,14 +56,32 @@ enum VarCleanOps {
                     names.append(name)
                 } else if let dict = entry as? [String: Any],
                           let match = dict["match"] as? String,
-                          match == "regexp",
-                          let pattern = dict["name"] as? String {
-                    patterns.append(pattern)
+                          let name = dict["name"] as? String, !name.isEmpty {
+                    if match == "regexp" {
+                        if (try? NSRegularExpression(pattern: name)) != nil {
+                            patterns.append(name)
+                        }
+                    } else if match == "include" {
+                        // Exact-name rules (AutoTouch residue folders). These
+                        // are only ever listed, never pre-selected.
+                        names.append(name)
+                    }
                 }
             }
-            rules.append(Rule(basePath: base, names: names, patterns: patterns))
+            if !names.isEmpty || !patterns.isEmpty {
+                rules.append(Rule(basePath: base, names: names, patterns: patterns))
+            }
         }
-        return rules
+        if rules.isEmpty {
+            return ([], "VarCleanRules.json contained no usable rules.")
+        }
+        return (rules, nil)
+    }
+
+    enum DeleteOutcome {
+        case deleted
+        case missing
+        case failed(String)
     }
 
     static func probeExists(_ path: String) -> (exists: Bool, isDir: Bool, isSymlink: Bool) {
@@ -71,9 +97,15 @@ enum VarCleanOps {
         return (false, false, false)
     }
 
-    static func scan() -> [Group] {
-        guard vesper_has_sandbox_access() else { return [] }
-        let rules = loadRules()
+    static func scan() -> (groups: [Group], error: String?) {
+        let loaded = loadRules()
+        if let loadError = loaded.error {
+            return ([], loadError)
+        }
+        guard vesper_has_sandbox_access() else {
+            return ([], "Prepare access first; the scan did not run.")
+        }
+        let rules = loaded.rules
         var grouped: [String: [Entry]] = [:]
         var seen = Set<String>()
         var dirCache: [String: [String]] = [:]
@@ -115,13 +147,14 @@ enum VarCleanOps {
             }
         }
 
-        return grouped.keys.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        let groups = grouped.keys.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
             .map { key in
                 let items = (grouped[key] ?? []).sorted {
                     $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
                 }
                 return Group(path: key, items: items)
             }
+        return (groups, nil)
     }
 
     /// Delete one path, recursing into directories from the deepest child up
@@ -158,6 +191,13 @@ enum VarCleanOps {
         }
         return firstError
     }
+
+    static func remove(_ path: String) -> DeleteOutcome {
+        let probe = probeExists(path)
+        guard probe.exists else { return .missing }
+        if let error = delete(path) { return .failed(error) }
+        return probeExists(path).exists ? .failed("path still exists after delete") : .deleted
+    }
 }
 
 @MainActor
@@ -168,6 +208,8 @@ final class VarCleanStore: ObservableObject {
     @Published private(set) var isBusy = false
     @Published private(set) var banner: String?
     @Published private(set) var bannerIsError = false
+    @Published private(set) var scanError: String?
+    private var scanGeneration = 0
 
     var selectedCount: Int { selected.count }
 
@@ -175,15 +217,30 @@ final class VarCleanStore: ObservableObject {
         groups.reduce(0) { $0 + $1.items.count }
     }
 
+    var allSelected: Bool {
+        totalMatches > 0 && selected.count == totalMatches
+    }
+
     func refresh() {
         guard !isBusy else { return }
+        scanGeneration += 1
+        let generation = scanGeneration
         let canScan = vesper_has_sandbox_access()
+        if !canScan {
+            groups = []
+            selected.removeAll()
+            scanned = false
+            scanError = "Prepare access first; the scan did not run."
+            return
+        }
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = canScan ? VarCleanOps.scan() : []
+            let result = VarCleanOps.scan()
+            let groups = result.groups
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.groups = result
-                let live = Set(result.flatMap { $0.items.map(\.path) })
+                guard let self, self.scanGeneration == generation else { return }
+                self.groups = groups
+                self.scanError = result.error
+                let live = Set(groups.flatMap { $0.items.map(\.path) })
                 self.selected.formIntersection(live)
                 self.scanned = true
             }
@@ -195,7 +252,7 @@ final class VarCleanStore: ObservableObject {
     }
 
     func selectAll() {
-        if selected.count == groups.reduce(0, { $0 + $1.items.count }) {
+        if allSelected {
             selected.removeAll()
         } else {
             selected = Set(groups.flatMap { $0.items.map(\.path) })
@@ -209,26 +266,31 @@ final class VarCleanStore: ObservableObject {
         banner = nil
         DispatchQueue.global(qos: .userInitiated).async {
             var deleted = 0
+            var missing = 0
             var failures: [String] = []
             for path in paths {
-                if let err = VarCleanOps.delete(path) {
-                    failures.append(err)
-                } else {
-                    deleted += 1
+                switch VarCleanOps.remove(path) {
+                case .deleted: deleted += 1
+                case .missing: missing += 1
+                case .failed(let error): failures.append(error)
                 }
             }
-            let groups = VarCleanOps.scan()
+            let rescan = VarCleanOps.scan()
+            let groups = rescan.groups
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                self.scanGeneration += 1
                 self.isBusy = false
                 self.selected.removeAll()
                 self.groups = groups
+                self.scanError = rescan.error
                 self.scanned = true
+                let missingNote = missing > 0 ? ", \(missing) already gone" : ""
                 if failures.isEmpty {
-                    self.banner = "Deleted \(deleted) path(s)."
+                    self.banner = "Deleted \(deleted) path(s)\(missingNote)."
                     self.bannerIsError = false
                 } else {
-                    self.banner = "Deleted \(deleted), failed \(failures.count): \(failures.prefix(2).joined(separator: "; "))"
+                    self.banner = "Deleted \(deleted)\(missingNote), failed \(failures.count): \(failures.prefix(2).joined(separator: "; "))"
                     self.bannerIsError = true
                 }
             }
@@ -257,15 +319,18 @@ struct VarCleanView: View {
                     }
 
                     ModBanner(message: store.banner, isError: store.bannerIsError)
+                    if let scanError = store.scanError {
+                        ModBanner(message: scanError, isError: true)
+                    }
 
                     VStack(spacing: 9) {
-                        KeyRow(label: "MATCHES", value: store.scanned ? "\(store.groups.reduce(0) { $0 + $1.items.count }) path(s)" : "Scanning…")
+                        KeyRow(label: "MATCHES", value: !access.isReady ? "Locked" : (store.scanned ? "\(store.groups.reduce(0) { $0 + $1.items.count }) path(s)" : "Scanning…"))
                         KeyRow(label: "SELECTED", value: "\(store.selectedCount)",
                                tint: store.selectedCount > 0 ? VColor.danger : VColor.muted)
                     }
                     .panel(padding: 14)
 
-                    if store.groups.isEmpty && store.scanned && access.isReady {
+                    if store.groups.isEmpty && store.scanned && store.scanError == nil && access.isReady {
                         InsetNote(icon: "checkmark.seal", tint: VColor.signal,
                                   text: "No jailbreak residue matched the VarClean rules.")
                     }
@@ -323,7 +388,7 @@ struct VarCleanView: View {
                         Button {
                             store.selectAll()
                         } label: {
-                            SecondaryLabel(icon: "checklist", title: store.selectedCount == 0 ? "Select all" : "Clear all")
+                            SecondaryLabel(icon: "checklist", title: store.allSelected ? "Clear all" : "Select all")
                         }
                         .buttonStyle(PressStyle())
                         .disabled(!access.isReady || store.isBusy || store.groups.isEmpty)
@@ -354,10 +419,10 @@ struct VarCleanView: View {
         .toolbarBackground(VColor.ink, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
         .onAppear {
-            if access.isReady { store.refresh() }
+            store.refresh()
         }
         .onChange(of: access.isReady) { _, ready in
-            if ready { store.refresh() }
+            store.refresh()
         }
         .alert("Delete selected paths?", isPresented: $showDeleteConfirm) {
             Button("Cancel", role: .cancel) {}

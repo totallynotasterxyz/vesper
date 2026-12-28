@@ -30,18 +30,26 @@ enum PasscodeThemeOps {
         return nil
     }
 
+    private static let digitPatterns: [NSRegularExpression] = [
+        // keypad-3--dark@2x.png, keypad-3.png
+        try! NSRegularExpression(pattern: "^keypad-([0-9])(?:--|@|$)", options: [.caseInsensitive]),
+        // other-2-3--dark@2x.png
+        try! NSRegularExpression(pattern: "^other-[0-9]+-([0-9])(?:--|@|$)", options: [.caseInsensitive]),
+        // 3.png / 3@2x.png / 3@3x.png
+        try! NSRegularExpression(pattern: "^([0-9])(?:@[23]x)?$", options: [.caseInsensitive])
+    ]
+
+    /// Match only known keypad asset names so unrelated cache PNGs that merely
+    /// contain a digit somewhere in their name are never overwritten.
     static func digit(forFilename name: String) -> String? {
-        let last = (name as NSString).lastPathComponent.lowercased()
+        let last = (name as NSString).lastPathComponent
         let stem = (last as NSString).deletingPathExtension
-        if stem.count == 1, let c = stem.first, c >= "0" && c <= "9" {
-            return String(c)
-        }
-        for d in digits where last.contains("other-2-\(d)--dark") {
-            return d
-        }
-        for d in digits {
-            for pattern in ["-\(d)-", "-\(d)@", "_\(d)_", "_\(d)@"] {
-                if last.contains(pattern) { return d }
+        let range = NSRange(stem.startIndex..., in: stem)
+        for regex in digitPatterns {
+            if let match = regex.firstMatch(in: stem, options: [], range: range),
+               match.numberOfRanges >= 2,
+               let r = Range(match.range(at: 1), in: stem) {
+                return String(stem[r])
             }
         }
         return nil
@@ -67,16 +75,20 @@ enum PasscodeThemeOps {
         return dict
     }
 
-    static func saveMap(_ map: [String: String]) {
-        guard let dirError = FileTools.ensureDirectory(backupDirectory()) else {
-            guard let data = try? PropertyListSerialization.data(
-                fromPropertyList: map, format: .binary, options: 0
-            ) else { return }
-            _ = FileTools.overwriteInPlace(path: mapURL().path, data: data,
-                                           createIfMissing: true, mode: 0o600)
-            return
+    static func saveMap(_ map: [String: String]) -> String? {
+        if let error = FileTools.ensureDirectory(backupDirectory()) { return error }
+        guard let data = try? PropertyListSerialization.data(
+            fromPropertyList: map, format: .binary, options: 0
+        ) else { return "Could not encode the backup map." }
+        let url = mapURL()
+        if let error = FileTools.overwriteInPlace(path: url.path, data: data,
+                                                  createIfMissing: true, mode: 0o600) {
+            return error
         }
-        _ = dirError
+        guard FileTools.readData(url.path) == data else {
+            return "The backup map did not verify after writing."
+        }
+        return nil
     }
 
     static func backupFileName(for target: String) -> String {
@@ -84,16 +96,26 @@ enum PasscodeThemeOps {
     }
 
     static func backupIfNeeded(target: String, map: inout [String: String]) -> Bool {
-        guard FileTools.ensureDirectory(backupDirectory()) == nil else { return false }
+        if let error = FileTools.ensureDirectory(backupDirectory()) { _ = error; return false }
+        let fm = FileManager.default
+        // A missing target is nothing to back up; do not record a dangling map
+        // entry that would make Restore fail forever.
+        guard fm.fileExists(atPath: target) else { return true }
         let file = backupFileName(for: target)
         let url = backupDirectory().appendingPathComponent(file)
+        let hadEntry = map[file]
+        if !fm.fileExists(atPath: url.path) {
+            guard let data = FileTools.readData(target) else { return false }
+            if FileTools.overwriteInPlace(path: url.path, data: data,
+                                          createIfMissing: true, mode: 0o600) != nil {
+                return false
+            }
+            guard FileTools.readData(url.path) == data else { return false }
+        }
+        if hadEntry == target { return true }
         map[file] = target
-        if FileManager.default.fileExists(atPath: url.path) { return true }
-        guard FileManager.default.fileExists(atPath: target) else { return true }
-        guard let data = FileTools.readData(target) else { return false }
-        if let error = FileTools.overwriteInPlace(path: url.path, data: data,
-                                                  createIfMissing: true, mode: 0o600) {
-            _ = error
+        if saveMap(map) != nil {
+            if let hadEntry { map[file] = hadEntry } else { map.removeValue(forKey: file) }
             return false
         }
         return true
@@ -120,7 +142,9 @@ enum PasscodeThemeOps {
         let targetSize = CGSize(width: max(1, (image.size.width * scale).rounded()),
                                 height: targetHeight)
         let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
+        // Keep the screen scale (2x/3x) so @2x/@3x keypad assets keep their
+        // pixel density; only the point height is fixed at 202.
+        format.scale = UIScreen.main.scale
         format.opaque = false
         let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
         let resized = renderer.image { _ in
@@ -295,7 +319,9 @@ extension PasscodeThemeOps {
                 }
             }
         }
-        saveMap(map)
+        if let mapError = saveMap(map), failed == 0 {
+            return (false, "Applied \(applied) PNG(s), but the backup map could not be saved: \(mapError). Restore needs that map; check Documents/ModBackups/PasscodeTheme.")
+        }
         if failed == 0 {
             return (true, "Applied \(applied) PNG(s). Respring to reload the keypad; originals are backed up in Documents/ModBackups/PasscodeTheme.")
         }
@@ -345,6 +371,7 @@ struct PasscodeThemeView: View {
     @State private var showPhotoPicker = false
     @State private var photoItem: PhotosPickerItem?
     @State private var showFolderImporter = false
+    @State private var showRestoreConfirm = false
 
     private let layout: [String?] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", nil, "0", nil]
 
@@ -477,7 +504,7 @@ struct PasscodeThemeView: View {
                     }
 
                     Button {
-                        store.restore()
+                        showRestoreConfirm = true
                     } label: {
                         SecondaryLabel(icon: "arrow.uturn.backward", title: "Restore original keypad")
                     }
@@ -487,7 +514,7 @@ struct PasscodeThemeView: View {
                     .opacity(!canEdit || store.status.backupFiles == 0 ? 0.38 : 1)
 
                     VStack(alignment: .leading, spacing: 5) {
-                        ModHeaderText(text: "Tap any digit tile to choose a photo. Matching uses TelephonyUI PNG names (other-2-N--dark, -N-, _N_, _N@); all matching PNGs for that digit are replaced.")
+                        ModHeaderText(text: "Tap any digit tile to choose a photo. Matching is anchored to TelephonyUI keypad names (keypad-N…, other-2-N--dark…, or N.png); all matching PNGs for that digit are replaced.")
                         Text("/var/mobile/Library/Caches/TelephonyUI-8…15")
                             .font(.vsMono(9.5))
                             .foregroundStyle(VColor.muted.opacity(0.75))
@@ -510,6 +537,12 @@ struct PasscodeThemeView: View {
         }
         .onChange(of: access.isReady) { _, ready in
             if ready { store.refresh() }
+        }
+        .alert("Restore original keypad?", isPresented: $showRestoreConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button("Restore", role: .destructive) { store.restore() }
+        } message: {
+            Text("Writes every backed-up original PNG back into the TelephonyUI cache, replacing any themed digits. Respring to reload the stock keypad.")
         }
         .onChange(of: photoItem) { _, item in
             guard let item, let digit = pickerDigit else { return }

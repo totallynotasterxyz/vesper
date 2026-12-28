@@ -29,6 +29,19 @@ enum LaunchdOps {
         "com.apple.UsageTrackingAgent"
     ]
 
+    /// Optional labels lara's Screen Time enable path also removes so a
+    /// previously disabled family/Home daemon does not stay stuck off.
+    static let screenTimeOptionalLabels = [
+        "com.apple.homed",
+        "com.apple.familycircled"
+    ]
+
+    static let otaPrefsPaths = [
+        "/var/mobile/Library/Preferences/com.apple.softwareupdateservicesd.plist",
+        "/var/mobile/Library/Preferences/com.apple.MobileSoftwareUpdate.plist"
+    ]
+    static let otaNotifyName = "SUPreferencesChangedNotification"
+
     static func backupURL() -> URL {
         FileTools.backupFolder(for: "Launchd").appendingPathComponent("disabled.plist")
     }
@@ -78,7 +91,13 @@ enum LaunchdOps {
         guard read.ok else {
             return (false, "disabled.plist could not be parsed; nothing was changed.")
         }
-        guard !read.exists || !(read.data?.isEmpty ?? false) else {
+        // Never create launchd's disabled.plist from scratch: it is a
+        // root-owned system file and a new mobile-owned copy in that directory
+        // is not equivalent. It exists on every booted device.
+        guard read.exists else {
+            return (false, "disabled.plist does not exist at \(disabledPath). Boot the device once, then retry.")
+        }
+        guard !(read.data?.isEmpty ?? false) else {
             return (false, "disabled.plist is 0 bytes; refusing to overwrite it.")
         }
         let dict = read.dict
@@ -123,34 +142,87 @@ enum LaunchdOps {
                     return (false, "disabled.plist backup did not verify; nothing was changed.")
                 }
             } else {
-                _ = FileTools.overwriteInPlace(
-                    path: backupFile.deletingLastPathComponent().appendingPathComponent("disabled.plist.missing").path,
-                    data: Data("created by Vesper".utf8), createIfMissing: true, mode: 0o600
-                )
+                let marker = backupFile.deletingLastPathComponent().appendingPathComponent("disabled.plist.missing")
+                let markerData = Data("created by Vesper".utf8)
+                if let error = FileTools.overwriteInPlace(path: marker.path, data: markerData,
+                                                          createIfMissing: true, mode: 0o600) {
+                    return (false, "Could not record the missing-file state (\(error)); nothing was changed.")
+                }
+                guard FileTools.readData(marker.path) == markerData else {
+                    return (false, "Could not verify the missing-file record; nothing was changed.")
+                }
             }
+        }
+
+        func rollback() -> Bool {
+            if let original = read.data {
+                return FileTools.overwriteInPlace(path: disabledPath, data: original) == nil
+            }
+            _ = FileTools.removeItem(atPath: disabledPath)
+            return !fm.fileExists(atPath: disabledPath)
         }
 
         if let error = FileTools.overwriteInPlace(path: disabledPath, data: newData,
                                                   createIfMissing: true, mode: 0o644) {
-            let restored = read.data.map {
-                FileTools.overwriteInPlace(path: disabledPath, data: $0) == nil
-            } ?? false
+            let restored = rollback()
             return (false, "Write failed: \(error).\(restored ? " Original restored." : " Restore disabled.plist from the backup.")")
         }
         guard FileTools.readData(disabledPath) == newData else {
-            let restored = read.data.map {
-                FileTools.overwriteInPlace(path: disabledPath, data: $0) == nil
-            } ?? false
+            let restored = rollback()
             return (false, "Read-back did not verify.\(restored ? " Original restored." : " Restore disabled.plist from the backup.")")
         }
+        VesperNotify.flushCfprefsd()
         return (true, "Updated \(changed) launchd label(s). Reboot the device to apply.")
+    }
+
+    /// lara's OTA cleanup: mark customer builds as queried so the update pane
+    /// stops re-enabling checks after the update daemons are turned back on.
+    static func applyOTACleanup() -> String? {
+        let fm = FileManager.default
+        for path in otaPrefsPaths {
+            var dict = NSMutableDictionary()
+            if fm.fileExists(atPath: path) {
+                guard let parsed = FileTools.readMutablePlist(path) else {
+                    return "Could not read \(path); its OTA cleanup key was not set."
+                }
+                dict = parsed.dict
+            }
+            dict["SUQueryCustomerBuilds"] = true
+            guard PropertyListSerialization.propertyList(dict, isValidFor: .xml),
+                  let data = try? PropertyListSerialization.data(
+                    fromPropertyList: dict, format: .xml, options: 0
+                  ) else {
+                return "Could not encode \(path)."
+            }
+            if let error = FileTools.overwriteInPlace(path: path, data: data,
+                                                      createIfMissing: true, mode: 0o644) {
+                return "Could not write \(path): \(error)"
+            }
+            guard let check = FileTools.readMutablePlist(path),
+                  (check.dict["SUQueryCustomerBuilds"] as? NSNumber)?.boolValue == true else {
+                return "Read-back did not verify \(path)."
+            }
+            try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path)
+        }
+        VesperNotify.flushCfprefsd()
+        VesperNotify.post(otaNotifyName)
+        return nil
     }
 
     static func setOTA(disabled: Bool) -> (ok: Bool, message: String) {
         let result = applyLabels(otaLabels, disabled: disabled)
         guard result.ok else { return result }
         let prefix = disabled ? "OTA update daemons disabled." : "OTA update daemons enabled."
-        return (true, result.message.contains("already") ? result.message : prefix + " " + result.message)
+        var note = ""
+        if !disabled {
+            if let cleanupError = applyOTACleanup() {
+                note = " OTA cleanup warning: \(cleanupError)"
+            } else {
+                note = " SUQueryCustomerBuilds set in both update preference plists."
+            }
+        }
+        let body = result.message.contains("already") ? result.message : prefix + " " + result.message
+        return (true, body + note)
     }
 
     static func setScreenTime(disabled: Bool) -> (ok: Bool, message: String) {
@@ -158,8 +230,9 @@ enum LaunchdOps {
 
         if disabled {
             if fm.fileExists(atPath: screenTimePrefsPath) && !fm.fileExists(atPath: screenTimeBackupPath) {
-                guard let prefs = FileTools.readData(screenTimePrefsPath) else {
-                    return (false, "ScreenTimeAgent.plist could not be read; nothing was changed.")
+                guard let prefs = FileTools.readData(screenTimePrefsPath), !prefs.isEmpty,
+                      (try? PropertyListSerialization.propertyList(from: prefs, options: [], format: nil)) is NSDictionary else {
+                    return (false, "ScreenTimeAgent.plist is empty or unreadable; nothing was changed.")
                 }
                 if let error = FileTools.overwriteInPlace(
                     path: screenTimeBackupPath, data: prefs, createIfMissing: true, mode: 0o600
@@ -170,7 +243,7 @@ enum LaunchdOps {
                     return (false, "ScreenTimeAgent.plist backup did not verify; nothing was changed.")
                 }
             }
-            let labels = applyLabels(screenTimeLabels, disabled: true)
+            let labels = applyLabels(screenTimeLabels + screenTimeOptionalLabels, disabled: true)
             guard labels.ok else { return labels }
             var removedNote = ""
             if fm.fileExists(atPath: screenTimePrefsPath) {
@@ -180,27 +253,30 @@ enum LaunchdOps {
                     removedNote = " ScreenTimeAgent.plist removed (backup kept at .bak)."
                 }
             }
+            VesperNotify.flushCfprefsd()
             return (true, "Screen Time disabled." + removedNote + " " + labels.message)
         } else {
             var restoredNote = ""
             if fm.fileExists(atPath: screenTimeBackupPath) {
-                guard let prefs = FileTools.readData(screenTimeBackupPath) else {
-                    return (false, "The ScreenTimeAgent.plist backup could not be read; nothing was changed.")
+                guard let prefs = FileTools.readData(screenTimeBackupPath), !prefs.isEmpty,
+                      (try? PropertyListSerialization.propertyList(from: prefs, options: [], format: nil)) is NSDictionary else {
+                    return (false, "The ScreenTimeAgent.plist backup is empty or invalid; nothing was changed.")
                 }
                 if let error = FileTools.overwriteInPlace(path: screenTimePrefsPath, data: prefs,
                                                           createIfMissing: true, mode: 0o644) {
                     return (false, "Could not restore ScreenTimeAgent.plist: \(error)")
                 }
                 guard FileTools.readData(screenTimePrefsPath) == prefs else {
-                    return (false, "ScreenTimeAgent.plist restore did not verify.")
+                    return (false, "ScreenTimeAgent.plist restore did not verify. Backup kept at .bak.")
                 }
                 try? fm.removeItem(atPath: screenTimeBackupPath)
                 restoredNote = " ScreenTimeAgent.plist restored from .bak."
             }
-            let labels = applyLabels(screenTimeLabels, disabled: false)
+            let labels = applyLabels(screenTimeLabels + screenTimeOptionalLabels, disabled: false)
             guard labels.ok else {
                 return (false, restoredNote + " " + labels.message)
             }
+            VesperNotify.flushCfprefsd()
             return (true, "Screen Time enabled." + restoredNote + " " + labels.message)
         }
     }
@@ -209,6 +285,33 @@ enum LaunchdOps {
         let fm = FileManager.default
         let backup = backupURL()
         let marker = backup.deletingLastPathComponent().appendingPathComponent("disabled.plist.missing")
+        var backupData: Data?
+        if fm.fileExists(atPath: backup.path) {
+            if let data = FileTools.readData(backup.path), !data.isEmpty,
+               (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) is NSDictionary {
+                backupData = data
+            } else {
+                return (false, "The disabled.plist backup is empty or not a valid plist; nothing was changed.")
+            }
+        }
+        if let data = backupData {
+            let previous = fm.fileExists(atPath: disabledPath) ? FileTools.readData(disabledPath) : nil
+            if let error = FileTools.overwriteInPlace(path: disabledPath, data: data,
+                                                      createIfMissing: true, mode: 0o644) {
+                return (false, "Restore failed: \(error)")
+            }
+            guard FileTools.readData(disabledPath) == data else {
+                if let previous {
+                    _ = FileTools.overwriteInPlace(path: disabledPath, data: previous)
+                } else {
+                    _ = FileTools.removeItem(atPath: disabledPath)
+                }
+                return (false, "Restore read-back did not verify; previous file put back.")
+            }
+            _ = FileTools.removeItem(atPath: marker.path)
+            VesperNotify.flushCfprefsd()
+            return (true, "Restored the original disabled.plist. Reboot to apply.")
+        }
         if fm.fileExists(atPath: marker.path) {
             if fm.fileExists(atPath: disabledPath) {
                 if let error = FileTools.removeItem(atPath: disabledPath) {
@@ -217,21 +320,11 @@ enum LaunchdOps {
                 if fm.fileExists(atPath: disabledPath) {
                     return (false, "Could not remove the created disabled.plist: it still exists.")
                 }
-                return (true, "Removed disabled.plist because it did not exist before Vesper created it.")
             }
-            return (true, "disabled.plist is already absent.")
+            _ = FileTools.removeItem(atPath: marker.path)
+            return (true, "Removed disabled.plist because it did not exist before Vesper created it.")
         }
-        guard let data = FileTools.readData(backup.path) else {
-            return (false, "There is no disabled.plist backup yet.")
-        }
-        if let error = FileTools.overwriteInPlace(path: disabledPath, data: data,
-                                                  createIfMissing: true, mode: 0o644) {
-            return (false, "Restore failed: \(error)")
-        }
-        guard FileTools.readData(disabledPath) == data else {
-            return (false, "Restore read-back did not verify.")
-        }
-        return (true, "Restored the original disabled.plist. Reboot to apply.")
+        return (false, "There is no disabled.plist backup yet.")
     }
 }
 

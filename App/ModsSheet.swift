@@ -14,6 +14,8 @@ struct ModsSheet: View {
     @EnvironmentObject private var systemTweaks: SystemTweaksStore
     @EnvironmentObject private var daemonManager: DaemonManagerStore
     @EnvironmentObject private var cacheCleaner: CacheCleanerStore
+    @EnvironmentObject private var deviceInfo: DeviceInfoStore
+    @EnvironmentObject private var backupBrowser: BackupBrowserStore
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -77,6 +79,17 @@ struct ModsSheet: View {
                         }
 
                         section("Device") {
+                            NavigationLink {
+                                DeviceInfoView()
+                            } label: {
+                                ModRow(icon: "iphone.gen3",
+                                       title: "Device Info",
+                                       detail: "Read-only snapshot of hardware, storage, battery, thermal state and Terminus diagnostics. Never edits system files.",
+                                       badge: "Read-only", badgeTint: VColor.info,
+                                       locked: false)
+                            }
+                            .buttonStyle(.plain)
+
                             NavigationLink {
                                 PrefsFileView(fileID: PrefFiles.mobileGestalt.id)
                             } label: {
@@ -168,6 +181,17 @@ struct ModsSheet: View {
                                        locked: !access.isReady)
                             }
                             .buttonStyle(.plain)
+
+                            NavigationLink {
+                                BackupBrowserView()
+                            } label: {
+                                ModRow(icon: "archivebox",
+                                       title: "Backup Browser",
+                                       detail: "Browse and delete saved originals in Documents/ModBackups with sizes and dates. Live files are never touched.",
+                                       badge: backupBadgeText, badgeTint: backupBadgeTint,
+                                       locked: false)
+                            }
+                            .buttonStyle(.plain)
                         }
 
                         Text("New to Vesper? The Mods list mirrors lara-f2's file-based tweaks: Liquid Glass, MobileGestalt, hidden icons, OTA, Screen Time, 3-app bypass, unblacklist, Passcode Theme, Card Overwrite, Supervision, Watch Pairing, Lock Screen Duration, Daemon Manager, Cache Cleaner and VarClean — plus Mis.db triggers for iOS 27.")
@@ -207,6 +231,7 @@ struct ModsSheet: View {
             if access.isReady { daemonManager.refresh() }
             cacheCleaner.refresh()
             varClean.refresh()
+            backupBrowser.refresh()
         }
         .onChange(of: access.isReady) { _, _ in
             misdb.refresh()
@@ -219,6 +244,7 @@ struct ModsSheet: View {
             if access.isReady { daemonManager.refresh() }
             cacheCleaner.refresh()
             varClean.refresh()
+            backupBrowser.refresh()
         }
     }
 
@@ -291,6 +317,15 @@ struct ModsSheet: View {
         if !varClean.scanned { return "…" }
         let total = varClean.totalMatches
         return total > 0 ? "\(total) found" : "Clean"
+    }
+
+    private var backupBadgeText: String {
+        if backupBrowser.groups.isEmpty { return "Empty" }
+        return "\(backupBrowser.groups.count) group(s)"
+    }
+
+    private var backupBadgeTint: Color {
+        backupBrowser.groups.isEmpty ? VColor.muted : VColor.info
     }
 
     private var varCleanBadgeTint: Color {

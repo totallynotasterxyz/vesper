@@ -41,11 +41,12 @@ FOUNDATION_EXPORT BOOL krw_path_window_is_open(NSString *directory);
 /// name pointer of `standIn`'s vnode (open_ = YES) or puts the original back
 /// (open_ = NO). Caller must have an initialized Terminus session. `willOpen`
 /// runs before the first write so the caller can persist the original raw
-/// pointer for crash recovery. Both directory vnodes stay pinned for the life
-/// of the process. Returns 1 on success, -1 on failure (see `failure`).
+/// pointer for crash recovery; returning NO from it aborts the open without
+/// touching the vnode. Both directory vnodes stay pinned for the life of the
+/// process. Returns 1 on success, -1 on failure (see `failure`).
 FOUNDATION_EXPORT int krw_path_window(NSString *directory, NSString *standIn,
                                       BOOL open_, uint64_t savedOriginal,
-                                      void (^_Nullable willOpen)(uint64_t original),
+                                      BOOL (^_Nullable willOpen)(uint64_t original),
                                       krw_log_block_t _Nullable logger,
                                       NSString *_Nullable *_Nullable failure);
 

@@ -473,6 +473,8 @@ final class PrefsStore: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 for (id, item) in loaded {
+                    // Never overwrite a screen that is mid-apply/restore.
+                    if self.states[id]?.isBusy == true { continue }
                     self.states[id] = item.0
                     if let container = item.1 {
                         self.containers[id] = container
@@ -492,6 +494,7 @@ final class PrefsStore: ObservableObject {
             let result = PrefsStore.loadOne(def)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                if self.states[fileID]?.isBusy == true { return }
                 var state = result.state
                 // Keep a completion banner visible while reloading the same screen.
                 if state.message == nil {
@@ -532,44 +535,17 @@ final class PrefsStore: ObservableObject {
     func apply(fileID: String) {
         guard let def = PrefFiles.byID[fileID],
               var state = states[fileID],
-              state.loaded, !state.isBusy, state.dirty,
-              let container = containers[fileID] else { return }
-
-        guard let working = PrefsOps.deepMutableCopy(container) as? NSMutableDictionary else {
-            state.message = "Could not copy the plist in memory."
-            state.messageIsError = true
-            states[fileID] = state
-            return
-        }
-        guard let root = PrefsOps.root(from: working, rootKey: def.rootKey) else {
-            state.message = "The \(def.rootKey ?? "root") dictionary is missing; refusing to edit."
+              state.loaded, !state.isBusy else { return }
+        guard state.dirty else { return }
+        guard containers[fileID] != nil else {
+            state.message = state.loadError ?? "Reload this file before editing."
             state.messageIsError = true
             states[fileID] = state
             return
         }
 
-        for toggle in def.allToggles where state.changed.contains(toggle.id) {
-            PrefsOps.apply(toggle, on: state.values[toggle.id] ?? false, to: root)
-        }
-
-        if def.rootKey != nil && root.count == 0 {
-            state.message = "Refusing to write an empty \(def.rootKey ?? "root") dictionary."
-            state.messageIsError = true
-            states[fileID] = state
-            return
-        }
-
-        let newData: Data
-        switch FileTools.serializeBinaryPlist(working) {
-        case .success(let data):
-            newData = data
-        case .failure(let error):
-            state.message = error
-            state.messageIsError = true
-            states[fileID] = state
-            return
-        }
-
+        let changedIDs = state.changed
+        let desired = state.values
         state.isBusy = true
         state.message = nil
         states[fileID] = state
@@ -577,20 +553,55 @@ final class PrefsStore: ObservableObject {
         let target = def.path
         DispatchQueue.global(qos: .userInitiated).async {
             let fm = FileManager.default
-            let liveData = fm.fileExists(atPath: target) ? FileTools.readData(target) : nil
-            if fm.fileExists(atPath: target) && (liveData?.isEmpty ?? true) {
+            func fail(_ message: String) {
                 DispatchQueue.main.async { [weak self] in
                     self?.finishApply(fileID: fileID, def: def, working: nil,
-                                      ok: false, message: "\(target) is 0 bytes; refusing to overwrite it.")
+                                      ok: false, message: message)
                 }
+            }
+
+            let existing = fm.fileExists(atPath: target)
+            let liveData = existing ? FileTools.readData(target) : nil
+            if existing && (liveData?.isEmpty ?? true) {
+                fail("\(target) is 0 bytes or unreadable; refusing to overwrite it.")
+                return
+            }
+
+            // Re-read the target and apply only the toggles changed on screen
+            // so concurrent cfprefsd or other-app writes are preserved.
+            let working: NSMutableDictionary
+            if existing {
+                guard let parsed = FileTools.readMutablePlist(target) else {
+                    fail("Could not re-read \(target); reload and try again.")
+                    return
+                }
+                working = parsed.dict
+            } else {
+                working = NSMutableDictionary()
+            }
+            guard let root = PrefsOps.root(from: working, rootKey: def.rootKey) else {
+                fail("The \(def.rootKey ?? "root") dictionary is missing; refusing to edit.")
+                return
+            }
+            for toggle in def.allToggles where changedIDs.contains(toggle.id) {
+                PrefsOps.apply(toggle, on: desired[toggle.id] ?? false, to: root)
+            }
+            if def.rootKey != nil && root.count == 0 {
+                fail("Refusing to write an empty \(def.rootKey ?? "root") dictionary.")
+                return
+            }
+
+            let newData: Data
+            switch FileTools.serializeBinaryPlist(working) {
+            case .success(let data):
+                newData = data
+            case .failure(let error):
+                fail(error)
                 return
             }
 
             if let error = FileTools.ensureDirectory(PrefsStore.backupDirectory()) {
-                DispatchQueue.main.async { [weak self] in
-                    self?.finishApply(fileID: fileID, def: def, working: nil,
-                                      ok: false, message: "Could not create the backup folder: \(error)")
-                }
+                fail("Could not create the backup folder: \(error)")
                 return
             }
 
@@ -604,15 +615,20 @@ final class PrefsStore: ObservableObject {
                     if error != nil || FileTools.readData(backupURL.path) != liveData {
                         try? fm.removeItem(atPath: backupURL.path)
                         let reason = error ?? "read-back mismatch"
-                        DispatchQueue.main.async { [weak self] in
-                            self?.finishApply(fileID: fileID, def: def, working: nil,
-                                              ok: false, message: "Could not save the original plist (\(reason)); nothing was changed.")
-                        }
+                        fail("Could not save the original plist (\(reason)); nothing was changed.")
                         return
                     }
                 } else {
-                    _ = FileTools.overwriteInPlace(path: markerURL.path, data: Data("created by Vesper".utf8),
-                                                   createIfMissing: true, mode: 0o600)
+                    let markerData = Data("created by Vesper".utf8)
+                    if let error = FileTools.overwriteInPlace(path: markerURL.path, data: markerData,
+                                                              createIfMissing: true, mode: 0o600) {
+                        fail("Could not record that \(target) was missing (\(error)); nothing was changed.")
+                        return
+                    }
+                    guard FileTools.readData(markerURL.path) == markerData else {
+                        fail("Could not verify the missing-file record; nothing was changed.")
+                        return
+                    }
                 }
             }
 
@@ -620,22 +636,17 @@ final class PrefsStore: ObservableObject {
                                                       createIfMissing: true, mode: 0o644) {
                 let rolledBack = PrefsStore.rollback(target: target, original: liveData)
                 let note = rolledBack ? " Original restored." : ""
-                DispatchQueue.main.async { [weak self] in
-                    self?.finishApply(fileID: fileID, def: def, working: nil,
-                                      ok: false, message: "Write failed: \(error).\(note)")
-                }
+                fail("Write failed: \(error).\(note)")
                 return
             }
 
             guard FileTools.readData(target) == newData else {
                 let rolledBack = PrefsStore.rollback(target: target, original: liveData)
                 let note = rolledBack ? " Original restored." : " RESTORE FROM BACKUP."
-                DispatchQueue.main.async { [weak self] in
-                    self?.finishApply(fileID: fileID, def: def, working: nil,
-                                      ok: false, message: "Read-back did not match.\(note)")
-                }
+                fail("Read-back did not match.\(note)")
                 return
             }
+            VesperNotify.flushCfprefsd()
 
             DispatchQueue.main.async { [weak self] in
                 self?.finishApply(fileID: fileID, def: def, working: working,
@@ -685,7 +696,34 @@ final class PrefsStore: ObservableObject {
             var ok = false
             var message = ""
 
-            if fm.fileExists(atPath: markerURL.path) {
+            // Prefer a valid original backup over the missing-file marker; only
+            // treat the file as originally-missing when no usable backup exists.
+            var backupData: Data?
+            if fm.fileExists(atPath: backupURL.path) {
+                if let data = FileTools.readData(backupURL.path), !data.isEmpty,
+                   (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) is NSDictionary {
+                    backupData = data
+                } else {
+                    message = "The saved backup is empty or not a valid plist; nothing was changed."
+                }
+            }
+            let hasMarker = fm.fileExists(atPath: markerURL.path)
+            if message.isEmpty, let backupData {
+                let previous = fm.fileExists(atPath: target) ? FileTools.readData(target) : nil
+                if let error = FileTools.overwriteInPlace(path: target, data: backupData,
+                                                          createIfMissing: true, mode: 0o644) {
+                    message = "Restore failed: \(error)"
+                } else if FileTools.readData(target) != backupData {
+                    let rolledBack = PrefsStore.rollback(target: target, original: previous)
+                    message = rolledBack ? "Restore read-back did not verify; previous file put back."
+                        : "Restore read-back did not verify and rollback failed."
+                } else {
+                    ok = true
+                    message = "Restored the original \(target) from Vesper's backup."
+                    _ = FileTools.removeItem(atPath: markerURL.path)
+                    VesperNotify.flushCfprefsd()
+                }
+            } else if message.isEmpty, hasMarker {
                 if fm.fileExists(atPath: target) {
                     if let error = FileTools.removeItem(atPath: target) {
                         message = "Could not remove the created file: \(error)"
@@ -694,26 +732,15 @@ final class PrefsStore: ObservableObject {
                     } else {
                         ok = true
                         message = "Removed \(target) because it did not exist before Vesper created it."
+                        _ = FileTools.removeItem(atPath: markerURL.path)
+                        VesperNotify.flushCfprefsd()
                     }
                 } else {
                     ok = true
                     message = "The file is already absent (it did not exist before Vesper)."
+                    _ = FileTools.removeItem(atPath: markerURL.path)
                 }
-            } else if fm.fileExists(atPath: backupURL.path) {
-                if let backupData = FileTools.readData(backupURL.path) {
-                    if let error = FileTools.overwriteInPlace(path: target, data: backupData,
-                                                              createIfMissing: true, mode: 0o644) {
-                        message = "Restore failed: \(error)"
-                    } else if FileTools.readData(target) != backupData {
-                        message = "Restore read-back did not verify."
-                    } else {
-                        ok = true
-                        message = "Restored the original \(target) from Vesper's backup."
-                    }
-                } else {
-                    message = "The backup file could not be read."
-                }
-            } else {
+            } else if message.isEmpty {
                 message = "There is no original backup for this file yet."
             }
 

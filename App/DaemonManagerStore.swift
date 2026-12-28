@@ -111,9 +111,11 @@ final class DaemonManagerStore: ObservableObject {
             }
             disabledLabels = set
         }
-        backupExists = FileManager.default.fileExists(
-            atPath: LaunchdOps.backupURL().path
-        )
+        let backup = LaunchdOps.backupURL()
+        let marker = backup.deletingLastPathComponent()
+            .appendingPathComponent("disabled.plist.missing")
+        backupExists = FileManager.default.fileExists(atPath: backup.path)
+            || FileManager.default.fileExists(atPath: marker.path)
     }
 
     func isDisabled(_ label: String) -> Bool {
@@ -290,13 +292,16 @@ struct DaemonManagerView: View {
                             .font(.system(size: 12, weight: .semibold, design: .rounded))
                             .foregroundStyle(disabled ? VColor.ink : VColor.text)
                             .padding(.horizontal, 12)
-                            .frame(height: 34)
+                            .frame(height: 36)
                             .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .fill(disabled ? VColor.copper : VColor.raised))
                             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .strokeBorder(VColor.stroke, lineWidth: 1))
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(disabled ? "Enable \(group.title)" : "Disable \(group.title)")
                 }
             }
             ModHeaderText(text: group.summary)

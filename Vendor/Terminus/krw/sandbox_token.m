@@ -774,7 +774,7 @@ BOOL krw_path_window_is_open(NSString *directory) {
 
 int krw_path_window(NSString *directory, NSString *standIn, BOOL open_,
                     uint64_t savedOriginal,
-                    void (^willOpen)(uint64_t original),
+                    BOOL (^willOpen)(uint64_t original),
                     krw_log_block_t logger, NSString **failure) {
     SandboxWalk state = {.logger = logger};
     SandboxWalk *walk = &state;
@@ -866,7 +866,11 @@ int krw_path_window(NSString *directory, NSString *standIn, BOOL open_,
                 directory, gPWSlot, gPWOriginal, gPWReplacement);
         }
         const uint64_t value = open_ ? gPWReplacement : gPWOriginal;
-        if (open_ && willOpen) willOpen(gPWOriginal);
+        if (open_ && willOpen && !willOpen(gPWOriginal)) {
+            // Crash recovery could not be persisted; never swap the name.
+            Fail(walk, @"window: crash-recovery record was not saved; refusing to open");
+            break;
+        }
         BOOL written = NO;
         for (int attempt = 0; attempt < 3 && !written; ++attempt) {
             uint64_t current = 0;

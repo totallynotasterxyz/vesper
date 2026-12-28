@@ -14,6 +14,8 @@ struct VesperApp: App {
     @StateObject private var systemTweaks = SystemTweaksStore()
     @StateObject private var daemonManager = DaemonManagerStore()
     @StateObject private var cacheCleaner = CacheCleanerStore()
+    @StateObject private var deviceInfo = DeviceInfoStore()
+    @StateObject private var backupBrowser = BackupBrowserStore()
 
     var body: some Scene {
         WindowGroup {
@@ -30,6 +32,8 @@ struct VesperApp: App {
                 .environmentObject(systemTweaks)
                 .environmentObject(daemonManager)
                 .environmentObject(cacheCleaner)
+                .environmentObject(deviceInfo)
+                .environmentObject(backupBrowser)
         }
     }
 }

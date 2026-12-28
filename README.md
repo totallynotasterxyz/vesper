@@ -19,7 +19,9 @@ A compact iOS 27 customization toolbox built on **Terminus** (ANE kernel R/W): r
   - **System Tweaks** — file/plist-only ports of lara-f2's Cyanide system tools: Supervision (`CloudConfigurationDetails.plist`, refusing to overwrite another organization), Watch Pairing Override (four compatibility keys in `com.apple.NanoRegistry.plist` plus compatibility-index seeding and notification post), Call Recording Sound (silent payloads for the two disclosure files), Lock Screen Duration (`SBMinimumLockscreenIdleTime`) and Show Hidden Icons (`SBIconVisibility` plus optional `applicationState.db` rebuild after backup). All edits are backed up under `Documents/ModBackups` and read back.
   - **Daemon Manager** — disables or re-enables curated launchd service groups (Software Updates, Usage Tracking, Screen Time, Game Center, Tips, Setup Suggestions, WAPI, IPsec VPN, AssistiveTouch, Personal Hotspot, Watch Face Sync, Music Cloud Library, Diagnostics, Logs & Crash Reports, Spotlight, Siri & Dictation, HealthKit, Wallet, Location Services, Thermal Monitor) in the same backed-up `disabled.plist`, with cautions for advanced groups and one-tap enable. Also surfaces legacy disabled labels so their stale entries can be removed.
   - **Cache Cleaner** — lists third-party app cache folders under `/private/var/mobile/Containers/Data/Application/*/Library/Caches` with sizes plus `.ips`/`.crash` reports, clears only explicitly selected items after confirmation, and leaves the cache folder itself in place.
+  - **Backup Browser** — lists every saved original under `Documents/ModBackups` grouped by mod with sizes, dates and entry counts; lets you delete individual backups or a whole group after confirmation. Live device files are never touched from this screen; restore from each mod's own screen.
   - **VarClean** — scans lara-f2's embedded VarClean rules for jailbreak/tweak leftovers under `/var`; nothing is pre-selected, selection is explicit, deletion asks for confirmation, and matched directories are removed deepest-first through the same ownership fallback.
+- **Device Info** — a read-only dashboard (Mods → Device) for hardware/OS, CPU cores, memory, uptime, battery/thermal/low-power state, storage and container sizes, mod-backup totals, Terminus support/profile/token/window/ownership status, plus copy and share report actions. Uses only public APIs and sysctls.
 - **Device checks** — a read-only Checks sheet verifies the support gate, interrupted-run counter, a live sandbox write test, the boot token cache, the APFS ownership guard/journal, readability/emptiness of the three lists, blacklist and mod backups, mis.db bypass state, free storage for the kernelcache and the last recorded run.
 - **Persistent state** — the last status line is saved to `Documents/terminus_status.txt` (visible in Files) and shown after a relaunch, and an interrupted-run lockout is surfaced at launch instead of only after tapping Prepare.
 - **Diagnostics** — the log drawer shows live Terminus output, and **Copy log** puts the device/build/profile/attempt state plus every log line on the clipboard for bug reports.
@@ -33,9 +35,9 @@ Terminus covers arm64e iPhones/iPads on **iOS 27.0–27.2.1 release builds** (bu
 
 ## Build
 
-The repository ships a GitHub Actions workflow (`.github/workflows/build.yml`) that builds an **unsigned IPA** on `macos-15-intel` with `xcodegen` and `xcodebuild` (no signing identity required). Download `Vesper-unsigned-ipa` from the workflow run. To build locally on a Mac: `xcodegen generate`, then build the `Vesper` scheme for `iphoneos` with code signing disabled.
+The repository ships a GitHub Actions workflow (`.github/workflows/build.yml`) that builds an **unsigned IPA** on `macos-15-intel` with `xcodegen` and `xcodebuild` (no signing identity required). The bundle ships `App/PrivacyInfo.xcprivacy` declaring the required-reason APIs it uses (disk space, file timestamps, boot time). Download `Vesper-unsigned-ipa` from the workflow run. To build locally on a Mac: `xcodegen generate`, then build the `Vesper` scheme for `iphoneos` with code signing disabled.
 
-On-device, `Vesper.app` must be compiled with the arm64e ABI and the entitlements/entitlement-free context the exploit expects; sideload the unsigned IPA with your usual tooling (the app is not signed or notarised).
+On-device, `Vesper.app` must be compiled with the arm64e ABI and the entitlements/entitlement-free context the exploit expects. The CI artifact is unsigned; re-sign it with your usual sideloading tool and a provisioning profile that covers this bundle ID before installing (it is not signed or notarised).
 
 ## Safety
 
@@ -48,7 +50,7 @@ On-device, `Vesper.app` must be compiled with the arm64e ABI and the entitlement
 
 ## Credits and licenses
 
-This project is **GPL-3.0** (`LICENSE`). It vendors and adapts work from:
+This project is **AGPL-3.0** (`LICENSE`), because it adapts AGPL-3.0 code from lara-f2 and L1ght. Terminus is GPL-3.0 with exceptions, and GPLv3 section 13 permits combining it with AGPL-3.0. It vendors and adapts work from:
 
 - **Terminus** — ANE kernel R/W primitive, KASLR resolver, KPF kernelcache patchfinder, sandbox-token issuance (`Vendor/Terminus/`). Copyright the Revealer team, GPL-3.0 with exceptions. Credits: 0xjohnny (ANE exploit), ecc521 (KASLR), forcequit (RemoteCall), htrowii, weezerOSINT, Zword.
 - **FilzaJailed27** by 34306 (GPL-3.0) — Terminus bring-up bridge structure, panic/failure attempt gating, launch-time token cache, the APFS inode ownership implementation (`krw_apfs_take_ownership`), and the directory-vnode name window (`krw_path_window`, adapted from `krw_bundle_window`) ported into `Vendor/Terminus/krw/sandbox_token.m`.
@@ -59,4 +61,4 @@ This project is **GPL-3.0** (`LICENSE`). It vendors and adapts work from:
 - **MissedRevoke** by khanhduytran0 (gist `e3ae92673a1acfe85ce5a50b59d28361`) — the mis.db SQL trigger approach for iOS 26+ revoke/expiry bypass.
 - **LiveSimBooter** by khanhduytran0 — the guarded `online_auth` delete trigger that keeps profile replacement from failing a foreign-key check.
 
-See `Vendor/Terminus/VENDORED.md`, `Vendor/Terminus/LICENSE.txt`, `Vendor/Terminus/partial/LICENSE` and `Vendor/Terminus/libgrabkernel2/LICENSE` for the full upstream notices.
+See `THIRD_PARTY_NOTICES.md`, `Vendor/Terminus/VENDORED.md`, `Vendor/Terminus/LICENSE.txt`, `Vendor/Terminus/partial/LICENSE` and `Vendor/Terminus/libgrabkernel2/LICENSE` for the full upstream notices.

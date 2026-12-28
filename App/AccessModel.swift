@@ -82,25 +82,36 @@ final class AccessModel: ObservableObject {
         persistedStatus = vesper_persisted_status()
     }
 
-    /// Silently re-consume tokens cached for this boot so a relaunch is immediate.
+    /// Silently re-consume tokens cached for this boot so a relaunch is
+    /// immediate. Runs off the main actor because consuming tokens or repairing
+    /// a stale path window can bring up the kernel session and run probes.
     func restoreCachedIfPossible() {
         guard !isReady, !isPreparing, supported else { return }
         tokensCached = vesper_tokens_cached_for_boot()
-        let hadCache = tokensCached
-        if vesper_has_sandbox_access() || vesper_consume_cached_tokens() {
-            isReady = true
-            lastError = nil
-            progress = 1
+        guard tokensCached || vesper_has_sandbox_access() else { return }
+        isPreparing = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let live = vesper_has_sandbox_access() || vesper_consume_cached_tokens()
             let window = vesper_misdb_window_state()
-            statusLine = window == "none"
-                ? "Access ready — sandbox access restored for this boot."
-                : "Access ready — sandbox tokens restored; mis.db uses the \(window) path window."
-            tokensCached = vesper_tokens_cached_for_boot()
-            refreshAttemptState()
-        } else if hadCache {
-            tokensCached = vesper_tokens_cached_for_boot()
-            statusLine = "Cached tokens do not cover the protected mis.db paths — tap Prepare Access."
-            lastError = "Cached sandbox tokens could not open /private/var/MobileDevice/ProvisioningProfiles in this process."
+            let stillCached = vesper_tokens_cached_for_boot()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.isPreparing = false
+                guard !self.isReady else { return }
+                self.tokensCached = stillCached
+                if live {
+                    self.isReady = true
+                    self.lastError = nil
+                    self.progress = 1
+                    self.statusLine = window == "none"
+                        ? "Access ready — sandbox access restored for this boot."
+                        : "Access ready — sandbox tokens restored; mis.db uses the \(window) path window."
+                    self.refreshAttemptState()
+                } else {
+                    self.statusLine = "Cached tokens do not cover the protected mis.db paths — tap Prepare Access."
+                    self.lastError = "Cached sandbox tokens could not open /private/var/MobileDevice/ProvisioningProfiles in this process."
+                }
+            }
         }
     }
 

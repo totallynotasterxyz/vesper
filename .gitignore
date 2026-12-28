@@ -3,5 +3,6 @@
 build/
 DerivedData/
 Payload/
+dist/
 *.ipa
 .DS_Store

@@ -186,6 +186,29 @@ static int RunStableAPIRegressionLocked(void) {
     return KRWStatusOK;
 }
 
+// A failed bring-up after `ready` was set must not leave a half-initialized
+// context behind: tear it down and make sure krw_is_ready() is false so the
+// next call retries initialization instead of using broken state.
+static int FailInitAndTeardown(int status) {
+    NSString *original = [gLastError copy] ?: @"kernel bring-up failed";
+    if (gContext) {
+        int closed = krw_deinit();
+        if (gContext) {
+            // krw_deinit keeps the context when teardown itself fails; mark it
+            // not-ready so no caller treats it as a live session.
+            gContext.ready = NO;
+            if (closed != KRWStatusOK) {
+                original = [NSString stringWithFormat:@"%@ (teardown: %@)",
+                    original, gLastError ?: @"unknown"];
+            }
+            [gContext recordAPIEvent:[NSString stringWithFormat:
+                @"KRW_API INIT_FAIL_CLEANUP status=%d deinit=%d", status, closed]];
+        }
+    }
+    gLastError = original;
+    return status;
+}
+
 int krw_init(krw_log_block_t logger) {
     uint64_t start = mach_absolute_time();
     NSRecursiveLock *lock = GlobalLock();
@@ -215,31 +238,34 @@ int krw_init(krw_log_block_t logger) {
 
         if ([NSProcessInfo.processInfo.arguments containsObject:@"--krw-proof"]) {
             int proofStatus = RunProofLocked();
-            if (proofStatus != KRWStatusOK) return proofStatus;
+            if (proofStatus != KRWStatusOK) return FailInitAndTeardown(proofStatus);
         }
         if ([NSProcessInfo.processInfo.arguments
                 containsObject:@"--fast-bulk-rw-proof"]) {
             NSError *bulkError = nil;
             if (![gContext runBulkProbeWithError:&bulkError]) {
-                return SetError(KRWStatusVerificationFailed,
+                SetError(KRWStatusVerificationFailed,
                     bulkError.localizedDescription ?: gContext.lastError);
+                return FailInitAndTeardown(KRWStatusVerificationFailed);
             }
             [gContext recordAPIEvent:@"KRW_API BULK_PROBE PASS"];
         }
         if ([gContext supportsStableSocketCarrier]) {
             NSError *carrierError = nil;
             if (![gContext openStableSocketCarrierWithError:&carrierError]) {
-                return SetError(KRWStatusVerificationFailed,
+                SetError(KRWStatusVerificationFailed,
                     carrierError.localizedDescription ?: gContext.lastError);
+                return FailInitAndTeardown(KRWStatusVerificationFailed);
             }
             if (![gContext quiesceTransportWithTimeout:
                     KRWDeinitQuiesceTimeout error:&carrierError]) {
                 NSError *closeError = nil;
                 [gContext closeStableSocketCarrierWithError:&closeError];
-                return SetError(KRWStatusPrimitiveFailed,
+                SetError(KRWStatusPrimitiveFailed,
                     [NSString stringWithFormat:@"ANE stop failed: %@; socket cleanup: %@",
                     carrierError.localizedDescription ?: @"unknown",
                     closeError.localizedDescription ?: @"complete"]);
+                return FailInitAndTeardown(KRWStatusPrimitiveFailed);
             }
             [gContext markStableSocketCarrierANEStopped];
             [gContext recordAPIEvent:
@@ -274,6 +300,7 @@ int krw_deinit(void) {
             if (gContext.isBulkReadSessionActive) {
                 NSError *bulkError = nil;
                 if (![gContext endBulkReadSessionWithError:&bulkError]) {
+                    gContext.ready = NO;
                     return SetError(KRWStatusPrimitiveFailed,
                         [NSString stringWithFormat:
                             @"bulk cleanup before deinit failed: %@",
@@ -285,6 +312,8 @@ int krw_deinit(void) {
             if (![gContext
                     quiesceTransportWithTimeout:KRWDeinitQuiesceTimeout
                                           error:&quiesceError]) {
+                // Do not leave a half-torn-down context marked ready.
+                gContext.ready = NO;
                 return SetError(KRWStatusPrimitiveFailed,
                     [NSString stringWithFormat:
                         @"transport quiesce before deinit failed: %@",
@@ -295,6 +324,7 @@ int krw_deinit(void) {
                 @"KRW_API DEINIT transport_quiesced=1"];
             NSError *error = nil;
             if (![gContext teardownWithError:&error]) {
+                gContext.ready = NO;
                 return SetError(KRWStatusPrimitiveFailed,
                     error.localizedDescription ?: @"KRW teardown failed");
             }

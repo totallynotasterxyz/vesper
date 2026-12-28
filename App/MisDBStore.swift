@@ -61,9 +61,23 @@ enum MisDBSQL {
     /// calls reuse the outer window; the original directory name is restored
     /// when the outermost call leaves.
     static func withWindow<T>(_ body: () -> T) -> T {
-        _ = vesper_misdb_window_enter()
+        let entered = withWindowStatus(body)
+        return entered.value
+    }
+
+    /// Like withWindow, but exposes the enter result: 1 = window open,
+    /// 0 = direct writes are fine, -1 = the window could not be opened.
+    static func withWindowStatus<T>(_ body: () -> T) -> (status: Int32, value: T) {
+        let status = vesper_misdb_window_enter()
         defer { vesper_misdb_window_leave() }
-        return body()
+        return (status, body())
+    }
+
+    static func windowUnavailableMessage() -> String {
+        let detail = vesper_misdb_window_error()
+        return detail.isEmpty
+            ? "The mis.db path window could not be opened; nothing was changed."
+            : "The mis.db path window could not be opened (\(detail)); nothing was changed."
     }
 
     /// The database and any WAL/SHM/journal sidecars are usually root-owned or
@@ -72,7 +86,9 @@ enum MisDBSQL {
     /// remove WAL/SHM files). Only requests ownership when access() shows a
     /// blocker; `force` is used after an open/write returned a permission error.
     static func ensureLiveWritable(force: Bool = false) -> String? {
-        withWindow { ensureLiveWritableBody(force: force) }
+        let entered = withWindowStatus { ensureLiveWritableBody(force: force) }
+        if entered.status < 0 { return windowUnavailableMessage() }
+        return entered.value
     }
 
     private static func ensureLiveWritableBody(force: Bool) -> String? {
@@ -105,6 +121,7 @@ enum MisDBSQL {
     /// when the process sandbox still blocks protected paths. Safe to call
     /// from background work; returns true if access is live afterwards.
     static func ensureSandboxAccess() -> Bool {
+        guard vesper_build_supported() else { return false }
         if vesper_has_sandbox_access() { return true }
         if vesper_consume_cached_tokens() { return true }
         let rc = vesper_sandbox_escape()
@@ -464,10 +481,14 @@ enum MisDBSQL {
     /// database (the backup API overwrites its contents in place).
     static func backupDatabase(from sourcePath: String, to destinationPath: String,
                                removeDestination: Bool = true) -> String? {
-        withWindow {
+        let entered = withWindowStatus {
             backupDatabaseBody(from: sourcePath, to: destinationPath,
                                removeDestination: removeDestination)
         }
+        if entered.status < 0, entered.value != nil {
+            return "\(entered.value ?? ""); \(windowUnavailableMessage())"
+        }
+        return entered.value
     }
 
     private static func backupDatabaseBody(from sourcePath: String, to destinationPath: String,
@@ -681,6 +702,36 @@ enum MisDBSQL {
         return st
     }
 
+    /// Copy mis.db and its WAL/journal sidecars into a private temporary
+    /// folder and read that copy. Lets status display work without changing
+    /// ownership of the live files. Returns nil when the copy cannot be made
+    /// or read, in which case the caller falls back to the existing path.
+    private static func statusFromSnapshot() -> MisDBStatus? {
+        let fm = FileManager.default
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("vesper-misdb-status-\(UUID().uuidString)", isDirectory: true)
+        guard (try? fm.createDirectory(at: dir, withIntermediateDirectories: true)) != nil else {
+            return nil
+        }
+        defer { try? fm.removeItem(at: dir) }
+        let copy = dir.appendingPathComponent("mis.db")
+        for suffix in ["-wal", "-journal"] {
+            let src = dbPath + suffix
+            if fm.fileExists(atPath: src) {
+                do { try fm.copyItem(atPath: src, toPath: copy.path + suffix) }
+                catch { return nil }
+            }
+        }
+        do { try fm.copyItem(atPath: dbPath, toPath: copy.path) }
+        catch { return nil }
+        let (snapshotDB, _) = open(copy.path, readonly: true, busyMS: 500)
+        guard let db = snapshotDB else { return nil }
+        let result = statusFrom(db)
+        sqlite3_close(db)
+        if result.error != nil { return nil }
+        return result.status
+    }
+
     /// Open and read mis.db. Must run inside `withWindow` so any ownership
     /// fallback and the retried open/query all execute while a path window
     /// (when one is needed) is open.
@@ -692,6 +743,9 @@ enum MisDBSQL {
 
         var (dbOpt, openErr) = open(dbPath, readonly: true, busyMS: 700)
         if dbOpt == nil {
+            // Prefer reading a private snapshot over mutating ownership just
+            // to display status. Fall back to ownership only if copying fails.
+            if let snapshot = statusFromSnapshot() { return snapshot }
             ownNote = ensureLiveWritable(force: false)
             (dbOpt, openErr) = open(dbPath, readonly: true, busyMS: 700)
             if dbOpt == nil {
@@ -706,7 +760,9 @@ enum MisDBSQL {
         sqlite3_close(db)
         if let readError = first.error {
             // A readonly connection can open a root-owned WAL database yet fail
-            // on the first query; force ownership/dir access and retry once.
+            // on the first query; try a non-mutating snapshot before forcing
+            // ownership/dir access and retrying once.
+            if let snapshot = statusFromSnapshot() { return snapshot }
             let forceNote = ensureLiveWritable(force: true)
             if let forceNote { ownNote = forceNote }
             var (db2, err2) = open(dbPath, readonly: true, busyMS: 700)
@@ -794,7 +850,13 @@ enum MisDBSQL {
             return (false, "mis.db was not found at \(dbPath).")
         }
         _ = ensureSandboxAccess()
-        return withWindow { installBypassBody(cleanRejections: cleanRejections) }
+        let entered = withWindowStatus {
+            installBypassBody(cleanRejections: cleanRejections)
+        }
+        if entered.status < 0, !entered.value.ok {
+            return (false, "\(entered.value.message) \(windowUnavailableMessage())")
+        }
+        return entered.value
     }
 
     private static func installBypassBody(cleanRejections: Bool) -> (ok: Bool, message: String) {
@@ -879,7 +941,11 @@ enum MisDBSQL {
             return (false, "mis.db was not found at \(dbPath).")
         }
         _ = ensureSandboxAccess()
-        return withWindow { removeBypassBody() }
+        let entered = withWindowStatus { removeBypassBody() }
+        if entered.status < 0, !entered.value.ok {
+            return (false, "\(entered.value.message) \(windowUnavailableMessage())")
+        }
+        return entered.value
     }
 
     private static func removeBypassBody() -> (ok: Bool, message: String) {
@@ -919,7 +985,12 @@ enum MisDBSQL {
     /// verified copy yields a consistent database even if the online backup
     /// API is blocked by locks or a read-only WAL connection.
     static func rawSnapshotBackup(to dir: URL) -> String? {
-        withWindow { rawSnapshotBackupBody(to: dir) }
+        let entered = withWindowStatus { rawSnapshotBackupBody(to: dir) }
+        if entered.status < 0 {
+            return entered.value.map { "\($0); \(windowUnavailableMessage())" }
+                ?? windowUnavailableMessage()
+        }
+        return entered.value
     }
 
     private static func rawSnapshotBackupBody(to dir: URL) -> String? {
@@ -958,7 +1029,12 @@ enum MisDBSQL {
             return (nil, "mis.db was not found at \(dbPath).")
         }
         _ = ensureSandboxAccess()
-        return withWindow { backupLiveDetailedBody() }
+        let entered = withWindowStatus { backupLiveDetailedBody() }
+        if entered.status < 0 {
+            let earlier = entered.value.error.map { "\($0); " } ?? ""
+            return (nil, "\(earlier)\(windowUnavailableMessage())")
+        }
+        return entered.value
     }
 
     private static func backupLiveDetailedBody() -> (backup: MisDBBackup?, error: String?) {
@@ -1015,21 +1091,42 @@ enum MisDBSQL {
             return (false, "Backup rejected: \(error)")
         }
         _ = ensureSandboxAccess()
-        return withWindow { restoreBody(from: backupURL) }
+        let entered = withWindowStatus { restoreBody(from: backupURL) }
+        if entered.status < 0, !entered.value.ok {
+            return (false, "\(entered.value.message) \(windowUnavailableMessage())")
+        }
+        return entered.value
     }
 
     private static func restoreBody(from backupURL: URL) -> (ok: Bool, message: String) {
         let source = backupURL.path
-        var ownNote = ensureLiveWritable(force: false)
-        // Keep a safety copy of the live database before replacing it.
-        _ = backupLive()
+        let ownNote = ensureLiveWritable(force: false)
+        // Keep a verified safety copy of the live database before replacing
+        // it; if that copy cannot be made, do not touch the live file.
+        let safety = backupLiveDetailed()
+        guard let safetyBackup = safety.backup else {
+            return (false, annotate(
+                "Restore cancelled: could not back up the current mis.db first (\(safety.error ?? "unknown error")).",
+                with: ownNote))
+        }
         if let error = backupDatabase(from: source, to: dbPath,
                                       removeDestination: false) {
-            return (false, annotate("Restore failed: \(error). \(livePermissionSummary())",
+            let rollback = backupDatabase(from: safetyBackup.url.path, to: dbPath,
+                                          removeDestination: false)
+            let rollbackNote = rollback == nil
+                ? " The previous database was restored from the safety backup."
+                : " Rolling back from the safety backup also failed (\(rollback ?? "unknown")); restore it manually from \(safetyBackup.url.path)."
+            return (false, annotate("Restore failed: \(error). \(livePermissionSummary()).\(rollbackNote)",
                                     with: ownNote))
         }
         if let error = verifyDatabase(dbPath) {
-            return (false, annotate("Restore wrote mis.db but verification failed: \(error)",
+            let rollback = backupDatabase(from: safetyBackup.url.path, to: dbPath,
+                                          removeDestination: false)
+            let rollbackVerified = rollback == nil && verifyDatabase(dbPath) == nil
+            let rollbackNote = rollbackVerified
+                ? " The previous database was restored from the safety backup."
+                : " Rolling back from the safety backup failed; restore it manually from \(safetyBackup.url.path)."
+            return (false, annotate("Restore wrote mis.db but verification failed: \(error).\(rollbackNote)",
                                     with: ownNote))
         }
         return (true, "Restored mis.db from \(backupURL.deletingLastPathComponent().lastPathComponent). Reboot or relaunch affected apps to be safe.")

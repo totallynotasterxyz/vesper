@@ -94,7 +94,7 @@ enum BlacklistFiles {
                 guard isBlacklistLikeName(name) else { continue }
                 let path = (dir as NSString).appendingPathComponent(name)
                 guard !seen.contains(path), safeRegularFile(path, maxBytes: maxPlistBytes) == nil else { continue }
-                let id = "discovered-\((path as NSString).deletingLastPathComponent().replacingOccurrences(of: "/", with: "-"))-\(name)"
+                let id = "discovered-\((path as NSString).deletingLastPathComponent.replacingOccurrences(of: "/", with: "-"))-\(name)"
                 out.append(BlacklistEntry(id: id, name: name, path: path))
                 seen.insert(path)
             }

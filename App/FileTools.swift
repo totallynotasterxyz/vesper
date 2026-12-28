@@ -99,7 +99,7 @@ enum FileTools {
                                              mode: mode_t) -> IOResult {
         var flags = O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC
         if createIfMissing { flags |= O_CREAT }
-        var fd = open(path, flags, mode)
+        let fd = open(path, flags, mode)
         if fd < 0 {
             let code = errno
             return IOResult(error: "open: \(String(cString: strerror(code)))", code: code)

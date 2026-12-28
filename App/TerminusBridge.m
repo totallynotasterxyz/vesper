@@ -421,19 +421,32 @@ int vesper_take_ownership(NSArray<NSString *> *paths) {
             [VSKernelLock() unlock];
             return -1;
         }
-        [bootTag writeToURL:markerURL atomically:YES
-                   encoding:NSUTF8StringEncoding error:nil];
-
         krw_log_block_t logger = ^(NSString *line) {
             VSNote(line);
         };
+        // Bring-up can download/parse the kernelcache and take a while. Only
+        // arm the restart marker once kernel R/W is ready, right before the
+        // APFS inode writes; a kill during bring-up must not look like a
+        // mid-write panic and pause ownership on the next boot.
         int status = krw_init(logger);
         if (status == KRWStatusSlideStaged) status = krw_init(logger);
         if (status == KRWStatusOK) {
+            BOOL marked = [bootTag writeToURL:markerURL atomically:YES
+                                     encoding:NSUTF8StringEncoding error:nil];
+            if (!marked) {
+                NSString *message = @"Could not arm the ownership restart guard; no files were changed.";
+                VSSetOwnershipError(message);
+                VSNote(message);
+                int closed = krw_deinit();
+                VSNote([NSString stringWithFormat:@"krw_deinit=%d", closed]);
+                [VSKernelLock() unlock];
+                return -1;
+            }
             NSString *failure = nil;
             NSArray<NSString *> *changed = krw_apfs_take_ownership(
                 paths, getuid(), (gid_t)-1, logger, &failure);
             int closed = krw_deinit();
+            [NSFileManager.defaultManager removeItemAtURL:markerURL error:nil];
             VSNote([NSString stringWithFormat:
                 @"ownership: %lu of %lu path(s) changed, krw_deinit=%d%@",
                 (unsigned long)changed.count, (unsigned long)paths.count,
@@ -464,7 +477,6 @@ int vesper_take_ownership(NSArray<NSString *> *paths) {
             VSSetOwnershipError(message);
             VSNote(message);
         }
-        [NSFileManager.defaultManager removeItemAtURL:markerURL error:nil];
     }
     [VSKernelLock() unlock];
     return result;

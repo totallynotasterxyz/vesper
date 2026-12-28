@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SQLite3
 import UIKit
@@ -74,6 +75,32 @@ enum MisDBSQL {
     static func annotate(_ text: String, with note: String?) -> String {
         guard let note, !note.isEmpty else { return text }
         return "\(text) [ownership: \(note)]"
+    }
+
+    static func isReadonlyOrPermissionFailure(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return lower.contains("readonly") || lower.contains("read-only") ||
+            lower.contains("permission denied") || lower.contains("operation not permitted") ||
+            lower.contains("unable to open database")
+    }
+
+    /// uid/gid/mode/flags/writability for the live DB, its sidecars and folder.
+    /// Included in write failures so the exact blocker is visible without a log.
+    static func livePermissionSummary() -> String {
+        var parts: [String] = []
+        func describe(_ path: String) -> String {
+            var st = stat()
+            guard lstat(path, &st) == 0 else {
+                return "\(path): missing (errno \(errno))"
+            }
+            let mode = String(st.st_mode & 0o7777, radix: 8)
+            let flags = String(st.st_flags, radix: 16)
+            let write = access(path, W_OK) == 0 ? "writable" : "not-writable"
+            return "\(path): \(st.st_uid):\(st.st_gid) mode 0\(mode) flags 0x\(flags) \(write)"
+        }
+        parts.append(describe(dbDirectory))
+        parts.append(contentsOf: livePaths.map(describe))
+        return parts.joined(separator: "; ")
     }
 
     static let managedTriggers: [String] = [
@@ -193,6 +220,10 @@ enum MisDBSQL {
             return (nil, message)
         }
         sqlite3_busy_timeout(db, busyMS)
+        if !readonly && sqlite3_db_readonly(db, "main") != 0 {
+            sqlite3_close(db)
+            return (nil, "SQLite opened the database read-only (write permission denied)")
+        }
         return (db, nil)
     }
 
@@ -316,7 +347,8 @@ enum MisDBSQL {
                                removeDestination: Bool = true) -> String? {
         let fm = FileManager.default
         var ownNote: String?
-        var forceTried = false
+        var sourceForceTried = false
+        var destForceTried = false
         var sourceReadonly = true
         var lastMessage = "Backup failed."
 
@@ -326,8 +358,8 @@ enum MisDBSQL {
             }
 
             var (source, sourceErr) = open(sourcePath, readonly: sourceReadonly, busyMS: 5000)
-            if source == nil, vesper_has_sandbox_access(), !forceTried {
-                forceTried = true
+            if source == nil, vesper_has_sandbox_access(), !sourceForceTried {
+                sourceForceTried = true
                 let note = ownershipFallback(for: sourcePath, force: true)
                 if let note { ownNote = note }
                 (source, sourceErr) = open(sourcePath, readonly: true, busyMS: 5000)
@@ -344,13 +376,17 @@ enum MisDBSQL {
 
             let (destination, destErr) = open(destinationPath, readonly: false, busyMS: 5000)
             guard let destination else {
-                let message = annotate(destErr ?? "Could not open destination database.", with: ownNote)
+                var message = annotate(destErr ?? "Could not open destination database.", with: ownNote)
                 sqlite3_close(source)
-                if !forceTried && vesper_has_sandbox_access() && destinationPath == dbPath {
-                    forceTried = true
+                if !destForceTried && vesper_has_sandbox_access() && destinationPath == dbPath {
+                    destForceTried = true
                     let note = ensureLiveWritable(force: true)
                     if let note { ownNote = note }
+                    usleep(150_000)
                     continue
+                }
+                if destinationPath == dbPath {
+                    message += " \(livePermissionSummary())"
                 }
                 return message
             }
@@ -364,8 +400,17 @@ enum MisDBSQL {
                     usleep(250_000)
                     continue
                 }
-                if !forceTried && vesper_has_sandbox_access() {
-                    forceTried = true
+                let retryDestination = destinationPath == dbPath &&
+                    !destForceTried && isReadonlyOrPermissionFailure(message)
+                if retryDestination && vesper_has_sandbox_access() {
+                    destForceTried = true
+                    let note = ensureLiveWritable(force: true)
+                    if let note { ownNote = note }
+                    usleep(150_000)
+                    continue
+                }
+                if !sourceForceTried && vesper_has_sandbox_access() {
+                    sourceForceTried = true
                     let note = ownershipFallback(for: sourcePath, force: true)
                     if let note { ownNote = note }
                     continue
@@ -408,8 +453,17 @@ enum MisDBSQL {
                 usleep(300_000)
                 continue
             }
-            if !forceTried && vesper_has_sandbox_access() {
-                forceTried = true
+            if destinationPath == dbPath && !destForceTried &&
+                (isReadonlyOrPermissionFailure(lastMessage) || destCode == SQLITE_READONLY) &&
+                vesper_has_sandbox_access() {
+                destForceTried = true
+                let note = ensureLiveWritable(force: true)
+                if let note { ownNote = note }
+                usleep(150_000)
+                continue
+            }
+            if !sourceForceTried && vesper_has_sandbox_access() {
+                sourceForceTried = true
                 let note = ownershipFallback(for: sourcePath, force: true)
                 if let note { ownNote = note }
                 continue
@@ -520,34 +574,26 @@ enum MisDBSQL {
 
     // MARK: - Write
 
-    static func installBypass(cleanRejections: Bool) -> (ok: Bool, message: String) {
-        guard FileManager.default.fileExists(atPath: dbPath) else {
-            return (false, "mis.db was not found at \(dbPath).")
-        }
-        // Make mis.db (and its WAL/SHM/dir) writable before SQLite opens it.
-        let ownNote = ensureLiveWritable(force: false)
-        // Always take a verified backup before changing the live database.
-        let backedUp = backupLiveDetailed()
-        guard let backup = backedUp.backup else {
-            let detail = backedUp.error ?? "unknown error"
-            return (false, "Could not create a verified mis.db backup (\(detail)); nothing was changed.")
-        }
-        let backupName = backup.name
+    private struct WriteAttemptResult {
+        let ok: Bool
+        let message: String
+        let retryable: Bool
+    }
 
-        let (dbOpt, openErr) = open(dbPath, readonly: false, busyMS: 5000)
-        guard let db = dbOpt else {
-            return (false, annotate("Could not open mis.db: \(openErr ?? "unknown error")", with: ownNote))
-        }
-        defer { sqlite3_close(db) }
-
+    private static func installOn(_ db: OpaquePointer, cleanRejections: Bool,
+                                  backupName: String) -> WriteAttemptResult {
         _ = exec(db, "PRAGMA foreign_keys = ON;")
         if let error = exec(db, "BEGIN IMMEDIATE;") {
-            return (false, "Could not lock mis.db (\(error)). Nothing was changed.")
+            return WriteAttemptResult(ok: false,
+                message: "Could not lock mis.db (\(error)). Nothing was changed.",
+                retryable: isReadonlyOrPermissionFailure(error))
         }
 
-        func fail(_ reason: String) -> (ok: Bool, message: String) {
+        func fail(_ reason: String) -> WriteAttemptResult {
             _ = exec(db, "ROLLBACK;")
-            return (false, reason + " Backup: Documents/ModBackups/MisDB/\(backupName).")
+            return WriteAttemptResult(ok: false,
+                message: reason + " Backup: Documents/ModBackups/MisDB/\(backupName).",
+                retryable: isReadonlyOrPermissionFailure(reason))
         }
 
         if let error = exec(db, dropSQL) {
@@ -578,38 +624,126 @@ enum MisDBSQL {
 
         if let error = exec(db, "COMMIT;") {
             _ = exec(db, "ROLLBACK;")
-            return (false, "Commit failed: \(error). Backup: Documents/ModBackups/MisDB/\(backupName).")
+            return WriteAttemptResult(ok: false,
+                message: "Commit failed: \(error). Backup: Documents/ModBackups/MisDB/\(backupName).",
+                retryable: isReadonlyOrPermissionFailure(error))
         }
-        return (true, "Mis.db bypass installed (8 triggers).\(cleared) Backup: Documents/ModBackups/MisDB/\(backupName).")
+        return WriteAttemptResult(ok: true,
+            message: "Mis.db bypass installed (8 triggers).\(cleared) Backup: Documents/ModBackups/MisDB/\(backupName).",
+            retryable: false)
+    }
+
+    static func installBypass(cleanRejections: Bool) -> (ok: Bool, message: String) {
+        guard FileManager.default.fileExists(atPath: dbPath) else {
+            return (false, "mis.db was not found at \(dbPath).")
+        }
+        // Make mis.db (and its WAL/SHM/dir) writable before SQLite opens it.
+        var ownNote = ensureLiveWritable(force: false)
+        // Always take a verified backup before changing the live database.
+        let backedUp = backupLiveDetailed()
+        guard let backup = backedUp.backup else {
+            let detail = backedUp.error ?? "unknown error"
+            return (false, "Could not create a verified mis.db backup (\(detail)); nothing was changed.")
+        }
+        let backupName = backup.name
+
+        // SQLite silently falls back to a read-only connection when O_RDWR is
+        // denied, which only surfaces later as "attempt to write a readonly
+        // database" at CREATE TRIGGER. open() rejects that connection now,
+        // and any read-only/permission error triggers a forced ownership
+        // retry (including files/sidecars recreated by a daemon).
+        for attempt in 0..<2 {
+            let (dbOpt, openErr) = open(dbPath, readonly: false, busyMS: 5000)
+            guard let db = dbOpt else {
+                if attempt == 0, vesper_has_sandbox_access() {
+                    let forced = ensureLiveWritable(force: true)
+                    if let forced { ownNote = forced }
+                    usleep(150_000)
+                    continue
+                }
+                let detail = "\(openErr ?? "unknown error"). \(livePermissionSummary())"
+                return (false, annotate("Could not open mis.db for writing: \(detail)", with: ownNote))
+            }
+            let result = installOn(db, cleanRejections: cleanRejections,
+                                   backupName: backupName)
+            sqlite3_close(db)
+            if result.ok { return (true, result.message) }
+            if result.retryable && attempt == 0 && vesper_has_sandbox_access() {
+                let forced = ensureLiveWritable(force: true)
+                if let forced { ownNote = forced }
+                usleep(150_000)
+                continue
+            }
+            let suffix = result.retryable ? " \(livePermissionSummary())" : ""
+            return (false, annotate(result.message + suffix, with: ownNote))
+        }
+        return (false, annotate(
+            "Could not write mis.db after retrying ownership and permissions. \(livePermissionSummary())",
+            with: ownNote))
+    }
+
+    private static func removeOn(_ db: OpaquePointer) -> WriteAttemptResult {
+        let before = Set(stringList(db, "SELECT name FROM sqlite_master WHERE type='trigger'"))
+        let present = managedTriggers.filter { before.contains($0) }
+        guard !present.isEmpty else {
+            return WriteAttemptResult(ok: false,
+                message: "None of the Vesper bypass triggers are installed.",
+                retryable: false)
+        }
+        if let error = exec(db, "BEGIN IMMEDIATE;") {
+            return WriteAttemptResult(ok: false,
+                message: "Could not lock mis.db: \(error).",
+                retryable: isReadonlyOrPermissionFailure(error))
+        }
+        if let error = exec(db, dropSQL) {
+            _ = exec(db, "ROLLBACK;")
+            return WriteAttemptResult(ok: false,
+                message: "Could not drop triggers: \(error).",
+                retryable: isReadonlyOrPermissionFailure(error))
+        }
+        if let error = exec(db, "COMMIT;") {
+            _ = exec(db, "ROLLBACK;")
+            return WriteAttemptResult(ok: false,
+                message: "Commit failed: \(error).",
+                retryable: isReadonlyOrPermissionFailure(error))
+        }
+        return WriteAttemptResult(ok: true,
+            message: "Removed \(present.count) bypass trigger(s). The last backup is kept in Documents/ModBackups/MisDB.",
+            retryable: false)
     }
 
     static func removeBypass() -> (ok: Bool, message: String) {
         guard FileManager.default.fileExists(atPath: dbPath) else {
             return (false, "mis.db was not found at \(dbPath).")
         }
-        let ownNote = ensureLiveWritable(force: false)
-        let (dbOpt, openErr) = open(dbPath, readonly: false, busyMS: 5000)
-        guard let db = dbOpt else {
-            return (false, annotate("Could not open mis.db: \(openErr ?? "unknown error")", with: ownNote))
+        var ownNote = ensureLiveWritable(force: false)
+        for attempt in 0..<2 {
+            let (dbOpt, openErr) = open(dbPath, readonly: false, busyMS: 5000)
+            guard let db = dbOpt else {
+                if attempt == 0, vesper_has_sandbox_access() {
+                    let forced = ensureLiveWritable(force: true)
+                    if let forced { ownNote = forced }
+                    usleep(150_000)
+                    continue
+                }
+                let detail = "\(openErr ?? "unknown error"). \(livePermissionSummary())"
+                return (false, annotate("Could not open mis.db for writing: \(detail)", with: ownNote))
+            }
+            let result = removeOn(db)
+            sqlite3_close(db)
+            if result.ok { return (true, result.message) }
+            if result.retryable && attempt == 0 && vesper_has_sandbox_access() {
+                let forced = ensureLiveWritable(force: true)
+                if let forced { ownNote = forced }
+                usleep(150_000)
+                continue
+            }
+            let suffix = result.retryable ? " \(livePermissionSummary())" : ""
+            return (false, annotate(result.message + suffix, with: ownNote))
         }
-        defer { sqlite3_close(db) }
-        let before = Set(stringList(db, "SELECT name FROM sqlite_master WHERE type='trigger'"))
-        let present = managedTriggers.filter { before.contains($0) }
-        guard !present.isEmpty else {
-            return (false, "None of the Vesper bypass triggers are installed.")
-        }
-        if let error = exec(db, "BEGIN IMMEDIATE;") {
-            return (false, "Could not lock mis.db: \(error).")
-        }
-        if let error = exec(db, dropSQL) {
-            _ = exec(db, "ROLLBACK;")
-            return (false, "Could not drop triggers: \(error).")
-        }
-        if let error = exec(db, "COMMIT;") {
-            _ = exec(db, "ROLLBACK;")
-            return (false, "Commit failed: \(error).")
-        }
-        return (true, "Removed \(present.count) bypass trigger(s). The last backup is kept in Documents/ModBackups/MisDB.")
+        return (false, annotate(
+            "Could not write mis.db after retrying ownership and permissions. \(livePermissionSummary())",
+            with: ownNote))
     }
 
     /// Last-resort snapshot: copy mis.db plus its WAL/journal sidecars and
@@ -703,15 +837,17 @@ enum MisDBSQL {
         if let error = verifyDatabase(source) {
             return (false, "Backup rejected: \(error)")
         }
-        let ownNote = ensureLiveWritable(force: false)
+        var ownNote = ensureLiveWritable(force: false)
         // Keep a safety copy of the live database before replacing it.
         _ = backupLive()
         if let error = backupDatabase(from: source, to: dbPath,
                                       removeDestination: false) {
-            return (false, annotate("Restore failed: \(error)", with: ownNote))
+            return (false, annotate("Restore failed: \(error). \(livePermissionSummary())",
+                                    with: ownNote))
         }
         if let error = verifyDatabase(dbPath) {
-            return (false, annotate("Restore wrote mis.db but verification failed: \(error)", with: ownNote))
+            return (false, annotate("Restore wrote mis.db but verification failed: \(error)",
+                                    with: ownNote))
         }
         return (true, "Restored mis.db from \(backupURL.deletingLastPathComponent().lastPathComponent). Reboot or relaunch affected apps to be safe.")
     }

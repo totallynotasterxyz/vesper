@@ -378,6 +378,13 @@ enum FileOwnership {
 
         let rc = vesper_take_ownership(pending)
         let bridgeError = vesper_ownership_error()
+        // A paused guard or a failed kernel bring-up is transient: do not
+        // poison the per-launch cache so Reset attempts / a retry can work.
+        let transient = vesper_ownership_guard_tripped() ||
+            bridgeError.contains("krw_init failed") ||
+            bridgeError.contains("restart guard") ||
+            bridgeError.contains("paused") ||
+            bridgeError.contains("sandbox access")
         for path in pending {
             if let st = statPath(path), st.st_uid == getuid() {
                 refused.removeValue(forKey: path)
@@ -388,7 +395,7 @@ enum FileOwnership {
                 let reason = bridgeError.isEmpty
                     ? "ownership change was not applied to \(path)"
                     : bridgeError
-                refused[path] = reason
+                if !transient { refused[path] = reason }
                 if refusalNote == nil { refusalNote = reason }
             }
         }
@@ -432,6 +439,11 @@ enum FileOwnership {
                 }
                 addAncestors(of: path, to: &candidates)
             }
+        }
+        if forceItems || forceParent {
+            // A forced retry (triggered by a permission/read-only failure)
+            // must not be short-circuited by an earlier refusal.
+            for path in candidates { refused.removeValue(forKey: path) }
         }
         return resolve(candidates: candidates, wantWrite: true)
     }

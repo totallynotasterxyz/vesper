@@ -10,6 +10,7 @@ struct ContentView: View {
     @EnvironmentObject private var launchd: LaunchdStore
     @State private var showClearConfirm = false
     @State private var showMods = false
+    @State private var showSpringBoard = false
     @State private var showDeleteBackupsConfirm = false
     @State private var pendingBlacklistRestore: BlacklistBackup?
     @State private var showPrepareConfirm = false
@@ -26,6 +27,7 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     header
                     accessPanel
+                    PendingRebootBanner()
                     offsetsPanel
                     modsPanel
                     blacklistPanel
@@ -113,6 +115,9 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showMods, onDismiss: refreshModStates) {
             ModsSheet()
+        }
+        .sheet(isPresented: $showSpringBoard, onDismiss: refreshModStates) {
+            SpringBoardQuickSheet()
         }
     }
 
@@ -404,16 +409,16 @@ struct ContentView: View {
                         tint: modsActiveCount > 0 ? VColor.signal : VColor.muted)
             }
 
-            Text("Mis.db revoke and expiry bypass, Liquid Glass, MobileGestalt, hidden icons, OTA, Screen Time and the 3-app limit — all through the sandbox escape, with the original copied to Documents/ModBackups first.")
+            Text("Mis.db revoke & expiry triggers, App & Profile Inspector, Plist Editor, Custom Ringtones, Mod Presets, Liquid Glass, Control Center, Safari, Camera, UIKit, MobileGestalt, OTA, Screen Time, and the 3-app limit — with originals backed up to Documents/ModBackups first.")
                 .font(.system(size: 13))
                 .foregroundStyle(VColor.muted)
                 .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 6) {
-                miniTag("Mis.db")
-                miniTag("Liquid Glass")
-                miniTag("Gestalt")
-                miniTag("3-app")
+                miniTag("Apps")
+                miniTag("Plist")
+                miniTag("Tones")
+                miniTag("Presets")
             }
 
             ActionButton(
@@ -424,6 +429,14 @@ struct ContentView: View {
             ) {
                 showMods = true
             }
+
+            Button {
+                showSpringBoard = true
+            } label: {
+                SecondaryLabel(icon: "house", title: "SpringBoard Tweaks")
+            }
+            .buttonStyle(PressStyle())
+            .accessibilityLabel("Open SpringBoard Tweaks")
         }
         .panel()
     }

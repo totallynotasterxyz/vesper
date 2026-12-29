@@ -370,6 +370,7 @@ extension PasscodeThemeOps {
             errors.insert(detail, at: 0)
         }
         if failed == 0 {
+            PendingChange.post(subsystem: "Passcode Theme", kind: .respring)
             return (true, "Applied \(applied) PNG(s). Respring to reload the keypad; originals are backed up in Documents/ModBackups/PasscodeTheme.")
         }
         let suffix = errors.prefix(3).joined(separator: "; ")
@@ -414,6 +415,7 @@ extension PasscodeThemeOps {
             }
         }
         if failed == 0 {
+            PendingChange.post(subsystem: "Passcode Theme", kind: .respring)
             return (true, "Restored \(restored) original PNG(s). Respring to reload the stock keypad.")
         }
         return (false, "Restored \(restored), failed \(failed). \(errors.prefix(3).joined(separator: "; "))")

@@ -7,15 +7,65 @@ struct InstalledAppEntry: Identifiable, Sendable {
     let name: String
     let bundleID: String
     let hasValidationXattr: Bool
+    let pluginPaths: [String]
+    let markedPluginPaths: [String]
+    let ownerSummary: String
     let error: String?
+
+    var totalMarkedTargets: Int {
+        (hasValidationXattr ? 1 : 0) + markedPluginPaths.count
+    }
+
+    var allTargetPaths: [String] {
+        var out: [String] = []
+        if hasValidationXattr || error != nil {
+            out.append(id)
+        }
+        out.append(contentsOf: markedPluginPaths)
+        return out
+    }
 }
 
 /// Removes `com.apple.installd.validatedByFreeProfile` from sideloaded app
-/// bundles, the same xattr removal lara's "3 App Bypass" performs via the
-/// sandbox escape. Reinstalling or refreshing an app may add the marker back.
+/// bundles and their embedded extensions (`.appex` / nested `.app`).
+/// Reinstalling or refreshing an app may add the marker back.
 enum AppLimitOps {
     static let key = "com.apple.installd.validatedByFreeProfile"
     static let roots = ["/private/var/containers/Bundle/Application"]
+
+    static func nestedExtensionPaths(in bundlePath: String) -> [String] {
+        let fm = FileManager.default
+        var out: [String] = []
+        for sub in ["PlugIns", "Extensions", "Watch"] {
+            let folder = bundlePath + "/" + sub
+            guard FileTools.isDirectory(folder),
+                  let items = try? fm.contentsOfDirectory(atPath: folder) else { continue }
+            for item in items where item.hasSuffix(".appex") || item.hasSuffix(".app") {
+                let full = folder + "/" + item
+                var st = stat()
+                if lstat(full, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR {
+                    out.append(full)
+                }
+            }
+        }
+        return out.sorted()
+    }
+
+    private static func ownerLabel(for path: String) -> String {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return "unavailable" }
+        let mode = String(st.st_mode & 0o7777, radix: 8)
+        return "\(st.st_uid):\(st.st_gid) · 0\(mode)"
+    }
+
+    private static func probeXattr(_ path: String) -> (present: Bool, error: String?) {
+        errno = 0
+        let size = getxattr(path, key, nil, 0, 0, 0)
+        if size >= 0 { return (true, nil) }
+        let code = errno
+        if code == ENOATTR { return (false, nil) }
+        return (false, "\(String(cString: strerror(code))) (errno \(code))")
+    }
 
     static func scan() -> [InstalledAppEntry] {
         guard vesper_has_sandbox_access() else { return [] }
@@ -48,18 +98,25 @@ enum AppLimitOps {
                         ?? app
                     let bundleID = (info?["CFBundleIdentifier"] as? String) ?? "unknown"
 
-                    errno = 0
-                    let size = getxattr(bundlePath, key, nil, 0, 0, XATTR_NOFOLLOW)
-                    var has = false
-                    var errorText: String?
-                    if size >= 0 {
-                        has = true
-                    } else if errno != ENOATTR {
-                        errorText = String(cString: strerror(errno))
+                    let mainProbe = probeXattr(bundlePath)
+                    let plugins = nestedExtensionPaths(in: bundlePath)
+                    var markedPlugins: [String] = []
+                    for plugin in plugins {
+                        let p = probeXattr(plugin)
+                        if p.present || p.error != nil {
+                            markedPlugins.append(plugin)
+                        }
                     }
+
                     results.append(InstalledAppEntry(
-                        id: bundlePath, name: name, bundleID: bundleID,
-                        hasValidationXattr: has, error: errorText
+                        id: bundlePath,
+                        name: name,
+                        bundleID: bundleID,
+                        hasValidationXattr: mainProbe.present,
+                        pluginPaths: plugins,
+                        markedPluginPaths: markedPlugins,
+                        ownerSummary: ownerLabel(for: bundlePath),
+                        error: mainProbe.error
                     ))
                 }
             }
@@ -69,7 +126,7 @@ enum AppLimitOps {
 
     private static func attemptRemoveXattr(_ path: String) -> (error: String?, code: Int32) {
         errno = 0
-        if removexattr(path, key, XATTR_NOFOLLOW) != 0 {
+        if removexattr(path, key, 0) != 0 {
             let code = errno
             if code == ENOATTR { return (nil, 0) }
             return (String(cString: strerror(code)), code)
@@ -77,21 +134,18 @@ enum AppLimitOps {
         return (nil, 0)
     }
 
-    static func removeValidationXattr(at path: String) -> String? {
-        var result = attemptRemoveXattr(path)
-        var ownNote: String?
-        if result.error != nil && (result.code == EACCES || result.code == EPERM) {
-            ownNote = FileTools.makeWritable(items: [path], forceItems: true)
-            result = attemptRemoveXattr(path)
+    private static func ensureExecutableBundleMode(_ path: String) {
+        var st = stat()
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == getuid() else { return }
+        let perms = st.st_mode & 0o7777
+        if (perms & 0o755) != 0o755 {
+            _ = chmod(path, perms | 0o755)
         }
-        if let error = result.error {
-            if let ownNote, !ownNote.isEmpty {
-                return "\(error) [ownership: \(ownNote)]"
-            }
-            return error
-        }
+    }
+
+    private static func verifyRemoved(_ path: String) -> String? {
         errno = 0
-        if getxattr(path, key, nil, 0, 0, XATTR_NOFOLLOW) >= 0 {
+        if getxattr(path, key, nil, 0, 0, 0) >= 0 {
             return "marker is still present"
         }
         if errno != ENOATTR {
@@ -100,34 +154,88 @@ enum AppLimitOps {
         return nil
     }
 
-    static func bypassAll() -> (ok: Bool, message: String) {
-        let allApps = scan()
-        let targets = allApps.filter(\.hasValidationXattr)
-        let unreadable = allApps.filter { $0.error != nil }
-        guard !targets.isEmpty else {
-            if !unreadable.isEmpty {
-                let sample = unreadable.prefix(2).map { "\($0.name): \($0.error ?? "unreadable")" }.joined(separator: "; ")
-                return (false, "Could not inspect \(unreadable.count) sideloaded app(s) (\(sample)).")
-            }
-            return (true, "No sideloaded app currently carries the free-profile validation marker.")
-        }
+    /// Clear `com.apple.installd.validatedByFreeProfile` across a batch of
+    /// bundle paths using at most one ownership repair pass for all blocked paths.
+    static func removeValidationXattrs(at paths: [String]) -> (cleared: Int, failed: [String]) {
+        let unique = Array(Set(paths)).sorted()
+        guard !unique.isEmpty else { return (0, []) }
+
+        var blocked: [String] = []
         var cleared = 0
         var failed: [String] = []
-        for app in targets {
-            if let error = removeValidationXattr(at: app.id) {
-                failed.append("\(app.name): \(error)")
+
+        for path in unique {
+            let first = attemptRemoveXattr(path)
+            if first.error == nil {
+                if let verifyErr = verifyRemoved(path) {
+                    failed.append("\((path as NSString).lastPathComponent): \(verifyErr)")
+                } else {
+                    cleared += 1
+                }
+            } else if first.code == EACCES || first.code == EPERM {
+                blocked.append(path)
             } else {
-                cleared += 1
+                failed.append("\((path as NSString).lastPathComponent): \(first.error ?? "unknown error")")
             }
         }
-        if failed.isEmpty {
-            let warn = unreadable.isEmpty ? "" : " (\(unreadable.count) other app(s) could not be inspected.)"
-            return (true, "Cleared the validation marker from \(cleared) app(s). Opening a blocked app again should skip the 3-app limit.\(warn)")
+
+        if !blocked.isEmpty {
+            let ownNote = FileTools.makeWritable(items: blocked, forceItems: true)
+            for path in blocked {
+                ensureExecutableBundleMode(path)
+            }
+            sync()
+            for path in blocked {
+                let retry = attemptRemoveXattr(path)
+                if let err = retry.error {
+                    let suffix = (ownNote?.isEmpty == false) ? " [ownership: \(ownNote!)]" : ""
+                    failed.append("\((path as NSString).lastPathComponent): \(err) (errno \(retry.code))\(suffix)")
+                    continue
+                }
+                if let verifyErr = verifyRemoved(path) {
+                    failed.append("\((path as NSString).lastPathComponent): \(verifyErr)")
+                } else {
+                    cleared += 1
+                }
+            }
         }
-        if cleared == 0 {
-            return (false, "No apps were changed. " + failed.joined(separator: "; "))
+
+        if cleared > 0 {
+            sync()
+            PendingChange.post(subsystem: "App Install Limit", kind: .appRelaunch)
         }
-        return (false, "Cleared \(cleared) app(s). Failed: " + failed.joined(separator: "; "))
+        return (cleared, failed)
+    }
+
+    static func removeValidationXattr(at path: String) -> String? {
+        let targets = [path] + nestedExtensionPaths(in: path)
+        let res = removeValidationXattrs(at: targets)
+        return res.failed.first
+    }
+
+    static func bypass(app: InstalledAppEntry) -> (ok: Bool, message: String) {
+        let targets = app.allTargetPaths.isEmpty ? [app.id] : app.allTargetPaths
+        let res = removeValidationXattrs(at: targets)
+        if res.failed.isEmpty {
+            return (true, "Cleared validation marker on \(app.name) (\(res.cleared) bundle target(s)).")
+        }
+        return (false, "Cleared \(res.cleared) target(s) on \(app.name). Failed: \(res.failed.prefix(2).joined(separator: "; "))")
+    }
+
+    static func bypassAll() -> (ok: Bool, message: String) {
+        let allApps = scan()
+        let targets = allApps.flatMap(\.allTargetPaths)
+        guard !targets.isEmpty else {
+            return (true, "No sideloaded app or extension currently carries the free-profile validation marker.")
+        }
+        let res = removeValidationXattrs(at: targets)
+        if res.failed.isEmpty {
+            return (true, "Cleared the validation marker from \(res.cleared) bundle target(s) in one pass. Retry installing or reboot if installd cached the previous count.")
+        }
+        if res.cleared == 0 {
+            return (false, "No targets were changed. " + res.failed.prefix(3).joined(separator: "; "))
+        }
+        return (false, "Cleared \(res.cleared) target(s). Failed: " + res.failed.prefix(3).joined(separator: "; "))
     }
 }
 
@@ -142,7 +250,9 @@ final class AppLimitStore: ObservableObject {
 
     private var scanGeneration = 0
 
-    var markedCount: Int { apps.filter(\.hasValidationXattr).count }
+    var markedCount: Int { apps.filter { $0.totalMarkedTargets > 0 }.count }
+    var unreadableCount: Int { apps.filter { $0.error != nil }.count }
+    var actionableCount: Int { apps.filter { $0.totalMarkedTargets > 0 || $0.error != nil }.count }
 
     func refresh() {
         guard !isBusy else { return }
@@ -161,13 +271,21 @@ final class AppLimitStore: ObservableObject {
     }
 
     func bypassAll() {
+        runAction { AppLimitOps.bypassAll() }
+    }
+
+    func bypassSingle(_ app: InstalledAppEntry) {
+        runAction { AppLimitOps.bypass(app: app) }
+    }
+
+    private func runAction(_ work: @escaping () -> (ok: Bool, message: String)) {
         guard !isBusy else { return }
         scanGeneration += 1
         isBusy = true
         isScanning = false
         banner = nil
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = AppLimitOps.bypassAll()
+            let result = work()
             let scannedApps = AppLimitOps.scan()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }

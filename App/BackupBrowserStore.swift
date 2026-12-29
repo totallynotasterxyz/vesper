@@ -47,7 +47,9 @@ enum BackupBrowserOps {
         "LockScreenDuration": "Lock Screen Duration",
         "HiddenIcons": "Hidden Icons",
         "OTA": "OTA Extras",
-        "ScreenTime": "Screen Time"
+        "ScreenTime": "Screen Time",
+        "PlistEditor": "Plist Editor",
+        "Ringtones": "Ringtones"
     ]
 
     static func title(for folder: String) -> String {
@@ -427,6 +429,15 @@ struct BackupBrowserView: View {
                 .foregroundStyle(VColor.muted)
             }
             Spacer(minLength: 6)
+            ShareLink(item: item.url) {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(VColor.info)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Export backup \(displayName(item.name))")
             Button {
                 pendingItem = item
             } label: {

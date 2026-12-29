@@ -599,6 +599,7 @@ extension MisDBSQL {
                 : " Rolling back from the safety backup failed; restore it manually from \(safetyBackup.url.path)."
             return (false, annotate("Restore wrote mis.db on \(target.label) but verification failed: \(error).\(rollbackNote)", with: ownNote))
         }
+        PendingChange.post(subsystem: "Mis.db", kind: .reboot)
         return (true, "Restored \(target.label) mis.db from backup \(backupName). Reboot or relaunch affected apps to be safe.")
     }
 }

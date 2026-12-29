@@ -253,6 +253,82 @@ enum PrefFiles {
         ]
     )
 
+    static let controlCenter = PrefFileDef(
+        id: "controlcenter",
+        title: "Control Center",
+        subtitle: "Control Center layout and debugging switches in com.apple.control-center.plist.",
+        icon: "switch.2",
+        path: managed + "com.apple.control-center.plist",
+        rootKey: nil,
+        risky: false,
+        groups: [
+            PrefGroupDef(id: "cc-ui", title: "Control Center", toggles: [
+                boolToggle("CCUIEnableExpandedStatusBar", "Expanded status bar",
+                           "Shows expanded status bar metadata inside Control Center."),
+                boolToggle("CCUIEnableConnectivityDebug", "Connectivity debug view",
+                           "Enables extra diagnostic info in the connectivity module.")
+            ])
+        ]
+    )
+
+    static let safari = PrefFileDef(
+        id: "safari",
+        title: "Safari Developer",
+        subtitle: "Web Inspector and internal switches in com.apple.mobilesafari.plist.",
+        icon: "safari",
+        path: managed + "com.apple.mobilesafari.plist",
+        rootKey: nil,
+        risky: false,
+        groups: [
+            PrefGroupDef(id: "safari-dev", title: "Developer", toggles: [
+                boolToggle("WebKitDeveloperExtrasEnabledPreferenceKey", "WebKit developer extras",
+                           "Enables WebKit inspector and developer extras in Safari."),
+                boolToggle("DebugMenuEnabled", "Safari debug menu",
+                           "Exposes Safari's internal debug menu where supported."),
+                boolToggle("EnableTabOverviewDebug", "Tab overview debug overlay",
+                           "Shows layout diagnostics in the tab switcher.")
+            ])
+        ]
+    )
+
+    static let camera = PrefFileDef(
+        id: "camera",
+        title: "Camera",
+        subtitle: "Composition and capture switches in com.apple.camera.plist.",
+        icon: "camera",
+        path: managed + "com.apple.camera.plist",
+        rootKey: nil,
+        risky: false,
+        groups: [
+            PrefGroupDef(id: "camera-ui", title: "Capture & Grid", toggles: [
+                boolToggle("CAMUserPreferenceShowGridOverlay", "Always show composition grid",
+                           "Turns on the rule-of-thirds grid overlay in Camera."),
+                boolToggle("CAMUserPreferenceShowHorizonLevelView", "Show horizon level",
+                           "Displays the level indicator when framing photos."),
+                boolToggle("CAMUserPreferenceEnableSuperWideAutoMacro", "Macro control toggle",
+                           "Exposes manual macro switching controls on supported lenses.")
+            ])
+        ]
+    )
+
+    static let uiKit = PrefFileDef(
+        id: "uikit",
+        title: "UIKit & Debugging",
+        subtitle: "System-wide UIKit diagnostics in com.apple.UIKit.plist.",
+        icon: "rectangle.3.group",
+        path: managed + "com.apple.UIKit.plist",
+        rootKey: nil,
+        risky: false,
+        groups: [
+            PrefGroupDef(id: "uikit-debug", title: "UIKit", toggles: [
+                boolToggle("UIViewShowAlignmentRects", "Show alignment rectangles",
+                           "Draws alignment boxes around UIKit views for layout inspection."),
+                boolToggle("UIKeyboardShowPredictionBar", "Force predictive text bar",
+                           "Keeps the keyboard predictive bar visible across apps.")
+            ])
+        ]
+    )
+
     static let mobileGestalt = PrefFileDef(
         id: "gestalt",
         title: "MobileGestalt",
@@ -310,13 +386,17 @@ enum PrefFiles {
     )
 
     static let all: [PrefFileDef] = [
-        global, springBoard, pasteboard, appStore, notes, backboardd, coreMotion, sharingd, mobileGestalt
+        global, springBoard, pasteboard, appStore, notes, backboardd, coreMotion, sharingd,
+        controlCenter, safari, camera, uiKit, mobileGestalt
     ]
 
     static let byID: [String: PrefFileDef] = Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0) })
 
     /// Files shown together in the SpringBoard & UI section of the Mods list.
-    static let uiFiles: [PrefFileDef] = [global, springBoard, pasteboard, appStore, notes, backboardd, coreMotion, sharingd]
+    static let uiFiles: [PrefFileDef] = [
+        global, springBoard, pasteboard, appStore, notes, backboardd, coreMotion, sharingd,
+        controlCenter, safari, camera, uiKit
+    ]
 }
 
 // MARK: - Plist operations
@@ -693,6 +773,8 @@ final class PrefsStore: ObservableObject {
                 return
             }
             VesperNotify.flushCfprefsd()
+            PendingChange.post(subsystem: def.title, kind: .reboot)
+            NotificationCenter.default.post(name: .vesperBackupsDidChange, object: nil)
             if fileID == PrefFiles.global.id {
                 NotificationCenter.default.post(name: .vesperGlobalPrefsDidChange, object: nil)
             }
@@ -702,6 +784,96 @@ final class PrefsStore: ObservableObject {
                                   ok: true, message: "Applied. Reboot the device to load the new preferences.")
             }
         }
+    }
+
+    /// Synchronous, backup-verified batch write used by ModPresetsStore.
+    nonisolated static func applyBatch(def: PrefFileDef, changes: [String: Bool]) -> (ok: Bool, message: String) {
+        guard !changes.isEmpty else { return (true, "No changes for \(def.title).") }
+        let fm = FileManager.default
+        let target = def.path
+        let existing = fm.fileExists(atPath: target)
+        let liveData: Data?
+        let working: NSMutableDictionary
+        var originalFormat: PropertyListSerialization.PropertyListFormat = .binary
+        if existing {
+            guard let parsed = FileTools.readMutablePlistWithFormat(target) else {
+                return (false, "\(def.title): plist is empty, unreadable, or invalid.")
+            }
+            liveData = parsed.data
+            working = parsed.dict
+            originalFormat = parsed.format
+        } else {
+            liveData = nil
+            working = NSMutableDictionary()
+        }
+        guard let root = PrefsOps.root(from: working, rootKey: def.rootKey) else {
+            return (false, "\(def.title): missing root dictionary.")
+        }
+        let backupURL = backupURL(for: def)
+        let markerURL = missingMarkerURL(for: def)
+        var stockRoot: NSDictionary? = nil
+        if def.rootKey != nil {
+            let stockBytes = FileTools.readData(backupURL.path) ?? liveData
+            if let stockBytes,
+               let parsedStock = try? PropertyListSerialization.propertyList(
+                from: stockBytes, options: [], format: nil
+               ) as? NSDictionary {
+                stockRoot = parsedStock[def.rootKey!] as? NSDictionary
+            }
+        }
+        var touched = 0
+        for toggle in def.allToggles {
+            guard let desired = changes[toggle.id] else { continue }
+            PrefsOps.apply(toggle, on: desired, to: root, stockRoot: stockRoot)
+            touched += 1
+        }
+        guard touched > 0 else { return (true, "No matching toggles in \(def.title).") }
+        if def.rootKey != nil && root.count == 0 {
+            return (false, "\(def.title): refusing to write empty root dictionary.")
+        }
+        let newData: Data
+        switch FileTools.serializePlist(working, format: originalFormat) {
+        case .success(let data): newData = data
+        case .failure(let err): return (false, "\(def.title): \(err)")
+        }
+        if let err = FileTools.ensureDirectory(backupDirectory()) {
+            return (false, "\(def.title): could not create backup dir (\(err))")
+        }
+        let hasBackup = isValidBackupPlist(at: backupURL) || fm.fileExists(atPath: markerURL.path)
+        var createdMarker = false
+        if !hasBackup {
+            if let liveData {
+                if FileTools.overwriteInPlace(path: backupURL.path, data: liveData, createIfMissing: true, mode: 0o600) != nil
+                    || FileTools.readData(backupURL.path) != liveData {
+                    try? fm.removeItem(atPath: backupURL.path)
+                    return (false, "\(def.title): backup failed.")
+                }
+            } else {
+                let markerData = Data("created by Vesper".utf8)
+                if FileTools.overwriteInPlace(path: markerURL.path, data: markerData, createIfMissing: true, mode: 0o600) != nil {
+                    try? fm.removeItem(atPath: markerURL.path)
+                    return (false, "\(def.title): could not write missing marker.")
+                }
+                createdMarker = true
+            }
+        }
+        if let err = FileTools.overwriteInPlace(path: target, data: newData, createIfMissing: true, mode: 0o644) {
+            let rb = rollback(target: target, original: liveData)
+            if createdMarker && rb { try? fm.removeItem(atPath: markerURL.path) }
+            return (false, "\(def.title): write failed (\(err))")
+        }
+        guard FileTools.readData(target) == newData else {
+            let rb = rollback(target: target, original: liveData)
+            if createdMarker && rb { try? fm.removeItem(atPath: markerURL.path) }
+            return (false, "\(def.title): read-back did not match.")
+        }
+        VesperNotify.flushCfprefsd()
+        PendingChange.post(subsystem: def.title, kind: .reboot)
+        NotificationCenter.default.post(name: .vesperBackupsDidChange, object: nil)
+        if def.id == PrefFiles.global.id {
+            NotificationCenter.default.post(name: .vesperGlobalPrefsDidChange, object: nil)
+        }
+        return (true, "\(def.title): applied \(touched) toggle(s).")
     }
 
     private nonisolated static func rollback(target: String, original: Data?) -> Bool {
@@ -783,6 +955,7 @@ final class PrefsStore: ObservableObject {
                     message = "Restored the original \(target) from Vesper's backup."
                     _ = FileTools.removeItem(atPath: markerURL.path)
                     VesperNotify.flushCfprefsd()
+                    PendingChange.post(subsystem: def.title, kind: .reboot)
                     if fileID == PrefFiles.global.id {
                         NotificationCenter.default.post(name: .vesperGlobalPrefsDidChange, object: nil)
                     }

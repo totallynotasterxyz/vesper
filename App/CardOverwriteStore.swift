@@ -429,6 +429,7 @@ extension CardOverwriteOps {
             written.append((path: targetPath, original: original))
         }
         let cacheNote = clearCache(for: card).map { " Cache cleanup warning: \($0)." } ?? ""
+        PendingChange.post(subsystem: "Card Overwrite", kind: .appRelaunch)
         return CardOperationResult(ok: true, message: "Replaced \(written.count) card artwork file(s). Close Wallet or reboot if the old artwork is cached.\(cacheNote)")
     }
 
@@ -462,6 +463,7 @@ extension CardOverwriteOps {
         }
         let cacheNote = clearCache(for: card).map { " Cache cleanup warning: \($0)." } ?? ""
         if failures.isEmpty {
+            PendingChange.post(subsystem: "Card Overwrite", kind: .appRelaunch)
             return CardOperationResult(ok: true, message: "Restored \(restored) original card image(s).\(cacheNote)")
         }
         return CardOperationResult(ok: false, message: "Restored \(restored), failed \(failures.count): \(failures.prefix(2).joined(separator: "; "))\(cacheNote)")
@@ -494,6 +496,7 @@ extension CardOverwriteOps {
             return CardOperationResult(ok: false, message: "Write failed: \(error)")
         }
         let cacheNote = clearCache(for: card).map { " Cache cleanup warning: \($0)." } ?? ""
+        PendingChange.post(subsystem: "Card Overwrite", kind: .appRelaunch)
         return CardOperationResult(ok: true, message: (trimmed.isEmpty
             ? "Removed the card number suffix."
             : "Card number suffix updated to \(trimmed).") + cacheNote)
@@ -520,6 +523,7 @@ extension CardOverwriteOps {
             return CardOperationResult(ok: false, message: "Restore failed: \(error)")
         }
         let cacheNote = clearCache(for: card).map { " Cache cleanup warning: \($0)." } ?? ""
+        PendingChange.post(subsystem: "Card Overwrite", kind: .appRelaunch)
         return CardOperationResult(ok: true, message: "Original pass.json restored.\(cacheNote)")
     }
 }

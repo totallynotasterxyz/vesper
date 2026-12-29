@@ -17,6 +17,49 @@ struct ModsSheet: View {
     @EnvironmentObject private var deviceInfo: DeviceInfoStore
     @EnvironmentObject private var backupBrowser: BackupBrowserStore
     @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+
+    private var trimmedQuery: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func matches(_ fields: String...) -> Bool {
+        let q = trimmedQuery
+        guard !q.isEmpty else { return true }
+        return fields.contains { $0.localizedCaseInsensitiveContains(q) }
+    }
+
+    private struct PrefToggleHit: Identifiable {
+        let file: PrefFileDef
+        let toggle: PrefToggleDef
+        var id: String { "\(file.id):\(toggle.id)" }
+    }
+
+    private var matchingPrefToggles: [PrefToggleHit] {
+        let q = trimmedQuery
+        guard !q.isEmpty else { return [] }
+        var hits: [PrefToggleHit] = []
+        for file in PrefFiles.all {
+            for toggle in file.allToggles {
+                if toggle.title.localizedCaseInsensitiveContains(q)
+                    || toggle.detail.localizedCaseInsensitiveContains(q)
+                    || toggle.keys.contains(where: { $0.localizedCaseInsensitiveContains(q) }) {
+                    hits.append(PrefToggleHit(file: file, toggle: toggle))
+                }
+            }
+        }
+        return hits
+    }
+
+    private var matchingDaemons: [DaemonGroup] {
+        let q = trimmedQuery
+        guard !q.isEmpty else { return [] }
+        return DaemonCatalog.groups.filter { group in
+            group.title.localizedCaseInsensitiveContains(q)
+                || group.summary.localizedCaseInsensitiveContains(q)
+                || group.labels.contains { $0.localizedCaseInsensitiveContains(q) }
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -38,163 +81,41 @@ struct ModsSheet: View {
                                       text: "Prepare access first. Reads show as locked and edits stay disabled until the sandbox escape is live.")
                         }
 
-                        section("Signing & Revocation") {
-                            NavigationLink {
-                                MisDBView()
-                            } label: {
-                                ModRow(icon: "externaldrive.badge.checkmark",
-                                       title: "Mis.db bypass",
-                                       detail: "Revoke and expiry triggers in mis.db (MissedRevoke for iOS 26+).",
-                                       badge: misBadgeText, badgeTint: misBadgeTint,
-                                       locked: !access.isReady)
-                            }
-                            .buttonStyle(.plain)
+                        PendingRebootBanner()
 
-                            NavigationLink {
-                                AppLimitView()
-                            } label: {
-                                ModRow(icon: "square.stack.3d.up",
-                                       title: "App install limit",
-                                       detail: "Remove the free-profile validation xattr from sideloaded apps (3-app bypass).",
-                                       badge: appLimitBadgeText, badgeTint: appLimitBadgeTint,
-                                       locked: !access.isReady)
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        section("SpringBoard & UI") {
-                            ForEach(PrefFiles.uiFiles) { file in
-                                NavigationLink {
-                                    PrefsFileView(fileID: file.id)
+                        HStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(VColor.muted)
+                            TextField("Search mods, toggles, or daemons…", text: $query)
+                                .font(.system(size: 14))
+                                .foregroundStyle(VColor.text)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                            if !query.isEmpty {
+                                Button {
+                                    query = ""
                                 } label: {
-                                    ModRow(icon: file.icon,
-                                           title: file.title,
-                                           detail: file.subtitle,
-                                           badge: prefBadge(for: file),
-                                           badgeTint: prefBadgeTint(for: file),
-                                           locked: !access.isReady)
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(VColor.muted)
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel("Clear search")
                             }
                         }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.panel))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
 
-                        section("Device") {
-                            NavigationLink {
-                                DeviceInfoView()
-                            } label: {
-                                ModRow(icon: "iphone.gen3",
-                                       title: "Device Info",
-                                       detail: "Read-only snapshot of hardware, storage, battery, thermal state and Terminus diagnostics. Never edits system files.",
-                                       badge: "Read-only", badgeTint: VColor.info,
-                                       locked: false)
-                            }
-                            .buttonStyle(.plain)
-
-                            NavigationLink {
-                                PrefsFileView(fileID: PrefFiles.mobileGestalt.id)
-                            } label: {
-                                ModRow(icon: PrefFiles.mobileGestalt.icon,
-                                       title: "MobileGestalt tweaks",
-                                       detail: "Dynamic Island, Always On Display, Apple Intelligence, region and internal flags.",
-                                       badge: "Risky", badgeTint: VColor.danger,
-                                       locked: !access.isReady)
-                            }
-                            .buttonStyle(.plain)
+                        if trimmedQuery.isEmpty {
+                            allSections
+                        } else {
+                            searchResultsView
                         }
 
-                        section("Lock Screen & Wallet") {
-                            NavigationLink {
-                                PasscodeThemeView()
-                            } label: {
-                                ModRow(icon: "keypad",
-                                       title: "Passcode Theme",
-                                       detail: "Replace the Lock Screen keypad glyphs in the TelephonyUI cache. Backed up and verified.",
-                                       badge: passcodeBadgeText, badgeTint: passcodeBadgeTint,
-                                       locked: !access.isReady)
-                            }
-                            .buttonStyle(.plain)
-
-                            NavigationLink {
-                                CardOverwriteView()
-                            } label: {
-                                ModRow(icon: "creditcard",
-                                       title: "Card Overwrite",
-                                       detail: "Replace Wallet card artwork and edit the card number suffix in pass.json.",
-                                       badge: cardBadgeText, badgeTint: cardBadgeTint,
-                                       locked: !access.isReady)
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        section("System") {
-                            NavigationLink {
-                                LaunchdView()
-                            } label: {
-                                ModRow(icon: "gearshape.2",
-                                       title: "OTA & Screen Time",
-                                       detail: "Disable update daemons or Screen Time through launchd's disabled.plist.",
-                                       badge: launchdBadgeText, badgeTint: launchdBadgeTint,
-                                       locked: !access.isReady)
-                            }
-                            .buttonStyle(.plain)
-
-                            NavigationLink {
-                                SystemTweaksView()
-                            } label: {
-                                ModRow(icon: "wrench.and.screwdriver",
-                                       title: "System Tweaks",
-                                       detail: "Supervision, watch pairing override, call-recording sounds, Lock Screen duration and hidden icons.",
-                                       badge: systemBadgeText, badgeTint: systemBadgeTint,
-                                       locked: !access.isReady)
-                            }
-                            .buttonStyle(.plain)
-
-                            NavigationLink {
-                                DaemonManagerView()
-                            } label: {
-                                ModRow(icon: "list.bullet.rectangle.portrait",
-                                       title: "Daemon Manager",
-                                       detail: "Disable curated launchd service groups in disabled.plist, from Software Updates to Siri and Thermal Monitor.",
-                                       badge: daemonBadgeText, badgeTint: daemonBadgeTint,
-                                       locked: !access.isReady)
-                            }
-                            .buttonStyle(.plain)
-
-                            NavigationLink {
-                                CacheCleanerView()
-                            } label: {
-                                ModRow(icon: "internaldrive",
-                                       title: "Cache Cleaner",
-                                       detail: "Clear third-party app Library/Caches folders and delete .ips/.crash logs without taking backups — deletion is confirmed first.",
-                                       badge: cacheBadgeText, badgeTint: cacheBadgeTint,
-                                       locked: !access.isReady)
-                            }
-                            .buttonStyle(.plain)
-
-                            NavigationLink {
-                                VarCleanView()
-                            } label: {
-                                ModRow(icon: "sparkles",
-                                       title: "VarClean",
-                                       detail: "Scan and delete leftovers from known jailbreak and tweak tools under /var. Nothing is pre-selected.",
-                                       badge: varCleanBadgeText, badgeTint: varCleanBadgeTint,
-                                       locked: !access.isReady)
-                            }
-                            .buttonStyle(.plain)
-
-                            NavigationLink {
-                                BackupBrowserView()
-                            } label: {
-                                ModRow(icon: "archivebox",
-                                       title: "Backup Browser",
-                                       detail: "Browse and delete saved originals in Documents/ModBackups with sizes and dates. Live files are never touched.",
-                                       badge: backupBadgeText, badgeTint: backupBadgeTint,
-                                       locked: false)
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        Text("New to Vesper? The Mods list mirrors lara-f2's file-based tweaks: Liquid Glass, MobileGestalt, hidden icons, OTA, Screen Time, 3-app bypass, unblacklist, Passcode Theme, Card Overwrite, Supervision, Watch Pairing, Lock Screen Duration, Daemon Manager, Cache Cleaner and VarClean — plus Mis.db triggers for iOS 27.")
+                        Text("New to Vesper? The Mods hub combines file-based UI, preference, daemon, Wallet, Passcode, Ringtone, Plist Editor, App Inspector, Mod Presets, Cache Cleaner, VarClean, and Mis.db tools for iOS 27.")
                             .font(.system(size: 12))
                             .foregroundStyle(VColor.muted.opacity(0.85))
                             .fixedSize(horizontal: false, vertical: true)
@@ -234,6 +155,403 @@ struct ModsSheet: View {
             prefs.refresh()
             launchd.refresh()
             backupBrowser.refresh()
+        }
+    }
+
+    @ViewBuilder
+    private var allSections: some View {
+        section("Signing & Revocation") {
+            NavigationLink {
+                MisDBView()
+            } label: {
+                ModRow(icon: "externaldrive.badge.checkmark",
+                       title: "Mis.db bypass",
+                       detail: "Revoke and expiry triggers in mis.db (MissedRevoke for iOS 26+).",
+                       badge: misBadgeText, badgeTint: misBadgeTint,
+                       locked: !access.isReady)
+            }
+            .buttonStyle(.plain)
+
+            NavigationLink {
+                AppLimitView()
+            } label: {
+                ModRow(icon: "square.stack.3d.up",
+                       title: "App install limit",
+                       detail: "Remove the free-profile validation xattr from sideloaded apps (3-app bypass).",
+                       badge: appLimitBadgeText, badgeTint: appLimitBadgeTint,
+                       locked: !access.isReady)
+            }
+            .buttonStyle(.plain)
+
+            NavigationLink {
+                AppInspectorView()
+            } label: {
+                ModRow(icon: "app.badge.checkmark",
+                       title: "Apps & Profiles",
+                       detail: "Inspect installed bundles, provisioning profile expiry, team IDs, entitlements, and per-app cache size.",
+                       badge: access.isReady ? "Inspector" : "Locked",
+                       badgeTint: access.isReady ? VColor.info : VColor.muted,
+                       locked: !access.isReady)
+            }
+            .buttonStyle(.plain)
+        }
+
+        section("SpringBoard & UI") {
+            ForEach(PrefFiles.uiFiles) { file in
+                NavigationLink {
+                    PrefsFileView(fileID: file.id)
+                } label: {
+                    ModRow(icon: file.icon,
+                           title: file.title,
+                           detail: file.subtitle,
+                           badge: prefBadge(for: file),
+                           badgeTint: prefBadgeTint(for: file),
+                           locked: !access.isReady)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+
+        section("Device") {
+            NavigationLink {
+                DeviceInfoView()
+            } label: {
+                ModRow(icon: "iphone.gen3",
+                       title: "Device Info",
+                       detail: "Read-only snapshot of hardware, storage, battery, thermal state and Terminus diagnostics. Never edits system files.",
+                       badge: "Read-only", badgeTint: VColor.info,
+                       locked: false)
+            }
+            .buttonStyle(.plain)
+
+            NavigationLink {
+                PrefsFileView(fileID: PrefFiles.mobileGestalt.id)
+            } label: {
+                ModRow(icon: PrefFiles.mobileGestalt.icon,
+                       title: "MobileGestalt tweaks",
+                       detail: "Dynamic Island, Always On Display, Apple Intelligence, region and internal flags.",
+                       badge: "Risky", badgeTint: VColor.danger,
+                       locked: !access.isReady)
+            }
+            .buttonStyle(.plain)
+        }
+
+        section("Lock Screen & Wallet") {
+            NavigationLink {
+                PasscodeThemeView()
+            } label: {
+                ModRow(icon: "keypad",
+                       title: "Passcode Theme",
+                       detail: "Replace the Lock Screen keypad glyphs in the TelephonyUI cache. Backed up and verified.",
+                       badge: passcodeBadgeText, badgeTint: passcodeBadgeTint,
+                       locked: !access.isReady)
+            }
+            .buttonStyle(.plain)
+
+            NavigationLink {
+                CardOverwriteView()
+            } label: {
+                ModRow(icon: "creditcard",
+                       title: "Card Overwrite",
+                       detail: "Replace Wallet card artwork and edit the card number suffix in pass.json.",
+                       badge: cardBadgeText, badgeTint: cardBadgeTint,
+                       locked: !access.isReady)
+            }
+            .buttonStyle(.plain)
+
+            NavigationLink {
+                RingtoneManagerView()
+            } label: {
+                ModRow(icon: "bell.and.waves.left.and.right",
+                       title: "Ringtones",
+                       detail: "Import, preview, and manage custom .m4r/.m4a ringtones synced with Ringtones.plist.",
+                       badge: access.isReady ? "Audio" : "Locked",
+                       badgeTint: access.isReady ? VColor.copper : VColor.muted,
+                       locked: !access.isReady)
+            }
+            .buttonStyle(.plain)
+        }
+
+        section("System") {
+            NavigationLink {
+                LaunchdView()
+            } label: {
+                ModRow(icon: "gearshape.2",
+                       title: "OTA & Screen Time",
+                       detail: "Disable update daemons or Screen Time through launchd's disabled.plist.",
+                       badge: launchdBadgeText, badgeTint: launchdBadgeTint,
+                       locked: !access.isReady)
+            }
+            .buttonStyle(.plain)
+
+            NavigationLink {
+                SystemTweaksView()
+            } label: {
+                ModRow(icon: "wrench.and.screwdriver",
+                       title: "System Tweaks",
+                       detail: "Supervision, watch pairing override, call-recording sounds, Lock Screen duration and hidden icons.",
+                       badge: systemBadgeText, badgeTint: systemBadgeTint,
+                       locked: !access.isReady)
+            }
+            .buttonStyle(.plain)
+
+            NavigationLink {
+                DaemonManagerView()
+            } label: {
+                ModRow(icon: "list.bullet.rectangle.portrait",
+                       title: "Daemon Manager",
+                       detail: "Disable curated launchd service groups in disabled.plist, from Software Updates to Siri and Thermal Monitor.",
+                       badge: daemonBadgeText, badgeTint: daemonBadgeTint,
+                       locked: !access.isReady)
+            }
+            .buttonStyle(.plain)
+
+            NavigationLink {
+                PlistBrowserView()
+            } label: {
+                ModRow(icon: "doc.text.magnifyingglass",
+                       title: "Plist Editor",
+                       detail: "Browse, inspect, and edit scalar keys in /var/Managed Preferences and /var/mobile/Library/Preferences.",
+                       badge: access.isReady ? "Raw" : "Locked",
+                       badgeTint: access.isReady ? VColor.copper : VColor.muted,
+                       locked: !access.isReady)
+            }
+            .buttonStyle(.plain)
+
+            NavigationLink {
+                ModPresetsView()
+            } label: {
+                ModRow(icon: "square.and.arrow.down.on.square",
+                       title: "Mod Presets",
+                       detail: "Export, import, and apply portable JSON presets for preference tweaks and daemon groups.",
+                       badge: access.isReady ? "JSON" : "Locked",
+                       badgeTint: access.isReady ? VColor.info : VColor.muted,
+                       locked: !access.isReady)
+            }
+            .buttonStyle(.plain)
+
+            NavigationLink {
+                CacheCleanerView()
+            } label: {
+                ModRow(icon: "internaldrive",
+                       title: "Cache Cleaner",
+                       detail: "Clear third-party app Library/Caches folders and delete .ips/.crash logs without taking backups — deletion is confirmed first.",
+                       badge: cacheBadgeText, badgeTint: cacheBadgeTint,
+                       locked: !access.isReady)
+            }
+            .buttonStyle(.plain)
+
+            NavigationLink {
+                VarCleanView()
+            } label: {
+                ModRow(icon: "sparkles",
+                       title: "VarClean",
+                       detail: "Scan and delete leftovers from known environment and tweak tools under /var. Nothing is pre-selected.",
+                       badge: varCleanBadgeText, badgeTint: varCleanBadgeTint,
+                       locked: !access.isReady)
+            }
+            .buttonStyle(.plain)
+
+            NavigationLink {
+                BackupBrowserView()
+            } label: {
+                ModRow(icon: "archivebox",
+                       title: "Backup Browser",
+                       detail: "Browse, export, and delete saved originals in Documents/ModBackups with sizes and dates. Live files are never touched.",
+                       badge: backupBadgeText, badgeTint: backupBadgeTint,
+                       locked: false)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    @ViewBuilder
+    private var searchResultsView: some View {
+        let prefHits = matchingPrefToggles
+        let daemonHits = matchingDaemons
+        let matchingPrefFiles = PrefFiles.all.filter { matches($0.title, $0.subtitle, $0.path) }
+
+        let showMis = matches("Mis.db bypass", "revoke", "expiry", "sqlite", "triggers")
+        let showLimit = matches("App install limit", "3-app", "sideload", "xattr")
+        let showApps = matches("Apps & Profiles", "provisioning", "certificate", "entitlements", "bundle", "inspector")
+        let showDevice = matches("Device Info", "hardware", "battery", "storage", "thermal")
+        let showPasscode = matches("Passcode Theme", "keypad", "lock screen", "telephonyui")
+        let showCard = matches("Card Overwrite", "wallet", "pass.json", "artwork")
+        let showRingtones = matches("Ringtones", "m4r", "m4a", "tone", "audio", "sound")
+        let showLaunchd = matches("OTA & Screen Time", "update", "launchd", "disabled.plist")
+        let showSysTweaks = matches("System Tweaks", "supervision", "watch pairing", "call recording", "lock screen duration", "hidden icons")
+        let showDaemons = matches("Daemon Manager", "launchd", "services", "daemons")
+        let showPlist = matches("Plist Editor", "preferences", "property list", "raw", "xml")
+        let showPresets = matches("Mod Presets", "json", "export", "import", "profile", "bundle")
+        let showCache = matches("Cache Cleaner", "caches", "ips", "crash logs")
+        let showVarClean = matches("VarClean", "residue", "leftovers", "var")
+        let showBackups = matches("Backup Browser", "modbackups", "restore", "export")
+
+        let hasAnyMod = showMis || showLimit || showApps || showDevice || showPasscode || showCard
+            || showRingtones || showLaunchd || showSysTweaks || showDaemons || showPlist
+            || showPresets || showCache || showVarClean || showBackups || !matchingPrefFiles.isEmpty
+
+        if hasAnyMod {
+            section("Matching Mods") {
+                if showMis {
+                    NavigationLink { MisDBView() } label: {
+                        ModRow(icon: "externaldrive.badge.checkmark", title: "Mis.db bypass",
+                               detail: "Revoke and expiry triggers in mis.db.",
+                               badge: misBadgeText, badgeTint: misBadgeTint, locked: !access.isReady)
+                    }.buttonStyle(.plain)
+                }
+                if showLimit {
+                    NavigationLink { AppLimitView() } label: {
+                        ModRow(icon: "square.stack.3d.up", title: "App install limit",
+                               detail: "Remove validation xattr from sideloaded apps.",
+                               badge: appLimitBadgeText, badgeTint: appLimitBadgeTint, locked: !access.isReady)
+                    }.buttonStyle(.plain)
+                }
+                if showApps {
+                    NavigationLink { AppInspectorView() } label: {
+                        ModRow(icon: "app.badge.checkmark", title: "Apps & Profiles",
+                               detail: "Inspect installed bundles, provisioning expiry, and entitlements.",
+                               badge: access.isReady ? "Inspector" : "Locked",
+                               badgeTint: access.isReady ? VColor.info : VColor.muted, locked: !access.isReady)
+                    }.buttonStyle(.plain)
+                }
+                ForEach(matchingPrefFiles) { file in
+                    NavigationLink { PrefsFileView(fileID: file.id) } label: {
+                        ModRow(icon: file.icon, title: file.title, detail: file.subtitle,
+                               badge: file.risky ? "Risky" : prefBadge(for: file),
+                               badgeTint: file.risky ? VColor.danger : prefBadgeTint(for: file),
+                               locked: !access.isReady)
+                    }.buttonStyle(.plain)
+                }
+                if showDevice {
+                    NavigationLink { DeviceInfoView() } label: {
+                        ModRow(icon: "iphone.gen3", title: "Device Info",
+                               detail: "Read-only hardware, storage, battery and diagnostics snapshot.",
+                               badge: "Read-only", badgeTint: VColor.info, locked: false)
+                    }.buttonStyle(.plain)
+                }
+                if showPasscode {
+                    NavigationLink { PasscodeThemeView() } label: {
+                        ModRow(icon: "keypad", title: "Passcode Theme",
+                               detail: "Replace Lock Screen keypad glyphs.",
+                               badge: passcodeBadgeText, badgeTint: passcodeBadgeTint, locked: !access.isReady)
+                    }.buttonStyle(.plain)
+                }
+                if showCard {
+                    NavigationLink { CardOverwriteView() } label: {
+                        ModRow(icon: "creditcard", title: "Card Overwrite",
+                               detail: "Replace Wallet card artwork and card number suffix.",
+                               badge: cardBadgeText, badgeTint: cardBadgeTint, locked: !access.isReady)
+                    }.buttonStyle(.plain)
+                }
+                if showRingtones {
+                    NavigationLink { RingtoneManagerView() } label: {
+                        ModRow(icon: "bell.and.waves.left.and.right", title: "Ringtones",
+                               detail: "Import, preview, and manage custom .m4r/.m4a ringtones.",
+                               badge: access.isReady ? "Audio" : "Locked",
+                               badgeTint: access.isReady ? VColor.copper : VColor.muted, locked: !access.isReady)
+                    }.buttonStyle(.plain)
+                }
+                if showLaunchd {
+                    NavigationLink { LaunchdView() } label: {
+                        ModRow(icon: "gearshape.2", title: "OTA & Screen Time",
+                               detail: "Disable update daemons or Screen Time in disabled.plist.",
+                               badge: launchdBadgeText, badgeTint: launchdBadgeTint, locked: !access.isReady)
+                    }.buttonStyle(.plain)
+                }
+                if showSysTweaks {
+                    NavigationLink { SystemTweaksView() } label: {
+                        ModRow(icon: "wrench.and.screwdriver", title: "System Tweaks",
+                               detail: "Supervision, watch pairing, call recording, lock duration and hidden icons.",
+                               badge: systemBadgeText, badgeTint: systemBadgeTint, locked: !access.isReady)
+                    }.buttonStyle(.plain)
+                }
+                if showDaemons {
+                    NavigationLink { DaemonManagerView() } label: {
+                        ModRow(icon: "list.bullet.rectangle.portrait", title: "Daemon Manager",
+                               detail: "Disable curated launchd service groups.",
+                               badge: daemonBadgeText, badgeTint: daemonBadgeTint, locked: !access.isReady)
+                    }.buttonStyle(.plain)
+                }
+                if showPlist {
+                    NavigationLink { PlistBrowserView() } label: {
+                        ModRow(icon: "doc.text.magnifyingglass", title: "Plist Editor",
+                               detail: "Browse and edit scalar keys in preference plists.",
+                               badge: access.isReady ? "Raw" : "Locked",
+                               badgeTint: access.isReady ? VColor.copper : VColor.muted, locked: !access.isReady)
+                    }.buttonStyle(.plain)
+                }
+                if showPresets {
+                    NavigationLink { ModPresetsView() } label: {
+                        ModRow(icon: "square.and.arrow.down.on.square", title: "Mod Presets",
+                               detail: "Export, import, and apply JSON mod presets.",
+                               badge: access.isReady ? "JSON" : "Locked",
+                               badgeTint: access.isReady ? VColor.info : VColor.muted, locked: !access.isReady)
+                    }.buttonStyle(.plain)
+                }
+                if showCache {
+                    NavigationLink { CacheCleanerView() } label: {
+                        ModRow(icon: "internaldrive", title: "Cache Cleaner",
+                               detail: "Clear third-party app caches and crash logs.",
+                               badge: cacheBadgeText, badgeTint: cacheBadgeTint, locked: !access.isReady)
+                    }.buttonStyle(.plain)
+                }
+                if showVarClean {
+                    NavigationLink { VarCleanView() } label: {
+                        ModRow(icon: "sparkles", title: "VarClean",
+                               detail: "Scan and delete leftovers under /var.",
+                               badge: varCleanBadgeText, badgeTint: varCleanBadgeTint, locked: !access.isReady)
+                    }.buttonStyle(.plain)
+                }
+                if showBackups {
+                    NavigationLink { BackupBrowserView() } label: {
+                        ModRow(icon: "archivebox", title: "Backup Browser",
+                               detail: "Browse, export, and delete backups in Documents/ModBackups.",
+                               badge: backupBadgeText, badgeTint: backupBadgeTint, locked: false)
+                    }.buttonStyle(.plain)
+                }
+            }
+        }
+
+        if !prefHits.isEmpty {
+            section("Preference Toggles (\(prefHits.count))") {
+                ForEach(prefHits.prefix(20)) { hit in
+                    NavigationLink {
+                        PrefsFileView(fileID: hit.file.id)
+                    } label: {
+                        ModRow(icon: hit.file.icon,
+                               title: hit.toggle.title,
+                               detail: "\(hit.file.title) · \(hit.toggle.detail)",
+                               badge: hit.toggle.risky ? "Risky" : nil,
+                               badgeTint: VColor.danger,
+                               locked: !access.isReady)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+
+        if !daemonHits.isEmpty {
+            section("Daemon Groups (\(daemonHits.count))") {
+                ForEach(daemonHits) { group in
+                    NavigationLink {
+                        DaemonManagerView()
+                    } label: {
+                        ModRow(icon: group.symbol,
+                               title: group.title,
+                               detail: group.summary,
+                               badge: group.advanced ? "Advanced" : nil,
+                               badgeTint: VColor.copper,
+                               locked: !access.isReady)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+
+        if !hasAnyMod && prefHits.isEmpty && daemonHits.isEmpty {
+            InsetNote(icon: "magnifyingglass", tint: VColor.muted,
+                      text: "No mods, toggles, or daemons match \"\(trimmedQuery)\".")
         }
     }
 
@@ -472,6 +790,7 @@ struct PrefsFileView: View {
     let fileID: String
     @EnvironmentObject private var access: AccessModel
     @EnvironmentObject private var prefs: PrefsStore
+    @State private var query = ""
     @State private var showApplyConfirm = false
     @State private var showRestoreConfirm = false
 
@@ -517,7 +836,50 @@ struct PrefsFileView: View {
 
                     ModBanner(message: st.message, isError: st.messageIsError)
 
-                    ForEach(def.groups) { group in
+                    if def.allToggles.count > 6 {
+                        HStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(VColor.muted)
+                            TextField("Filter toggles…", text: $query)
+                                .font(.system(size: 14))
+                                .foregroundStyle(VColor.text)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                            if !query.isEmpty {
+                                Button {
+                                    query = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(VColor.muted)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Clear filter")
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.panel))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+                    }
+
+                    let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let visibleGroups: [PrefGroupDef] = q.isEmpty ? def.groups : def.groups.compactMap { group in
+                        let filtered = group.toggles.filter {
+                            $0.title.localizedCaseInsensitiveContains(q)
+                                || $0.detail.localizedCaseInsensitiveContains(q)
+                                || $0.keys.contains(where: { $0.localizedCaseInsensitiveContains(q) })
+                        }
+                        return filtered.isEmpty ? nil : PrefGroupDef(id: group.id, title: group.title, toggles: filtered)
+                    }
+
+                    if visibleGroups.isEmpty {
+                        InsetNote(icon: "magnifyingglass", tint: VColor.muted,
+                                  text: "No toggles match \"\(q)\".")
+                    }
+
+                    ForEach(visibleGroups) { group in
                         VStack(alignment: .leading, spacing: 8) {
                             Text(group.title.uppercased())
                                 .font(.vsMono(10, weight: .semibold))
@@ -590,7 +952,12 @@ struct PrefsFileView: View {
         .toolbarBackground(VColor.ink, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
         .onAppear {
+            query = ""
             prefs.refresh(fileID: fileID)
+        }
+        .onChange(of: fileID) { _, newID in
+            query = ""
+            prefs.refresh(fileID: newID)
         }
         .onChange(of: access.isReady) { _, _ in
             prefs.refresh(fileID: fileID)
@@ -1111,7 +1478,7 @@ struct AppLimitView: View {
                     Text("App install limit")
                         .font(.system(size: 28, weight: .semibold, design: .serif))
                         .foregroundStyle(VColor.text)
-                    ModHeaderText(text: "Sideloaded apps signed with a free profile get the extended attribute com.apple.installd.validatedByFreeProfile. iOS counts those apps against the 3-app limit. Removing the attribute is lara's 3-App Bypass, done here through the sandbox escape.")
+                    ModHeaderText(text: "Sideloaded apps signed with a free profile get com.apple.installd.validatedByFreeProfile on the main .app bundle and any embedded .appex extensions. Removing the attribute across all marked bundles and extensions in one batched ownership pass clears the free-profile counter.")
 
                     if !access.isReady {
                         InsetNote(icon: "lock.fill", tint: VColor.copper,
@@ -1122,15 +1489,15 @@ struct AppLimitView: View {
 
                     VStack(spacing: 9) {
                         KeyRow(label: "SIDELOADED", value: !access.isReady ? "Locked" : (appLimit.isScanning ? "Scanning…" : (appLimit.scanned ? "\(appLimit.apps.count) app(s) with a profile" : "Scanning…")))
-                        KeyRow(label: "MARKED", value: !access.isReady ? "Locked" : "\(appLimit.markedCount) app(s) count against the limit",
-                               tint: !access.isReady ? VColor.muted : (appLimit.markedCount > 0 ? VColor.copper : VColor.signal))
+                        KeyRow(label: "MARKED", value: !access.isReady ? "Locked" : "\(appLimit.markedCount) marked\(appLimit.unreadableCount > 0 ? " · \(appLimit.unreadableCount) unreadable" : "")",
+                               tint: !access.isReady ? VColor.muted : (appLimit.actionableCount > 0 ? VColor.copper : VColor.signal))
                     }
                     .panel(padding: 14)
 
                     if !appLimit.apps.isEmpty {
                         VStack(spacing: 0) {
                             ForEach(Array(appLimit.apps.enumerated()), id: \.element.id) { index, app in
-                                VStack(alignment: .leading, spacing: 4) {
+                                VStack(alignment: .leading, spacing: 6) {
                                     HStack(alignment: .center, spacing: 10) {
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(app.name)
@@ -1140,17 +1507,35 @@ struct AppLimitView: View {
                                                 .font(.vsMono(10.5))
                                                 .foregroundStyle(VColor.muted)
                                                 .lineLimit(1)
+                                            Text("\(app.ownerSummary)\(app.pluginPaths.isEmpty ? "" : " · \(app.pluginPaths.count) ext (\(app.markedPluginPaths.count) marked)")")
+                                                .font(.vsMono(9.5))
+                                                .foregroundStyle(VColor.muted.opacity(0.85))
+                                                .lineLimit(1)
                                         }
-                                        Spacer(minLength: 0)
-                                        Text(app.error != nil ? "Error"
-                                             : (app.hasValidationXattr ? "Marked" : "Clean"))
-                                            .font(.vsMono(9.5, weight: .semibold))
-                                            .foregroundStyle(app.error != nil ? VColor.danger
-                                                             : (app.hasValidationXattr ? VColor.copper : VColor.signal))
-                                            .padding(.horizontal, 7)
-                                            .padding(.vertical, 4)
-                                            .background(Capsule().fill((app.error != nil ? VColor.danger
-                                                                        : (app.hasValidationXattr ? VColor.copper : VColor.signal)).opacity(0.13)))
+                                        Spacer(minLength: 4)
+                                        if app.totalMarkedTargets > 0 || app.error != nil {
+                                            Button {
+                                                appLimit.bypassSingle(app)
+                                            } label: {
+                                                Text(app.error != nil ? "Repair" : "Clear")
+                                                    .font(.vsMono(10, weight: .semibold))
+                                                    .foregroundStyle(VColor.ink)
+                                                    .padding(.horizontal, 9)
+                                                    .padding(.vertical, 6)
+                                                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(VColor.copper))
+                                            }
+                                            .buttonStyle(.plain)
+                                            .disabled(!access.isReady || appLimit.isBusy)
+                                            .opacity(!access.isReady || appLimit.isBusy ? 0.38 : 1)
+                                            .accessibilityLabel("Clear validation marker on \(app.name)")
+                                        } else {
+                                            Text("Clean")
+                                                .font(.vsMono(9.5, weight: .semibold))
+                                                .foregroundStyle(VColor.signal)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 4)
+                                                .background(Capsule().fill(VColor.signal.opacity(0.13)))
+                                        }
                                     }
                                     if let err = app.error {
                                         Text(err)
@@ -1177,7 +1562,7 @@ struct AppLimitView: View {
                         title: appLimit.isBusy ? "Working…" : "Remove marker from all apps",
                         icon: "wand.and.stars",
                         tint: VColor.copper,
-                        enabled: access.isReady && appLimit.scanned && !appLimit.isBusy && appLimit.markedCount > 0
+                        enabled: access.isReady && appLimit.scanned && !appLimit.isBusy && appLimit.actionableCount > 0
                     ) {
                         showBypassConfirm = true
                     }
@@ -1192,7 +1577,7 @@ struct AppLimitView: View {
                     .disabled(!access.isReady || appLimit.isBusy || appLimit.isScanning)
                     .opacity(!access.isReady || appLimit.isBusy || appLimit.isScanning ? 0.38 : 1)
 
-                    ModHeaderText(text: "Reinstalling or refreshing an app can add the marker back, so rescan and run this again after a refresh. No app files are modified.")
+                    ModHeaderText(text: "Reinstalling or refreshing an app can add the marker back, so rescan and run this again after a refresh. If installd still reports the limit right after clearing, reboot once so installd drops its cached count.")
                         .padding(.top, 2)
                 }
                 .padding(.horizontal, VMetric.gutter)
@@ -1217,7 +1602,188 @@ struct AppLimitView: View {
                 appLimit.bypassAll()
             }
         } message: {
-            Text("Removes com.apple.installd.validatedByFreeProfile from \(appLimit.markedCount) sideloaded app bundle(s). App contents are not changed and the marker is re-added on reinstall or refresh.")
+            Text("Removes com.apple.installd.validatedByFreeProfile from \(appLimit.actionableCount) sideloaded app(s) and their marked extensions in one batched pass. App contents are not changed and the marker is re-added on reinstall or refresh.")
+        }
+    }
+}
+
+// MARK: - Dedicated SpringBoard Quick Sheet
+
+struct SpringBoardQuickSheet: View {
+    @EnvironmentObject private var access: AccessModel
+    @EnvironmentObject private var prefs: PrefsStore
+    @Environment(\.dismiss) private var dismiss
+
+    private var sbState: PrefFileState { prefs.states[PrefFiles.springBoard.id] ?? PrefFileState() }
+    private var globalState: PrefFileState { prefs.states[PrefFiles.global.id] ?? PrefFileState() }
+
+    private let quickSpringBoardIDs = [
+        "SBSuppressDynamicIslandCompletely",
+        "SBNeverBreadcrumb",
+        "SBHideLowPowerAlerts",
+        "SBDontLockAfterCrash"
+    ]
+
+    private let quickGlobalIDs = [
+        "SBDisableGlassDock",
+        "SBDisallowGlassTime",
+        "SBDisableSpecularEverywhereUsingLSSAssertion",
+        "SBDisableClockIconSecondsHand",
+        "SBIconVisibility"
+    ]
+
+    private var sbQuickToggles: [PrefToggleDef] {
+        PrefFiles.springBoard.allToggles.filter { quickSpringBoardIDs.contains($0.id) }
+    }
+
+    private var globalQuickToggles: [PrefToggleDef] {
+        PrefFiles.global.allToggles.filter { quickGlobalIDs.contains($0.id) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                VBackground()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text("SpringBoard")
+                            .font(.system(size: 32, weight: .semibold, design: .serif))
+                            .foregroundStyle(VColor.text)
+                        ModHeaderText(text: "File-based SpringBoard, Liquid Glass, Dock, Control Center, and Lock Screen preferences. Every edit backs up the original plist under Documents/ModBackups first.")
+
+                        if !access.isReady {
+                            InsetNote(icon: "lock.fill", tint: VColor.copper,
+                                      text: "Prepare access first to read or modify SpringBoard preference plists.")
+                        }
+
+                        PendingRebootBanner()
+                        ModBanner(message: sbState.message ?? globalState.message,
+                                  isError: sbState.message != nil ? sbState.messageIsError : globalState.messageIsError)
+
+                        quickGroup(
+                            title: "SPRINGBOARD QUICK SWITCHES",
+                            fileID: PrefFiles.springBoard.id,
+                            state: sbState,
+                            toggles: sbQuickToggles
+                        )
+
+                        quickGroup(
+                            title: "LIQUID GLASS & HOME SCREEN",
+                            fileID: PrefFiles.global.id,
+                            state: globalState,
+                            toggles: globalQuickToggles
+                        )
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("FULL SPRINGBOARD TOOLS")
+                                .font(.vsMono(10, weight: .semibold))
+                                .tracking(1.6)
+                                .foregroundStyle(VColor.muted)
+                                .padding(.leading, 4)
+
+                            NavigationLink { PrefsFileView(fileID: PrefFiles.springBoard.id) } label: {
+                                ModRow(icon: PrefFiles.springBoard.icon,
+                                       title: "All SpringBoard switches",
+                                       detail: PrefFiles.springBoard.subtitle,
+                                       locked: !access.isReady)
+                            }.buttonStyle(.plain)
+
+                            NavigationLink { PrefsFileView(fileID: PrefFiles.global.id) } label: {
+                                ModRow(icon: PrefFiles.global.icon,
+                                       title: "All Liquid Glass & Global UI",
+                                       detail: PrefFiles.global.subtitle,
+                                       locked: !access.isReady)
+                            }.buttonStyle(.plain)
+
+                            NavigationLink { PrefsFileView(fileID: PrefFiles.controlCenter.id) } label: {
+                                ModRow(icon: PrefFiles.controlCenter.icon,
+                                       title: PrefFiles.controlCenter.title,
+                                       detail: PrefFiles.controlCenter.subtitle,
+                                       locked: !access.isReady)
+                            }.buttonStyle(.plain)
+
+                            NavigationLink { PasscodeThemeView() } label: {
+                                ModRow(icon: "keypad",
+                                       title: "Passcode Theme",
+                                       detail: "Replace Lock Screen keypad glyphs in TelephonyUI cache.",
+                                       locked: !access.isReady)
+                            }.buttonStyle(.plain)
+
+                            NavigationLink { SystemTweaksView() } label: {
+                                ModRow(icon: "wrench.and.screwdriver",
+                                       title: "Lock Screen Duration & Hidden Icons",
+                                       detail: "Set Lock Screen idle floor or rebuild FrontBoard applicationState.db.",
+                                       locked: !access.isReady)
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, VMetric.gutter)
+                    .padding(.top, 12)
+                    .padding(.bottom, 40)
+                }
+                .scrollIndicators(.hidden)
+            }
+            .navigationTitle("SpringBoard")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .font(.system(size: 15, weight: .semibold, design: .rounded))
+                        .foregroundStyle(VColor.copper)
+                        .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                }
+            }
+            .toolbarBackground(VColor.ink, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+        }
+        .preferredColorScheme(.dark)
+        .onAppear {
+            prefs.refresh(fileID: PrefFiles.springBoard.id)
+            prefs.refresh(fileID: PrefFiles.global.id)
+        }
+        .onChange(of: access.isReady) { _, _ in
+            prefs.refresh(fileID: PrefFiles.springBoard.id)
+            prefs.refresh(fileID: PrefFiles.global.id)
+        }
+    }
+
+    @ViewBuilder
+    private func quickGroup(title: String, fileID: String, state: PrefFileState, toggles: [PrefToggleDef]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.vsMono(10, weight: .semibold))
+                .tracking(1.6)
+                .foregroundStyle(VColor.muted)
+                .padding(.leading, 4)
+
+            VStack(spacing: 0) {
+                ForEach(Array(toggles.enumerated()), id: \.element.id) { index, toggle in
+                    PrefToggleRow(
+                        toggle: toggle,
+                        isOn: Binding(
+                            get: { prefs.states[fileID]?.values[toggle.id] ?? false },
+                            set: { prefs.setDraft(fileID: fileID, toggleID: toggle.id, enabled: $0) }
+                        ),
+                        disabled: !access.isReady || state.loadError != nil || state.isBusy || !state.loaded
+                    )
+                    if index < toggles.count - 1 {
+                        Rectangle().fill(VColor.stroke).frame(height: 1)
+                    }
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(VColor.inset))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+
+            if state.dirty {
+                ActionButton(
+                    title: state.isBusy ? "Applying…" : "Apply \(fileID == PrefFiles.springBoard.id ? "SpringBoard" : "Global UI") changes",
+                    icon: "checkmark.seal.fill",
+                    tint: VColor.copper,
+                    enabled: access.isReady && !state.isBusy && state.loaded && state.loadError == nil
+                ) {
+                    prefs.apply(fileID: fileID)
+                }
+            }
         }
     }
 }

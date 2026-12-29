@@ -16,6 +16,11 @@ struct VesperApp: App {
     @StateObject private var cacheCleaner = CacheCleanerStore()
     @StateObject private var deviceInfo = DeviceInfoStore()
     @StateObject private var backupBrowser = BackupBrowserStore()
+    @StateObject private var appInspector = AppInspectorStore()
+    @StateObject private var plistEditor = PlistEditorStore()
+    @StateObject private var ringtoneManager = RingtoneManagerStore()
+    @StateObject private var modPresets = ModPresetsStore()
+    @StateObject private var pendingReboot = PendingRebootStore()
 
     var body: some Scene {
         WindowGroup {
@@ -34,6 +39,11 @@ struct VesperApp: App {
                 .environmentObject(cacheCleaner)
                 .environmentObject(deviceInfo)
                 .environmentObject(backupBrowser)
+                .environmentObject(appInspector)
+                .environmentObject(plistEditor)
+                .environmentObject(ringtoneManager)
+                .environmentObject(modPresets)
+                .environmentObject(pendingReboot)
         }
     }
 }

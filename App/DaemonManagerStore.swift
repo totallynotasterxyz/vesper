@@ -200,11 +200,28 @@ final class DaemonManagerStore: ObservableObject {
 struct DaemonManagerView: View {
     @EnvironmentObject private var access: AccessModel
     @EnvironmentObject private var store: DaemonManagerStore
+    @State private var query = ""
     @State private var pendingDisable: DaemonGroup?
     @State private var showRestoreConfirm = false
 
     private var canEdit: Bool {
         access.isReady && !store.isBusy && store.loaded && store.parseError == nil
+    }
+
+    private func matchesQuery(_ group: DaemonGroup) -> Bool {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return true }
+        return group.title.localizedCaseInsensitiveContains(q)
+            || group.summary.localizedCaseInsensitiveContains(q)
+            || group.labels.contains { $0.localizedCaseInsensitiveContains(q) }
+    }
+
+    private var filteredStandardGroups: [DaemonGroup] {
+        store.standardGroups.filter(matchesQuery)
+    }
+
+    private var filteredAdvancedGroups: [DaemonGroup] {
+        store.advancedGroups.filter(matchesQuery)
     }
 
     var body: some View {
@@ -236,18 +253,51 @@ struct DaemonManagerView: View {
                     }
                     .panel(padding: 14)
 
-                    ForEach(store.standardGroups) { group in
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(VColor.muted)
+                        TextField("Filter daemons or labels…", text: $query)
+                            .font(.system(size: 14))
+                            .foregroundStyle(VColor.text)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        if !query.isEmpty {
+                            Button {
+                                query = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(VColor.muted)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Clear filter")
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.panel))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+
+                    ForEach(filteredStandardGroups) { group in
                         groupCard(group)
                     }
 
-                    Text("ADVANCED · USE WITH CAUTION")
-                        .font(.vsMono(10, weight: .semibold))
-                        .tracking(1.6)
-                        .foregroundStyle(VColor.copper)
-                        .padding(.top, 6)
+                    if !filteredAdvancedGroups.isEmpty {
+                        Text("ADVANCED · USE WITH CAUTION")
+                            .font(.vsMono(10, weight: .semibold))
+                            .tracking(1.6)
+                            .foregroundStyle(VColor.copper)
+                            .padding(.top, 6)
 
-                    ForEach(store.advancedGroups) { group in
-                        groupCard(group)
+                        ForEach(filteredAdvancedGroups) { group in
+                            groupCard(group)
+                        }
+                    }
+
+                    if filteredStandardGroups.isEmpty && filteredAdvancedGroups.isEmpty {
+                        InsetNote(icon: "magnifyingglass", tint: VColor.muted,
+                                  text: "No daemon groups or labels match \"\(query)\".")
                     }
 
                     Button {

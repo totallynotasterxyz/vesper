@@ -463,7 +463,10 @@ enum FileOwnership {
         "/private/var/mobile/Containers/Data/Application",
         "/private/var/mobile/Library/Caches",
         "/private/var/mobile/Library/CallServices",
-        "/private/var/mobile/Library/FrontBoard"
+        "/private/var/mobile/Library/FrontBoard",
+        "/private/var/mobile/Media/Tones",
+        "/private/var/mobile/Media/iTunes_Control/Ringtones",
+        "/private/var/mobile/Media/iTunes_Control/iTunes/Ringtones.plist"
     ]
 
     private static func underOwnershipRoot(_ path: String) -> Bool {

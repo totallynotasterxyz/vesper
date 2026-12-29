@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.5.1 — build 17
+
+### Fixed & added
+- **App Install Limit (3-App Limit) fix** (`AppLimitStore.swift`, `AppInspectorStore.swift`, `ModsSheet.swift`):
+  - Batched APFS ownership repair across all blocked `.app` and nested extension targets into a single `FileTools.makeWritable` call instead of sequential per-app cycles.
+  - Added discovery and xattr clearing for embedded extensions (`PlugIns/*.appex`, `Extensions/*.appex`, `Watch/*.app`) in addition to the top-level `.app` bundle.
+  - Enabled the action button whenever apps are marked OR unreadable (`actionableCount > 0`), added per-app Clear/Repair buttons, displayed `uid:gid · 0mode` and extension marker counts, enforced `0o755` directory mode + `sync()`, and verified removal via `getxattr` (`ENOATTR`).
+- **Separate SpringBoard Tweaks button & quick sheet** (`ContentView.swift`, `ModsSheet.swift`): added a dedicated **SpringBoard Tweaks** button on the main screen opening `SpringBoardQuickSheet` with inline quick toggles for SpringBoard & Liquid Glass plus direct links to full SpringBoard, Control Center, Passcode Theme, and Lock Screen tools.
+- **v1.5.0 store & UI fixes** (`RingtoneManagerStore.swift`, `PlistEditorStore.swift`, `PrefsStore.swift`, `ModsSheet.swift`):
+  - Deactivated `AVAudioSession` on ringtone preview stop and added `FileTools.makeReadable` fallback when scanning `iTunes_Control/Ringtones`.
+  - Posted `.vesperBackupsDidChange` on first-time backups in `PlistEditorStore`, `RingtoneManagerStore`, and `PrefsStore` so backup badges refresh immediately.
+  - Reset `PrefsFileView` filter query cleanly when switching between preference domains.
+
+## 1.5.0 — build 16
+
+### Added
+- **Apps & Provisioning Profile Inspector** (`AppInspectorStore.swift`, Mods → Signing & Revocation): enumerates installed app bundles and data containers, parses embedded `embedded.mobileprovision` CMS/XML envelopes in pure Swift (team ID, team name, profile name, creation/expiry dates, days remaining, expired/expiring badges, enterprise/get-task-allow/entitlements), computes bundle/data/cache disk usage, supports per-app 3-app validation xattr removal and cache clearing, and exports a shareable inspection report.
+- **Universal Plist Browser & Editor** (`PlistEditorStore.swift`, Mods → System): canonical, symlink-safe browser and scalar key editor for `/private/var/Managed Preferences/mobile` and `/private/var/mobile/Library/Preferences` with filter search, raw XML preview, add/edit/delete for Bool/Int/Double/String keys, verified first-time backups in `Documents/ModBackups/PlistEditor`, read-back verification, and one-tap restore.
+- **Custom Ringtone & Tone Manager** (`RingtoneManagerStore.swift`, Mods → Lock Screen & Wallet): scans `/private/var/mobile/Media/iTunes_Control/Ringtones` and `Ringtones.plist`, imports `.m4r`/`.m4a` audio clips validated with `AVAudioPlayer`, previews tones in-app, deletes installed custom tones, backs up `Ringtones.plist` in `Documents/ModBackups/Ringtones`, and registers Media tone paths in `FileOwnership.ownershipRoots`.
+- **Expanded Preference Catalog** (`PrefsStore.swift`): added 4 new curated domains — Control Center (`com.apple.control-center`), Safari (`com.apple.mobilesafari`), Camera (`com.apple.camera`), and UIKit & Keyboard (`com.apple.UIKit`) — alongside batch application support (`PrefsStore.applyBatch`).
+- **Exportable & Importable Mod Presets** (`ModPresetsStore.swift`, Mods → System): portable JSON preset format capturing active preference toggles and disabled daemon groups with 3 built-in presets (`Clean UI`, `Minimal Telemetry`, `Dev Diagnostics`), diff preview before apply, automatic rejection of risky `MobileGestalt` entries on import, and shareable export.
+- **Searchable Mods Hub, Pending-Reload Tracker & Backup Export** (`PendingRebootStore.swift`, `ModsSheet.swift`, `DaemonManagerStore.swift`, `BackupBrowserStore.swift`): instant search across all mods, preference toggles, and daemon labels; inline filter bars inside large preference domains and Daemon Manager; session-wide pending-reload banner tracking edits needing app relaunch, respring, or reboot; and `ShareLink` export buttons on every backup item in Backup Browser.
+
 ## 1.4.10 — build 15
 
 ### Fixed & hardened

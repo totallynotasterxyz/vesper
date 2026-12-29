@@ -821,6 +821,7 @@ enum MisDBSQL {
         if let error = exec(db, "COMMIT") {
             return failAndRollback("Could not commit trigger install: \(error)")
         }
+        PendingChange.post(subsystem: "Mis.db", kind: .appRelaunch)
         return SQLiteOpResult(ok: true,
                               message: "Mis.db triggers installed (\(triggers.count) triggers on \(target.label)). \(clearedText)Backup: Documents/ModBackups/MisDB/\(backup.name).",
                               isBusy: false, isPermission: false)
@@ -942,6 +943,7 @@ enum MisDBSQL {
                 if !busy && !perm { break }
                 continue
             }
+            PendingChange.post(subsystem: "Mis.db", kind: .appRelaunch)
             return (true, "Removed \(installed.count) trigger(s) on \(target.label). Backup: Documents/ModBackups/MisDB/\(backup.name).")
         }
         var message = "Could not remove mis.db triggers on \(target.label): \(lastError ?? "unknown error")."

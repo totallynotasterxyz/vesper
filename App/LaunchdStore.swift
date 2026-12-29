@@ -180,6 +180,7 @@ enum LaunchdOps {
                 return (false, "Read-back did not verify.\(restored ? " Original restored." : " Restore disabled.plist from the backup.")")
             }
             VesperNotify.flushCfprefsd()
+            PendingChange.post(subsystem: "Launchd", kind: .reboot)
             return (true, "Updated \(changed) launchd label(s). Reboot the device to apply.")
         }
     }
@@ -414,6 +415,7 @@ enum LaunchdOps {
                 }
                 _ = FileTools.removeItem(atPath: marker.path)
                 VesperNotify.flushCfprefsd()
+                PendingChange.post(subsystem: "Launchd", kind: .reboot)
                 return (true, "Restored the original disabled.plist. Reboot to apply.")
             }
             if fm.fileExists(atPath: marker.path) {
@@ -426,6 +428,7 @@ enum LaunchdOps {
                     }
                 }
                 _ = FileTools.removeItem(atPath: marker.path)
+                PendingChange.post(subsystem: "Launchd", kind: .reboot)
                 return (true, "Removed disabled.plist because it did not exist before Vesper created it.")
             }
             return (false, "There is no disabled.plist backup yet.")

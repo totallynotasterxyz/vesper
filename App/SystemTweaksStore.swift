@@ -303,6 +303,7 @@ enum SupervisionOps {
         }
         guard result.ok else { return (false, result.message) }
         VesperNotify.flushCfprefsd()
+        PendingChange.post(subsystem: "Supervision", kind: .appRelaunch)
         return (true, "Supervision activated (organization: \(organization)). Reopen Settings to see it.")
     }
 
@@ -353,6 +354,7 @@ enum SupervisionOps {
         }
         guard result.ok else { return (false, result.message) }
         VesperNotify.flushCfprefsd()
+        PendingChange.post(subsystem: "Supervision", kind: .appRelaunch)
         return (true, "Supervision deactivated (other cloud configuration keys kept). Reopen Settings to see it.")
     }
 
@@ -361,7 +363,10 @@ enum SupervisionOps {
             return (false, "Prepare access first.")
         }
         let result = TweakBackup.restore(folder: folder, target: path)
-        if result.ok { VesperNotify.flushCfprefsd() }
+        if result.ok {
+            VesperNotify.flushCfprefsd()
+            PendingChange.post(subsystem: "Supervision", kind: .appRelaunch)
+        }
         return result
     }
 }
@@ -466,6 +471,7 @@ enum WatchPairingOps {
         dict[keys[3]] = NSNumber(value: values.quick)
         let result = writePairingPlist(plistPath, dict: dict, format: format)
         guard result.ok else { return (false, result.message) }
+        PendingChange.post(subsystem: "Watch Pairing", kind: .respring)
         return (true, "Pairing override written (\(values.max)/\(values.min)/\(values.chip)/\(values.quick)). Respring before pairing.")
     }
 
@@ -482,6 +488,7 @@ enum WatchPairingOps {
         guard removed > 0 else { return (true, "There were no override keys to clear.") }
         let result = writePairingPlist(plistPath, dict: read.dict, format: read.format)
         guard result.ok else { return (false, result.message) }
+        PendingChange.post(subsystem: "Watch Pairing", kind: .respring)
         return (true, "Cleared \(removed) override key(s). Respring to apply.")
     }
 
@@ -504,6 +511,7 @@ enum WatchPairingOps {
         if !restored.isEmpty {
             VesperNotify.post(notifyName)
             VesperNotify.flushCfprefsd()
+            PendingChange.post(subsystem: "Watch Pairing", kind: .respring)
         }
         if failures.isEmpty {
             return (true, "Restored \(restored.joined(separator: " and ")). Respring to apply.")
@@ -537,6 +545,7 @@ enum WatchPairingOps {
             }
             return (false, result.message)
         }
+        PendingChange.post(subsystem: "Watch Pairing", kind: .respring)
         return (true, "Seeded \(machine) = \(maxValue) in the compatibility index. Respring to apply.")
     }
 }
@@ -668,6 +677,7 @@ enum CallRecordingOps {
             }
             written.append(Written(path: target, existed: existed, original: original))
         }
+        PendingChange.post(subsystem: "Call Recording", kind: .respring)
         return (true, "Silenced \(written.count) call-recording disclosure sound(s). Respring or reboot to reload call services.")
     }
 
@@ -685,6 +695,7 @@ enum CallRecordingOps {
             return (false, "No original disclosure sound backups exist yet.")
         }
         if failures.isEmpty {
+            PendingChange.post(subsystem: "Call Recording", kind: .respring)
             return (true, "Restored \(restored) original disclosure sound(s).")
         }
         return (false, "Restored \(restored); \(failures.prefix(2).joined(separator: "; "))")
@@ -726,6 +737,7 @@ enum LockScreenDurationOps {
         }
         guard result.ok else { return (false, result.message) }
         VesperNotify.flushCfprefsd()
+        PendingChange.post(subsystem: "Lock Screen", kind: .respring)
         return (true, "Lock Screen floor set to \(seconds)s. Respring to apply.")
     }
 
@@ -745,13 +757,17 @@ enum LockScreenDurationOps {
         }
         guard result.ok else { return (false, result.message) }
         VesperNotify.flushCfprefsd()
+        PendingChange.post(subsystem: "Lock Screen", kind: .respring)
         return (true, "Lock Screen floor removed. Respring to apply.")
     }
 
     static func restoreBackup() -> (ok: Bool, message: String) {
         guard vesper_has_sandbox_access() else { return (false, "Prepare access first.") }
         let result = TweakBackup.restore(folder: folder, target: path)
-        if result.ok { VesperNotify.flushCfprefsd() }
+        if result.ok {
+            VesperNotify.flushCfprefsd()
+            PendingChange.post(subsystem: "Lock Screen", kind: .respring)
+        }
         return result
     }
 }
@@ -836,6 +852,7 @@ enum HiddenIconsOps {
         guard result.ok else { return (false, result.message) }
         VesperNotify.flushCfprefsd()
         NotificationCenter.default.post(name: .vesperGlobalPrefsDidChange, object: nil)
+        PendingChange.post(subsystem: "Hidden Icons", kind: .reboot)
         return (true, enabled
             ? "SBIconVisibility enabled. If hidden icons still do not appear, rebuild the Application State DB and reboot."
             : "SBIconVisibility removed. Rebuild the Application State DB and reboot if SpringBoard cached the old state.")
@@ -872,6 +889,7 @@ enum HiddenIconsOps {
             }
             truncated.append((path: path, original: original))
         }
+        PendingChange.post(subsystem: "Hidden Icons", kind: .reboot)
         return (true, "Application State DB cleared. Reboot the device now; do not rely on respring, and expect some widget configuration to reset.")
     }
 
@@ -911,6 +929,7 @@ enum HiddenIconsOps {
         if restored > 0 {
             VesperNotify.flushCfprefsd()
             NotificationCenter.default.post(name: .vesperGlobalPrefsDidChange, object: nil)
+            PendingChange.post(subsystem: "Hidden Icons", kind: .reboot)
         }
         if failures.isEmpty {
             return (true, "Restored \(restored) hidden-icons file(s). Reboot to apply.")

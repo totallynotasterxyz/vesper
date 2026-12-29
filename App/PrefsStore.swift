@@ -46,10 +46,6 @@ struct PrefFileDef: Identifiable, Sendable {
 }
 
 enum PrefFiles {
-    static let globalTitle = "Global Preferences"
-    static let springBoardTitle = "SpringBoard"
-    static let gestaltTitle = "MobileGestalt"
-
     private static let managed = "/private/var/Managed Preferences/mobile/"
 
     private static func boolToggle(_ key: String, _ title: String, _ detail: String,
@@ -326,44 +322,26 @@ enum PrefFiles {
 // MARK: - Plist operations
 
 enum PrefsOps {
-    static func deepMutableCopy(_ value: Any) -> Any {
-        if let dict = value as? NSDictionary {
-            let out = NSMutableDictionary(capacity: dict.count)
-            for (key, item) in dict {
-                out[key] = deepMutableCopy(item)
-            }
-            return out
-        }
-        if let array = value as? NSArray {
-            let out = NSMutableArray(capacity: array.count)
-            for item in array {
-                out.add(deepMutableCopy(item))
-            }
-            return out
-        }
-        if let data = value as? NSData {
-            return NSMutableData(data: data as Data)
-        }
-        return value
-    }
-
     static func root(from container: NSMutableDictionary, rootKey: String?) -> NSMutableDictionary? {
         guard let rootKey else { return container }
         return container[rootKey] as? NSMutableDictionary
     }
 
     static func isOn(_ toggle: PrefToggleDef, in dict: NSDictionary) -> Bool {
+        guard !toggle.keys.isEmpty else { return false }
         switch toggle.on {
         case .bool(let expected):
-            guard let key = toggle.keys.first, let number = dict[key] as? NSNumber else { return false }
-            // boolValue also accepts 1 from a plist stored as an integer.
-            return number.boolValue == expected
+            return toggle.keys.allSatisfy { key in
+                FileTools.boolValue(dict[key]) == expected
+            }
         case .int(let expected):
-            guard let key = toggle.keys.first, let number = dict[key] as? NSNumber else { return false }
-            return number.intValue == expected
+            return toggle.keys.allSatisfy { key in
+                (dict[key] as? NSNumber)?.intValue == expected
+            }
         case .intArray(let expected):
-            guard let key = toggle.keys.first, let array = dict[key] as? [Int] else { return false }
-            return array == expected
+            return toggle.keys.allSatisfy { key in
+                (dict[key] as? [Int]) == expected
+            }
         case .strings(let expected):
             return toggle.keys.allSatisfy { key in
                 (dict[key] as? String) == expected[key]
@@ -371,10 +349,15 @@ enum PrefsOps {
         }
     }
 
-    static func apply(_ toggle: PrefToggleDef, on: Bool, to dict: NSMutableDictionary) {
+    static func apply(_ toggle: PrefToggleDef, on: Bool, to dict: NSMutableDictionary,
+                      stockRoot: NSDictionary? = nil) {
         guard on else {
             for key in toggle.keys {
-                dict.removeObject(forKey: key)
+                if let stockRoot, let original = stockRoot[key] {
+                    dict[key] = original
+                } else {
+                    dict.removeObject(forKey: key)
+                }
             }
             return
         }
@@ -400,6 +383,11 @@ enum PrefsOps {
     }
 }
 
+extension Notification.Name {
+    static let vesperGlobalPrefsDidChange = Notification.Name("VesperGlobalPrefsDidChange")
+    static let vesperBackupsDidChange = Notification.Name("VesperBackupsDidChange")
+}
+
 // MARK: - Store
 
 struct PrefFileState: Equatable {
@@ -421,17 +409,26 @@ struct PrefFileState: Equatable {
 final class PrefsStore: ObservableObject {
     @Published private(set) var states: [String: PrefFileState] = [:]
     private var containers: [String: NSMutableDictionary] = [:]
+    private var generations: [String: Int] = [:]
 
-    private nonisolated static func backupDirectory() -> URL {
+    nonisolated static func backupDirectory() -> URL {
         FileTools.backupFolder(for: "Prefs")
     }
 
-    private nonisolated static func backupURL(for def: PrefFileDef) -> URL {
+    nonisolated static func backupURL(for def: PrefFileDef) -> URL {
         backupDirectory().appendingPathComponent("\(def.id).plist")
     }
 
-    private nonisolated static func missingMarkerURL(for def: PrefFileDef) -> URL {
+    nonisolated static func missingMarkerURL(for def: PrefFileDef) -> URL {
         backupDirectory().appendingPathComponent("\(def.id).missing")
+    }
+
+    nonisolated static func isValidBackupPlist(at url: URL) -> Bool {
+        guard let data = FileTools.readData(url.path), !data.isEmpty,
+              (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) is NSDictionary else {
+            return false
+        }
+        return true
     }
 
     private nonisolated static func loadOne(_ def: PrefFileDef) -> (state: PrefFileState, container: NSMutableDictionary?) {
@@ -440,7 +437,7 @@ final class PrefsStore: ObservableObject {
         let fm = FileManager.default
         let exists = fm.fileExists(atPath: def.path)
         st.available = exists
-        st.backupExists = fm.fileExists(atPath: backupURL(for: def).path)
+        st.backupExists = isValidBackupPlist(at: backupURL(for: def))
         st.backupWasMissing = fm.fileExists(atPath: missingMarkerURL(for: def).path)
 
         let container: NSMutableDictionary
@@ -464,6 +461,12 @@ final class PrefsStore: ObservableObject {
 
     func refresh() {
         let defs = PrefFiles.all
+        var expectedGens: [String: Int] = [:]
+        for def in defs {
+            let next = (generations[def.id] ?? 0) + 1
+            generations[def.id] = next
+            expectedGens[def.id] = next
+        }
         DispatchQueue.global(qos: .userInitiated).async {
             var loaded: [String: (PrefFileState, NSMutableDictionary?)] = [:]
             for def in defs {
@@ -473,8 +476,17 @@ final class PrefsStore: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 for (id, item) in loaded {
-                    // Never overwrite a screen that is mid-apply/restore.
+                    guard self.generations[id] == expectedGens[id] else { continue }
                     if self.states[id]?.isBusy == true { continue }
+                    // Preserve unsaved drafts while refreshing backup/availability metadata.
+                    if let current = self.states[id], current.dirty {
+                        var merged = current
+                        merged.available = item.0.available
+                        merged.backupExists = item.0.backupExists
+                        merged.backupWasMissing = item.0.backupWasMissing
+                        self.states[id] = merged
+                        continue
+                    }
                     self.states[id] = item.0
                     if let container = item.1 {
                         self.containers[id] = container
@@ -488,15 +500,24 @@ final class PrefsStore: ObservableObject {
 
     func refresh(fileID: String) {
         guard let def = PrefFiles.byID[fileID] else { return }
+        let gen = (generations[fileID] ?? 0) + 1
+        generations[fileID] = gen
         let existingMessage = states[fileID]?.message
         let existingMessageIsError = states[fileID]?.messageIsError ?? false
         DispatchQueue.global(qos: .userInitiated).async {
             let result = PrefsStore.loadOne(def)
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.generations[fileID] == gen else { return }
                 if self.states[fileID]?.isBusy == true { return }
+                if let current = self.states[fileID], current.dirty {
+                    var merged = current
+                    merged.available = result.state.available
+                    merged.backupExists = result.state.backupExists
+                    merged.backupWasMissing = result.state.backupWasMissing
+                    self.states[fileID] = merged
+                    return
+                }
                 var state = result.state
-                // Keep a completion banner visible while reloading the same screen.
                 if state.message == nil {
                     state.message = existingMessage
                     state.messageIsError = existingMessageIsError
@@ -514,7 +535,7 @@ final class PrefsStore: ObservableObject {
     func setDraft(fileID: String, toggleID: String, enabled: Bool) {
         guard let def = PrefFiles.byID[fileID],
               let toggle = def.allToggles.first(where: { $0.id == toggleID }),
-              var state = states[fileID], state.loaded else { return }
+              var state = states[fileID], state.loaded, !state.isBusy else { return }
         let original: Bool
         if let container = containers[fileID],
            let root = PrefsOps.root(from: container, rootKey: def.rootKey) {
@@ -544,6 +565,7 @@ final class PrefsStore: ObservableObject {
             return
         }
 
+        generations[fileID] = (generations[fileID] ?? 0) + 1
         let changedIDs = state.changed
         let desired = state.values
         state.isBusy = true
@@ -560,31 +582,47 @@ final class PrefsStore: ObservableObject {
                 }
             }
 
+            // Single read so backup/rollback bytes and parsed dictionary never diverge.
             let existing = fm.fileExists(atPath: target)
-            let liveData = existing ? FileTools.readData(target) : nil
-            if existing && (liveData?.isEmpty ?? true) {
-                fail("\(target) is 0 bytes or unreadable; refusing to overwrite it.")
-                return
-            }
-
-            // Re-read the target and apply only the toggles changed on screen
-            // so concurrent cfprefsd or other-app writes are preserved.
+            let liveData: Data?
             let working: NSMutableDictionary
+            var originalFormat: PropertyListSerialization.PropertyListFormat = .binary
             if existing {
-                guard let parsed = FileTools.readMutablePlist(target) else {
-                    fail("Could not re-read \(target); reload and try again.")
+                guard let parsed = FileTools.readMutablePlistWithFormat(target) else {
+                    fail("\(target) is empty, unreadable, or invalid; refusing to overwrite it.")
                     return
                 }
+                liveData = parsed.data
                 working = parsed.dict
+                originalFormat = parsed.format
             } else {
+                liveData = nil
                 working = NSMutableDictionary()
             }
+
             guard let root = PrefsOps.root(from: working, rootKey: def.rootKey) else {
                 fail("The \(def.rootKey ?? "root") dictionary is missing; refusing to edit.")
                 return
             }
+
+            // Load stock backup root (or liveData if this is the first edit) so
+            // MobileGestalt toggles turned OFF restore stock values instead of
+            // deleting natively present keys from CacheExtra.
+            let backupURL = PrefsStore.backupURL(for: def)
+            let markerURL = PrefsStore.missingMarkerURL(for: def)
+            var stockRoot: NSDictionary? = nil
+            if def.rootKey != nil {
+                let stockBytes = FileTools.readData(backupURL.path) ?? liveData
+                if let stockBytes,
+                   let parsedStock = try? PropertyListSerialization.propertyList(
+                    from: stockBytes, options: [], format: nil
+                   ) as? NSDictionary {
+                    stockRoot = parsedStock[def.rootKey!] as? NSDictionary
+                }
+            }
+
             for toggle in def.allToggles where changedIDs.contains(toggle.id) {
-                PrefsOps.apply(toggle, on: desired[toggle.id] ?? false, to: root)
+                PrefsOps.apply(toggle, on: desired[toggle.id] ?? false, to: root, stockRoot: stockRoot)
             }
             if def.rootKey != nil && root.count == 0 {
                 fail("Refusing to write an empty \(def.rootKey ?? "root") dictionary.")
@@ -592,7 +630,7 @@ final class PrefsStore: ObservableObject {
             }
 
             let newData: Data
-            switch FileTools.serializeBinaryPlist(working) {
+            switch FileTools.serializePlist(working, format: originalFormat) {
             case .success(let data):
                 newData = data
             case .failure(let error):
@@ -605,9 +643,8 @@ final class PrefsStore: ObservableObject {
                 return
             }
 
-            let backupURL = PrefsStore.backupURL(for: def)
-            let markerURL = PrefsStore.missingMarkerURL(for: def)
-            let hasBackup = fm.fileExists(atPath: backupURL.path) || fm.fileExists(atPath: markerURL.path)
+            let hasBackup = PrefsStore.isValidBackupPlist(at: backupURL) || fm.fileExists(atPath: markerURL.path)
+            var createdMarkerThisRun = false
             if !hasBackup {
                 if let liveData {
                     let error = FileTools.overwriteInPlace(path: backupURL.path, data: liveData,
@@ -622,19 +659,25 @@ final class PrefsStore: ObservableObject {
                     let markerData = Data("created by Vesper".utf8)
                     if let error = FileTools.overwriteInPlace(path: markerURL.path, data: markerData,
                                                               createIfMissing: true, mode: 0o600) {
+                        try? fm.removeItem(atPath: markerURL.path)
                         fail("Could not record that \(target) was missing (\(error)); nothing was changed.")
                         return
                     }
                     guard FileTools.readData(markerURL.path) == markerData else {
+                        try? fm.removeItem(atPath: markerURL.path)
                         fail("Could not verify the missing-file record; nothing was changed.")
                         return
                     }
+                    createdMarkerThisRun = true
                 }
             }
 
             if let error = FileTools.overwriteInPlace(path: target, data: newData,
                                                       createIfMissing: true, mode: 0o644) {
                 let rolledBack = PrefsStore.rollback(target: target, original: liveData)
+                if createdMarkerThisRun && rolledBack {
+                    try? fm.removeItem(atPath: markerURL.path)
+                }
                 let note = rolledBack ? " Original restored." : ""
                 fail("Write failed: \(error).\(note)")
                 return
@@ -642,11 +685,17 @@ final class PrefsStore: ObservableObject {
 
             guard FileTools.readData(target) == newData else {
                 let rolledBack = PrefsStore.rollback(target: target, original: liveData)
+                if createdMarkerThisRun && rolledBack {
+                    try? fm.removeItem(atPath: markerURL.path)
+                }
                 let note = rolledBack ? " Original restored." : " RESTORE FROM BACKUP."
                 fail("Read-back did not match.\(note)")
                 return
             }
             VesperNotify.flushCfprefsd()
+            if fileID == PrefFiles.global.id {
+                NotificationCenter.default.post(name: .vesperGlobalPrefsDidChange, object: nil)
+            }
 
             DispatchQueue.main.async { [weak self] in
                 self?.finishApply(fileID: fileID, def: def, working: working,
@@ -657,7 +706,7 @@ final class PrefsStore: ObservableObject {
 
     private nonisolated static func rollback(target: String, original: Data?) -> Bool {
         if let original {
-            return FileTools.overwriteInPlace(path: target, data: original) == nil
+            return FileTools.overwriteInPlace(path: target, data: original, createIfMissing: true, mode: 0o644) == nil
         }
         _ = FileTools.removeItem(atPath: target)
         return !FileManager.default.fileExists(atPath: target)
@@ -674,7 +723,7 @@ final class PrefsStore: ObservableObject {
             state.values = PrefsOps.readValues(for: def, container: working)
             state.changed.removeAll()
             state.available = true
-            state.backupExists = FileManager.default.fileExists(atPath: PrefsStore.backupURL(for: def).path)
+            state.backupExists = PrefsStore.isValidBackupPlist(at: PrefsStore.backupURL(for: def))
             state.backupWasMissing = FileManager.default.fileExists(atPath: PrefsStore.missingMarkerURL(for: def).path)
         }
         states[fileID] = state
@@ -684,6 +733,7 @@ final class PrefsStore: ObservableObject {
     func restore(fileID: String) {
         guard let def = PrefFiles.byID[fileID],
               var state = states[fileID], !state.isBusy else { return }
+        generations[fileID] = (generations[fileID] ?? 0) + 1
         state.isBusy = true
         state.message = nil
         states[fileID] = state
@@ -696,8 +746,6 @@ final class PrefsStore: ObservableObject {
             var ok = false
             var message = ""
 
-            // Prefer a valid original backup over the missing-file marker; only
-            // treat the file as originally-missing when no usable backup exists.
             var backupData: Data?
             if fm.fileExists(atPath: backupURL.path) {
                 if let data = FileTools.readData(backupURL.path), !data.isEmpty,
@@ -709,19 +757,35 @@ final class PrefsStore: ObservableObject {
             }
             let hasMarker = fm.fileExists(atPath: markerURL.path)
             if message.isEmpty, let backupData {
-                let previous = fm.fileExists(atPath: target) ? FileTools.readData(target) : nil
+                let existedBefore = fm.fileExists(atPath: target)
+                let previous = existedBefore ? FileTools.readData(target) : nil
                 if let error = FileTools.overwriteInPlace(path: target, data: backupData,
                                                           createIfMissing: true, mode: 0o644) {
-                    message = "Restore failed: \(error)"
+                    if let previous {
+                        let rolledBack = PrefsStore.rollback(target: target, original: previous)
+                        message = "Restore failed: \(error).\(rolledBack ? " Previous file restored." : " Rollback also failed.")"
+                    } else if !existedBefore {
+                        _ = FileTools.removeItem(atPath: target)
+                        message = "Restore failed: \(error)"
+                    } else {
+                        message = "Restore failed: \(error)"
+                    }
                 } else if FileTools.readData(target) != backupData {
-                    let rolledBack = PrefsStore.rollback(target: target, original: previous)
-                    message = rolledBack ? "Restore read-back did not verify; previous file put back."
-                        : "Restore read-back did not verify and rollback failed."
+                    if let previous {
+                        let rolledBack = PrefsStore.rollback(target: target, original: previous)
+                        message = rolledBack ? "Restore read-back did not verify; previous file put back."
+                            : "Restore read-back did not verify and rollback failed."
+                    } else {
+                        message = "Restore read-back did not verify."
+                    }
                 } else {
                     ok = true
                     message = "Restored the original \(target) from Vesper's backup."
                     _ = FileTools.removeItem(atPath: markerURL.path)
                     VesperNotify.flushCfprefsd()
+                    if fileID == PrefFiles.global.id {
+                        NotificationCenter.default.post(name: .vesperGlobalPrefsDidChange, object: nil)
+                    }
                 }
             } else if message.isEmpty, hasMarker {
                 if fm.fileExists(atPath: target) {
@@ -734,6 +798,9 @@ final class PrefsStore: ObservableObject {
                         message = "Removed \(target) because it did not exist before Vesper created it."
                         _ = FileTools.removeItem(atPath: markerURL.path)
                         VesperNotify.flushCfprefsd()
+                        if fileID == PrefFiles.global.id {
+                            NotificationCenter.default.post(name: .vesperGlobalPrefsDidChange, object: nil)
+                        }
                     }
                 } else {
                     ok = true

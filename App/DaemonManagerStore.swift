@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 /// Curated launchd daemon groups adapted from lara-f2's DaemonCatalog.swift
 /// (ported from Cyanide's daemon_catalog.m, based on Nugget's daemon list,
@@ -60,7 +61,7 @@ enum DaemonCatalog {
         return DaemonGroup(
             id: legacyRecoveryGroupID,
             title: "Legacy Disabled Services",
-            summary: "Older tools could disable these labels. Switch this on to remove their persisted disabled entries.",
+            summary: "Older tools could disable these labels. Tap Remove entries to clear their persisted disabled flags.",
             symbol: "arrow.uturn.backward.circle",
             labels: present,
             caution: nil,
@@ -79,13 +80,23 @@ final class DaemonManagerStore: ObservableObject {
     @Published private(set) var banner: String?
     @Published private(set) var bannerIsError = false
 
-    var groups: [DaemonGroup] {
-        var result = DaemonCatalog.groups
+    private var refreshGeneration = 0
+
+    var standardGroups: [DaemonGroup] {
+        DaemonCatalog.groups.filter { !$0.advanced }
+    }
+
+    var advancedGroups: [DaemonGroup] {
+        var result = DaemonCatalog.groups.filter { $0.advanced }
         let legacy = DaemonCatalog.legacyLabels.filter { disabledLabels.contains($0) }
         if let recovery = DaemonCatalog.legacyRecoveryGroup(present: legacy) {
             result.append(recovery)
         }
         return result
+    }
+
+    var groups: [DaemonGroup] {
+        standardGroups + advancedGroups
     }
 
     var disabledGroupCount: Int {
@@ -94,28 +105,40 @@ final class DaemonManagerStore: ObservableObject {
         }.count
     }
 
-    func refresh() {
+    private nonisolated static func snapshot() -> (labels: Set<String>, parseError: String?, backupExists: Bool) {
         let read = LaunchdOps.readDisabled()
-        loaded = true
-        parseError = nil
+        let parseError: String?
+        var set = Set<String>()
         if !read.ok {
             parseError = "disabled.plist could not be parsed; edits are disabled."
-            disabledLabels = []
         } else {
-            var set = Set<String>()
+            parseError = nil
             for (key, value) in read.dict {
                 guard let label = key as? String else { continue }
-                if (value as? NSNumber)?.boolValue == true || (value as? Bool) == true {
+                if FileTools.boolValue(value) == true {
                     set.insert(label)
                 }
             }
-            disabledLabels = set
         }
-        let backup = LaunchdOps.backupURL()
-        let marker = backup.deletingLastPathComponent()
-            .appendingPathComponent("disabled.plist.missing")
-        backupExists = FileManager.default.fileExists(atPath: backup.path)
-            || FileManager.default.fileExists(atPath: marker.path)
+        let fm = FileManager.default
+        let backupExists = fm.fileExists(atPath: LaunchdOps.backupURL().path)
+            || fm.fileExists(atPath: LaunchdOps.missingMarkerURL().path)
+        return (set, parseError, backupExists)
+    }
+
+    func refresh() {
+        refreshGeneration += 1
+        let gen = refreshGeneration
+        DispatchQueue.global(qos: .userInitiated).async {
+            let snap = DaemonManagerStore.snapshot()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isBusy, self.refreshGeneration == gen else { return }
+                self.loaded = true
+                self.parseError = snap.parseError
+                self.disabledLabels = snap.labels
+                self.backupExists = snap.backupExists
+            }
+        }
     }
 
     func isDisabled(_ label: String) -> Bool {
@@ -124,33 +147,51 @@ final class DaemonManagerStore: ObservableObject {
 
     func setGroup(_ group: DaemonGroup, disabled: Bool) {
         guard !isBusy else { return }
+        refreshGeneration += 1
         isBusy = true
         banner = nil
+        let groupID = group.id
         let labels = group.labels
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = LaunchdOps.applyLabels(labels, disabled: disabled)
+            let result: (ok: Bool, message: String)
+            if groupID == "ota" {
+                result = LaunchdOps.setOTA(disabled: disabled)
+            } else {
+                result = LaunchdOps.applyLabels(labels, disabled: disabled)
+            }
+            let snap = DaemonManagerStore.snapshot()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.isBusy = false
                 self.banner = result.message
                 self.bannerIsError = !result.ok
-                self.refresh()
+                self.loaded = true
+                self.parseError = snap.parseError
+                self.disabledLabels = snap.labels
+                self.backupExists = snap.backupExists
+                UINotificationFeedbackGenerator().notificationOccurred(result.ok ? .success : .error)
             }
         }
     }
 
     func restoreBackup() {
         guard !isBusy else { return }
+        refreshGeneration += 1
         isBusy = true
         banner = nil
         DispatchQueue.global(qos: .userInitiated).async {
             let result = LaunchdOps.restoreDisabledBackup()
+            let snap = DaemonManagerStore.snapshot()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.isBusy = false
                 self.banner = result.message
                 self.bannerIsError = !result.ok
-                self.refresh()
+                self.loaded = true
+                self.parseError = snap.parseError
+                self.disabledLabels = snap.labels
+                self.backupExists = snap.backupExists
+                UINotificationFeedbackGenerator().notificationOccurred(result.ok ? .success : .error)
             }
         }
     }
@@ -195,7 +236,17 @@ struct DaemonManagerView: View {
                     }
                     .panel(padding: 14)
 
-                    ForEach(store.groups) { group in
+                    ForEach(store.standardGroups) { group in
+                        groupCard(group)
+                    }
+
+                    Text("ADVANCED · USE WITH CAUTION")
+                        .font(.vsMono(10, weight: .semibold))
+                        .tracking(1.6)
+                        .foregroundStyle(VColor.copper)
+                        .padding(.top, 6)
+
+                    ForEach(store.advancedGroups) { group in
                         groupCard(group)
                     }
 
@@ -281,27 +332,46 @@ struct DaemonManagerView: View {
                         store.setGroup(group, disabled: false)
                     }
                 } else {
-                    Button {
-                        if disabled {
-                            store.setGroup(group, disabled: false)
-                        } else {
-                            pendingDisable = group
+                    HStack(spacing: 6) {
+                        if anyDisabled && !disabled {
+                            Button {
+                                store.setGroup(group, disabled: false)
+                            } label: {
+                                Text("Enable")
+                                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(VColor.ink)
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 36)
+                                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(VColor.copper))
+                                    .padding(.vertical, 4)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Enable \(group.title)")
                         }
-                    } label: {
-                        Text(disabled ? "Enable" : "Disable")
-                            .font(.system(size: 12, weight: .semibold, design: .rounded))
-                            .foregroundStyle(disabled ? VColor.ink : VColor.text)
-                            .padding(.horizontal, 12)
-                            .frame(height: 36)
-                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(disabled ? VColor.copper : VColor.raised))
-                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(VColor.stroke, lineWidth: 1))
-                            .padding(.vertical, 4)
-                            .contentShape(Rectangle())
+                        Button {
+                            if disabled {
+                                store.setGroup(group, disabled: false)
+                            } else {
+                                pendingDisable = group
+                            }
+                        } label: {
+                            Text(disabled ? "Enable" : "Disable")
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .foregroundStyle(disabled ? VColor.ink : VColor.text)
+                                .padding(.horizontal, 12)
+                                .frame(height: 36)
+                                .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(disabled ? VColor.copper : VColor.raised))
+                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(VColor.stroke, lineWidth: 1))
+                                .padding(.vertical, 4)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(disabled ? "Enable \(group.title)" : "Disable \(group.title)")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(disabled ? "Enable \(group.title)" : "Disable \(group.title)")
                 }
             }
             ModHeaderText(text: group.summary)

@@ -3,6 +3,8 @@ name: build
 on:
   push:
     branches: [ main ]
+  pull_request:
+    branches: [ main ]
   workflow_dispatch:
 
 permissions:
@@ -11,7 +13,7 @@ permissions:
 jobs:
   build:
     name: Build unsigned Vesper IPA
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 30
     concurrency:
       group: build-${{ github.ref }}
@@ -47,8 +49,11 @@ jobs:
           cp -R "$APP_PATH" Payload/
           find Payload -exec touch -t 202601010000 {} +
           zip -qryX Vesper-unsigned.ipa Payload
-          unzip -l Vesper-unsigned.ipa | head -16
+          unzip -l Vesper-unsigned.ipa | sed -n '1,16p'
           test -n "$(unzip -Z1 Vesper-unsigned.ipa | grep '^Payload/Vesper.app/Vesper$')"
+          test -n "$(unzip -Z1 Vesper-unsigned.ipa | grep '^Payload/Vesper.app/VarCleanRules.json$')"
+          test -n "$(unzip -Z1 Vesper-unsigned.ipa | grep '^Payload/Vesper.app/PrivacyInfo.xcprivacy$')"
+          lipo -archs Payload/Vesper.app/Vesper | grep -qw arm64e
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4

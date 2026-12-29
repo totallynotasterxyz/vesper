@@ -11,42 +11,66 @@ struct CheckItem: Identifiable, Sendable {
     let status: Status
 }
 
-/// Read-only health snapshot of the device, exploit state and revocation
-/// lists. Shown in the Checks sheet and safe to run at any time.
+/// Read-only health snapshot of the device, runtime state and revocation
+/// lists. Shown in the Checks sheet and safe to run off the main thread.
 enum DeviceChecks {
-    @MainActor
-    static func run(access: AccessModel, misStatus: MisDBStatus? = nil, misStatuses: [MisDBStatus]? = nil,
-                    relatedStores: [RelatedRevokeStore]? = nil, legacyProfiles: Int? = nil) -> [CheckItem] {
-        access.refreshAttemptState()
+    struct AccessSnapshot: Sendable {
+        let machine: String
+        let osVersion: String
+        let build: String
+        let supported: Bool
+        let unsupportedReason: String?
+        let isReady: Bool
+        let attemptsBlocked: Bool
+        let interruptedRuns: Int
+        let persistedStatus: String?
+
+        @MainActor
+        init(access: AccessModel) {
+            access.refreshAttemptState()
+            self.machine = access.machine
+            self.osVersion = access.osVersion
+            self.build = access.build
+            self.supported = access.supported
+            self.unsupportedReason = access.unsupportedReason
+            self.isReady = access.isReady
+            self.attemptsBlocked = access.attemptsBlocked
+            self.interruptedRuns = access.interruptedRuns
+            self.persistedStatus = access.persistedStatus
+        }
+    }
+
+    /// Collect all health checks completely off `@MainActor` in one pass.
+    nonisolated static func collect(snapshot: AccessSnapshot) -> [CheckItem] {
         var items: [CheckItem] = []
 
         // 1. Support gate
-        if access.supported {
+        if snapshot.supported {
             items.append(CheckItem(
                 id: "support",
                 title: "Terminus support gate",
-                detail: "\(access.machine) on iOS \(access.osVersion) (\(access.build)) is inside the arm64e iOS 27.0–27.2.1 window.",
+                detail: "\(snapshot.machine) on iOS \(snapshot.osVersion) (\(snapshot.build)) is inside the arm64e iOS 27.0–27.2.1 window.",
                 status: .pass))
         } else {
             items.append(CheckItem(
                 id: "support",
                 title: "Terminus support gate",
-                detail: access.unsupportedReason ?? "Unsupported build.",
+                detail: snapshot.unsupportedReason ?? "Unsupported build.",
                 status: .fail))
         }
 
         // 2. Interrupted runs
-        if access.attemptsBlocked {
+        if snapshot.attemptsBlocked {
             items.append(CheckItem(
                 id: "attempts",
                 title: "Interrupted runs",
-                detail: "\(access.interruptedRuns) of 2 — Terminus is paused. Reboot, wait a minute, then Reset attempts.",
+                detail: "\(snapshot.interruptedRuns) of 2 — Terminus is paused. Reboot, wait a minute, then Reset attempts.",
                 status: .fail))
-        } else if access.interruptedRuns > 0 {
+        } else if snapshot.interruptedRuns > 0 {
             items.append(CheckItem(
                 id: "attempts",
                 title: "Interrupted runs",
-                detail: "\(access.interruptedRuns) of 2 — one more interrupted run pauses Terminus until you reset attempts.",
+                detail: "\(snapshot.interruptedRuns) of 2 — one more interrupted run pauses Terminus until you reset attempts.",
                 status: .warn))
         } else {
             items.append(CheckItem(
@@ -57,7 +81,7 @@ enum DeviceChecks {
         }
 
         // 3. Sandbox access, verified live
-        if access.isReady {
+        if snapshot.isReady {
             if vesper_has_sandbox_access() {
                 let window = vesper_misdb_window_state()
                 items.append(CheckItem(
@@ -84,7 +108,7 @@ enum DeviceChecks {
 
         // 4. Token cache
         let cached = vesper_tokens_cached_for_boot()
-        if cached && access.isReady {
+        if cached && snapshot.isReady {
             items.append(CheckItem(
                 id: "tokens",
                 title: "Boot token cache",
@@ -104,18 +128,18 @@ enum DeviceChecks {
                 status: .info))
         }
 
-        // 4b. APFS ownership helper for root-owned / immutable system files
+        // 5. APFS ownership helper
         if vesper_ownership_guard_tripped() {
             items.append(CheckItem(
                 id: "ownership",
                 title: "APFS ownership helper",
                 detail: "Paused — the device restarted during an ownership change. Tap Reset attempts (or delete Documents/.terminus_own_attempt) before editing root-owned files.",
                 status: .fail))
-        } else if access.isReady {
-            let journal = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("terminus_owned.txt")
+        } else if snapshot.isReady {
+            let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             let journalCount: Int
-            if let text = try? String(contentsOf: journal, encoding: .utf8) {
+            if let journal = docsURL?.appendingPathComponent("terminus_owned.txt"),
+               let text = try? String(contentsOf: journal, encoding: .utf8) {
                 journalCount = text.split(separator: "\n").count
             } else {
                 journalCount = 0
@@ -133,7 +157,7 @@ enum DeviceChecks {
                 status: .info))
         }
 
-        // 5. Revocation lists
+        // 6. Revocation lists
         let entries = BlacklistStore.readEntries()
         let present = entries.filter(\.exists)
         let unreadable = entries.filter { $0.readError != nil }
@@ -145,7 +169,7 @@ enum DeviceChecks {
                 detail: "Unreadable: \(unreadable.map(\.name).joined(separator: ", ")). Try refreshing.",
                 status: .fail))
         } else if present.isEmpty {
-            if access.isReady {
+            if snapshot.isReady {
                 items.append(CheckItem(
                     id: "lists",
                     title: "MobileIdentityData lists",
@@ -176,7 +200,7 @@ enum DeviceChecks {
             }
         }
 
-        // 6. Backups
+        // 7. Backups
         let backups = BlacklistStore.listBackups()
         if let latest = backups.first {
             items.append(CheckItem(
@@ -192,42 +216,35 @@ enum DeviceChecks {
                 status: .info))
         }
 
-        // 7. Mis.db revocation / expiry state and Mod backups
-        let misList: [MisDBStatus]
-        if let misStatuses {
-            misList = misStatuses
-        } else if let misStatus {
-            misList = [misStatus]
-        } else {
-            misList = MisDBSQL.statuses()
-        }
+        // 8. Mis.db state and Mod backups
+        let misList = MisDBSQL.statuses()
         let existingMis = misList.filter { $0.exists }
         let readableMis = existingMis.filter { $0.accessible }
-        let misErrors = misList.filter { ($0.error?.isEmpty == false) && ($0.exists || access.isReady) }
-        if !access.isReady && readableMis.isEmpty {
+        let misErrors = misList.filter { ($0.error?.isEmpty == false) && ($0.exists || snapshot.isReady) }
+        if !snapshot.isReady && readableMis.isEmpty {
             items.append(CheckItem(
                 id: "misdb",
-                title: "Mis.db bypass",
+                title: "Mis.db triggers",
                 detail: "Locked — prepare access to inspect \(MisDBSQL.dbPath) and alternate locations.",
                 status: .info))
         } else if existingMis.isEmpty {
             if let firstError = misErrors.first, let error = firstError.error {
                 items.append(CheckItem(
                     id: "misdb",
-                    title: "Mis.db bypass",
+                    title: "Mis.db triggers",
                     detail: "mis.db could not be read: \(error)",
                     status: .fail))
             } else {
                 items.append(CheckItem(
                     id: "misdb",
-                    title: "Mis.db bypass",
+                    title: "Mis.db triggers",
                     detail: "No mis.db was found at \(MisDBSQL.dbPath) or any alternate known location on this build.",
                     status: .warn))
             }
         } else if let firstError = readableMis.first(where: { $0.error != nil }) ?? existingMis.first(where: { $0.error != nil }) {
             items.append(CheckItem(
                 id: "misdb",
-                title: "Mis.db bypass",
+                title: "Mis.db triggers",
                 detail: "\(firstError.label) mis.db could not be read: \(firstError.error ?? "unknown error")",
                 status: .fail))
         } else if readableMis.count == existingMis.count && readableMis.allSatisfy(\.bypassInstalled) {
@@ -236,7 +253,7 @@ enum DeviceChecks {
             }
             items.append(CheckItem(
                 id: "misdb",
-                title: "Mis.db bypass",
+                title: "Mis.db triggers",
                 detail: "Hardened \(readableMis.count) location(s) · " + summaries.joined(separator: " · "),
                 status: .pass))
         } else {
@@ -246,13 +263,13 @@ enum DeviceChecks {
             }
             items.append(CheckItem(
                 id: "misdb",
-                title: "Mis.db bypass",
+                title: "Mis.db triggers",
                 detail: "mis.db status · " + summaries.joined(separator: " · "),
                 status: .warn))
         }
 
-        let related = relatedStores ?? MisDBRelatedStores.inspect()
-        let legacy = legacyProfiles ?? MisDBRelatedStores.legacyProfileCount()
+        let related = MisDBRelatedStores.inspect()
+        let legacy = MisDBRelatedStores.legacyProfileCount()
         if related.isEmpty && legacy == 0 {
             items.append(CheckItem(
                 id: "revokestores",
@@ -286,7 +303,7 @@ enum DeviceChecks {
                 status: .pass))
         }
 
-        // 8. Free storage for the kernelcache download
+        // 9. Free storage for the kernelcache download
         var freeBytes: Int64 = 0
         if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first,
            let values = try? caches.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
@@ -313,11 +330,11 @@ enum DeviceChecks {
                 status: .pass))
         }
 
-        // 8. Last recorded run
+        // 10. Last recorded run
         items.append(CheckItem(
             id: "last",
             title: "Last recorded run",
-            detail: access.persistedStatus ?? "No run has been recorded yet.",
+            detail: snapshot.persistedStatus ?? "No run has been recorded yet.",
             status: .info))
 
         return items

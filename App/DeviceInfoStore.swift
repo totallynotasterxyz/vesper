@@ -37,9 +37,7 @@ enum DeviceInfoOps {
     }
 
     static func bytesText(_ bytes: Int64) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
-        return formatter.string(fromByteCount: bytes)
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     static func uptimeText(_ interval: TimeInterval) -> String {
@@ -91,7 +89,7 @@ enum DeviceInfoOps {
         return (total, free)
     }
 
-    struct DiskScan {
+    struct DiskScan: Sendable {
         var total: Int64 = 0
         var free: Int64 = 0
         var docsBytes: Int64 = 0
@@ -99,11 +97,19 @@ enum DeviceInfoOps {
         var backupBytes: Int64 = 0
         var backupFiles: Int = 0
         var cacheBytes: Int64 = 0
+        var tokensCached: Bool = false
+        var windowState: String = "none"
+        var interruptedRuns: Int = 0
+        var attemptsBlocked: Bool = false
+        var ownershipGuardTripped: Bool = false
+        var probeSummary: String? = nil
+        var windowError: String = ""
+        var ownershipError: String = ""
+        var ownedJournalLines: Int? = nil
     }
 
-    /// File-system sizing runs off the main thread; everything else here is
-    /// cheap public-API metadata gathered on the main actor.
-    static func scanDisks() -> DiskScan {
+    /// File-system sizing and bridge probes run completely off `@MainActor`.
+    static func scanDisks(includeLiveProbe: Bool) -> DiskScan {
         var result = DiskScan()
         let store = storage()
         result.total = store.total
@@ -113,6 +119,10 @@ enum DeviceInfoOps {
             let stats = directoryStats(documentsURL)
             result.docsBytes = stats.bytes
             result.docsFiles = stats.files
+            let journalURL = documentsURL.appendingPathComponent("terminus_owned.txt")
+            if let text = try? String(contentsOf: journalURL, encoding: .utf8) {
+                result.ownedJournalLines = text.split(separator: "\n").count
+            }
         }
         let backupStats = directoryStats(FileTools.backupsRoot())
         result.backupBytes = backupStats.bytes
@@ -120,17 +130,26 @@ enum DeviceInfoOps {
         if let cachesURL = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
             result.cacheBytes = directoryStats(cachesURL).bytes
         }
+        result.tokensCached = vesper_tokens_cached_for_boot()
+        result.windowState = vesper_misdb_window_state()
+        result.interruptedRuns = vesper_interrupted_run_count()
+        result.attemptsBlocked = vesper_attempts_blocked()
+        result.ownershipGuardTripped = vesper_ownership_guard_tripped()
+        result.windowError = vesper_misdb_window_error()
+        result.ownershipError = vesper_ownership_error()
+        if includeLiveProbe || vesper_has_sandbox_access() {
+            result.probeSummary = vesper_sandbox_probe_summary()
+        }
         return result
     }
 
     @MainActor
-    static func sections(access: AccessModel, scan: DiskScan? = nil) -> [DeviceInfoSection] {
-        let disks = scan ?? scanDisks()
+    static func sections(access: AccessModel, scan: DiskScan) -> [DeviceInfoSection] {
+        let disks = scan
         var sections: [DeviceInfoSection] = []
 
         // Device
         let device = UIDevice.current
-        device.isBatteryMonitoringEnabled = true
         let info = ProcessInfo.processInfo
         let machine = access.machine
         let build = access.build
@@ -175,7 +194,6 @@ enum DeviceInfoOps {
         sections.append(DeviceInfoSection(id: "power", title: "Power & Thermals", icon: "battery.75percent", rows: powerRows))
 
         // Storage & container
-        let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
         var storageRows: [DeviceInfoRow] = [
             DeviceInfoRow(id: "storage-free", label: "FREE", value: "\(bytesText(disks.free)) of \(bytesText(disks.total))",
                           tint: disks.free < 500 * 1_048_576 ? VColor.copper : VColor.text),
@@ -197,27 +215,23 @@ enum DeviceInfoOps {
                           tint: access.profileIsStatic ? VColor.info : VColor.copper),
             DeviceInfoRow(id: "ready", label: "ACCESS", value: access.isReady ? "Live" : (access.isPreparing ? "Working…" : "Not prepared"),
                           tint: access.isReady ? VColor.signal : (access.isPreparing ? VColor.copper : VColor.muted)),
-            DeviceInfoRow(id: "tokens", label: "TOKENS", value: vesper_tokens_cached_for_boot() ? "Cached for this boot" : "None"),
-            DeviceInfoRow(id: "window", label: "PATH WINDOW", value: vesper_misdb_window_state()),
-            DeviceInfoRow(id: "attempts", label: "ATTEMPTS", value: "\(vesper_interrupted_run_count()) of 2\(vesper_attempts_blocked() ? " · paused" : "")",
-                          tint: vesper_attempts_blocked() ? VColor.danger : VColor.text),
-            DeviceInfoRow(id: "own-guard", label: "OWNERSHIP", value: vesper_ownership_guard_tripped() ? "Paused by guard" : "Guard clear",
-                          tint: vesper_ownership_guard_tripped() ? VColor.danger : VColor.signal)
+            DeviceInfoRow(id: "tokens", label: "TOKENS", value: disks.tokensCached ? "Cached for this boot" : "None"),
+            DeviceInfoRow(id: "window", label: "PATH WINDOW", value: disks.windowState),
+            DeviceInfoRow(id: "attempts", label: "ATTEMPTS", value: "\(disks.interruptedRuns) of 2\(disks.attemptsBlocked ? " · paused" : "")",
+                          tint: disks.attemptsBlocked ? VColor.danger : VColor.text),
+            DeviceInfoRow(id: "own-guard", label: "OWNERSHIP", value: disks.ownershipGuardTripped ? "Paused by guard" : "Guard clear",
+                          tint: disks.ownershipGuardTripped ? VColor.danger : VColor.signal)
         ]
-        if access.isReady || vesper_has_sandbox_access() {
-            accessRows.append(DeviceInfoRow(id: "probe", label: "LIVE PROBE", value: vesper_sandbox_probe_summary(), tint: VColor.muted))
+        if let probe = disks.probeSummary {
+            accessRows.append(DeviceInfoRow(id: "probe", label: "LIVE PROBE", value: probe, tint: VColor.muted))
         }
-        let windowError = vesper_misdb_window_error()
-        if !windowError.isEmpty {
-            accessRows.append(DeviceInfoRow(id: "window-err", label: "WINDOW ERR", value: windowError, tint: VColor.danger))
+        if !disks.windowError.isEmpty {
+            accessRows.append(DeviceInfoRow(id: "window-err", label: "WINDOW ERR", value: disks.windowError, tint: VColor.danger))
         }
-        let ownershipError = vesper_ownership_error()
-        if !ownershipError.isEmpty {
-            accessRows.append(DeviceInfoRow(id: "own-err", label: "OWNERSHIP ERR", value: ownershipError, tint: VColor.danger))
+        if !disks.ownershipError.isEmpty {
+            accessRows.append(DeviceInfoRow(id: "own-err", label: "OWNERSHIP ERR", value: disks.ownershipError, tint: VColor.danger))
         }
-        let journalURL = documentsURL?.appendingPathComponent("terminus_owned.txt")
-        if let journalURL, let text = try? String(contentsOf: journalURL, encoding: .utf8) {
-            let lines = text.split(separator: "\n").count
+        if let lines = disks.ownedJournalLines {
             accessRows.append(DeviceInfoRow(id: "journal", label: "OWNED PATHS", value: "\(lines) journaled in terminus_owned.txt"))
         }
         if let status = access.persistedStatus {
@@ -257,8 +271,9 @@ final class DeviceInfoStore: ObservableObject {
     func refresh(access: AccessModel) {
         scanGeneration += 1
         let generation = scanGeneration
+        let isReady = access.isReady
         DispatchQueue.global(qos: .userInitiated).async {
-            let scan = DeviceInfoOps.scanDisks()
+            let scan = DeviceInfoOps.scanDisks(includeLiveProbe: isReady)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.scanGeneration == generation else { return }
                 let snapshot = DeviceInfoOps.sections(access: access, scan: scan)
@@ -274,6 +289,8 @@ struct DeviceInfoView: View {
     @EnvironmentObject private var access: AccessModel
     @EnvironmentObject private var info: DeviceInfoStore
     @State private var copied = false
+    @State private var copyResetTask: Task<Void, Never>?
+    @State private var priorBatteryMonitoring = false
 
     var body: some View {
         ZStack {
@@ -283,7 +300,7 @@ struct DeviceInfoView: View {
                     Text("Device Info")
                         .font(.system(size: 28, weight: .semibold, design: .serif))
                         .foregroundStyle(VColor.text)
-                    ModHeaderText(text: "Read-only snapshot of this device, storage, battery/thermal state and Terminus status. Uses public APIs and sysctls only — opening this screen never runs the exploit and never edits a system file (the live probe only creates and removes a temporary file in Vesper's own sandbox).")
+                    ModHeaderText(text: "Read-only snapshot of this device, storage, battery/thermal state and Terminus diagnostics. Opening this screen never launches Terminus and never modifies a system file; when access is live, the live probe checks /private/var/mobile and ProvisioningProfiles with a temporary probe file that is immediately unlinked.")
 
                     ForEach(info.sections) { section in
                         VStack(alignment: .leading, spacing: 9) {
@@ -334,7 +351,12 @@ struct DeviceInfoView: View {
                         Button {
                             UIPasteboard.general.string = info.shareText
                             copied = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { copied = false }
+                            copyResetTask?.cancel()
+                            copyResetTask = Task {
+                                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                                guard !Task.isCancelled else { return }
+                                copied = false
+                            }
                         } label: {
                             SecondaryLabel(icon: copied ? "checkmark" : "doc.on.doc", title: copied ? "Copied" : "Copy report")
                         }
@@ -348,7 +370,7 @@ struct DeviceInfoView: View {
                     if let refreshed = info.lastRefreshed {
                         Text("Updated \(refreshed.formatted(date: .omitted, time: .shortened))")
                             .font(.vsMono(9.5))
-                            .foregroundStyle(VColor.muted.opacity(0.75))
+                            .foregroundStyle(VColor.muted.opacity(0.85))
                     }
                 }
                 .padding(.horizontal, VMetric.gutter)
@@ -361,7 +383,15 @@ struct DeviceInfoView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(VColor.ink, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
-        .onAppear { info.refresh(access: access) }
+        .onAppear {
+            priorBatteryMonitoring = UIDevice.current.isBatteryMonitoringEnabled
+            UIDevice.current.isBatteryMonitoringEnabled = true
+            info.refresh(access: access)
+        }
+        .onDisappear {
+            copyResetTask?.cancel()
+            UIDevice.current.isBatteryMonitoringEnabled = priorBatteryMonitoring
+        }
         .onChange(of: access.isReady) { _, _ in info.refresh(access: access) }
     }
 }

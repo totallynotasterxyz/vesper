@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 import Darwin
 
 // MARK: - Shared backup helper
@@ -38,18 +39,27 @@ enum TweakBackup {
             guard let data = FileTools.readData(target) else {
                 return "Could not read \(target) to back it up."
             }
-            if let error = FileTools.overwriteInPlace(path: backupURL(folder: folder, target: target).path,
+            let dest = backupURL(folder: folder, target: target)
+            if let error = FileTools.overwriteInPlace(path: dest.path,
                                                       data: data, createIfMissing: true, mode: 0o600) {
+                try? fm.removeItem(atPath: dest.path)
                 return "Could not back up \(target): \(error)"
+            }
+            guard FileTools.readData(dest.path) == data else {
+                try? fm.removeItem(atPath: dest.path)
+                return "Backup read-back did not verify for \(target)."
             }
         } else {
             let marker = missingMarker(folder: folder, target: target)
+            let markerData = Data("missing".utf8)
             if let error = FileTools.overwriteInPlace(path: marker.path,
-                                                      data: Data("missing".utf8),
+                                                      data: markerData,
                                                       createIfMissing: true, mode: 0o600) {
+                try? fm.removeItem(atPath: marker.path)
                 return "Could not record that \(target) was originally missing: \(error)"
             }
-            guard FileManager.default.fileExists(atPath: marker.path) else {
+            guard FileTools.readData(marker.path) == markerData else {
+                try? fm.removeItem(atPath: marker.path)
                 return "Could not verify the missing-file marker for \(target)."
             }
         }
@@ -58,26 +68,58 @@ enum TweakBackup {
 
     static func restore(folder: String, target: String) -> (ok: Bool, message: String) {
         let fm = FileManager.default
-        if fm.fileExists(atPath: missingMarker(folder: folder, target: target).path) {
+        let url = backupURL(folder: folder, target: target)
+        let marker = missingMarker(folder: folder, target: target)
+
+        // Prefer a real .orig backup over a .missing marker.
+        if fm.fileExists(atPath: url.path) {
+            guard let data = FileTools.readData(url.path) else {
+                return (false, "Backup for \(target) could not be read.")
+            }
+            if target.lowercased().hasSuffix(".plist") {
+                guard !data.isEmpty,
+                      (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) is NSDictionary else {
+                    return (false, "Backup plist for \((target as NSString).lastPathComponent) is empty or invalid; nothing was changed.")
+                }
+            }
+            let existedBefore = fm.fileExists(atPath: target)
+            let previous = existedBefore ? FileTools.readData(target) : nil
+            if let error = FileTools.overwriteInPlace(path: target, data: data,
+                                                      createIfMissing: true, mode: 0o644) {
+                if let previous {
+                    let rb = FileTools.overwriteInPlace(path: target, data: previous, createIfMissing: true, mode: 0o644) == nil
+                    return (false, "Restore failed: \(error).\(rb ? " Previous file restored." : " Rollback also failed.")")
+                } else if !existedBefore {
+                    _ = FileTools.removeItem(atPath: target)
+                }
+                return (false, "Restore failed: \(error)")
+            }
+            guard FileTools.readData(target) == data else {
+                if let previous {
+                    _ = FileTools.overwriteInPlace(path: target, data: previous, createIfMissing: true, mode: 0o644)
+                } else if !existedBefore {
+                    _ = FileTools.removeItem(atPath: target)
+                }
+                return (false, "Restore read-back did not verify.")
+            }
+            try? fm.removeItem(atPath: marker.path)
+            return (true, "Restored original bytes for \((target as NSString).lastPathComponent).")
+        }
+
+        if fm.fileExists(atPath: marker.path) {
             if fm.fileExists(atPath: target) {
                 if let error = FileTools.removeItem(atPath: target) {
                     return (false, "Could not remove created file: \(error)")
                 }
+                if fm.fileExists(atPath: target) {
+                    return (false, "Could not remove created file: it still exists.")
+                }
             }
+            try? fm.removeItem(atPath: marker.path)
             return (true, "Removed the file Vesper created (it did not exist originally).")
         }
-        let url = backupURL(folder: folder, target: target)
-        guard let data = FileTools.readData(url.path) else {
-            return (false, "No backup exists yet for \(target).")
-        }
-        if let error = FileTools.overwriteInPlace(path: target, data: data,
-                                                  createIfMissing: true, mode: 0o644) {
-            return (false, "Restore failed: \(error)")
-        }
-        guard FileTools.readData(target) == data else {
-            return (false, "Restore read-back did not verify.")
-        }
-        return (true, "Restored original bytes for \((target as NSString).lastPathComponent).")
+
+        return (false, "No backup exists yet for \(target).")
     }
 }
 
@@ -96,12 +138,23 @@ enum VesperNotify {
     /// ignored and the UI still tells the user to reboot or respring.
     static func flushCfprefsd() {
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
-        var size = 0
-        guard sysctl(&mib, 4, nil, &size, nil, 0) == 0, size > 0 else { return }
-        let count = size / MemoryLayout<kinfo_proc>.stride
-        var procs = [kinfo_proc](repeating: kinfo_proc(), count: count)
-        guard sysctl(&mib, 4, &procs, &size, nil, 0) == 0 else { return }
-        let actual = size / MemoryLayout<kinfo_proc>.stride
+        var procs: [kinfo_proc] = []
+        var actual = 0
+        for _ in 0..<4 {
+            var size = 0
+            guard sysctl(&mib, 4, nil, &size, nil, 0) == 0, size > 0 else { return }
+            let paddedSize = size + max(size / 4, MemoryLayout<kinfo_proc>.stride * 16)
+            let count = paddedSize / MemoryLayout<kinfo_proc>.stride
+            procs = [kinfo_proc](repeating: kinfo_proc(), count: count)
+            var outSize = count * MemoryLayout<kinfo_proc>.stride
+            errno = 0
+            if sysctl(&mib, 4, &procs, &outSize, nil, 0) == 0 {
+                actual = outSize / MemoryLayout<kinfo_proc>.stride
+                break
+            }
+            if errno != ENOMEM { return }
+        }
+        guard actual > 0 else { return }
         var killed = 0
         for i in 0..<actual {
             let pid = procs[i].kp_proc.p_pid
@@ -137,7 +190,9 @@ enum PlistEdit {
     }
 
     static func serialize(_ dict: NSDictionary, format: PropertyListSerialization.PropertyListFormat) -> Data? {
-        try? PropertyListSerialization.data(fromPropertyList: dict, format: format, options: 0)
+        let fmt: PropertyListSerialization.PropertyListFormat = (format == .xml || format == .binary) ? format : .binary
+        guard PropertyListSerialization.propertyList(dict, isValidFor: fmt) else { return nil }
+        return try? PropertyListSerialization.data(fromPropertyList: dict, format: fmt, options: 0)
     }
 
     static func writeVerified(path: String, dict: NSDictionary,
@@ -147,19 +202,22 @@ enum PlistEdit {
         guard let data = serialize(dict, format: format) else {
             return (false, "Could not serialize the property list.")
         }
-        let original = FileTools.readData(path)
-        func rollback() {
+        let fm = FileManager.default
+        let existedBefore = fm.fileExists(atPath: path)
+        let original = existedBefore ? FileTools.readData(path) : nil
+        func rollback() -> Bool {
             if let original {
-                _ = FileTools.overwriteInPlace(path: path, data: original,
-                                               createIfMissing: true, mode: 0o644)
-            } else if FileManager.default.fileExists(atPath: path) {
-                _ = FileTools.removeItem(atPath: path)
+                return FileTools.overwriteInPlace(path: path, data: original,
+                                                  createIfMissing: true, mode: 0o644) == nil
+            } else if !existedBefore && fm.fileExists(atPath: path) {
+                return FileTools.removeItem(atPath: path) == nil
             }
+            return false
         }
         if let error = FileTools.overwriteInPlace(path: path, data: data,
                                                   createIfMissing: createIfMissing, mode: 0o644) {
-            rollback()
-            return (false, "Write failed: \(error)")
+            let rb = rollback()
+            return (false, "Write failed: \(error)\(rb ? "; original restored." : ".")")
         }
         guard let checkData = FileTools.readData(path),
               let parsed = try? PropertyListSerialization.propertyList(
@@ -167,12 +225,12 @@ enum PlistEdit {
               ),
               let check = parsed as? NSMutableDictionary,
               checkData == data else {
-            rollback()
-            return (false, "Read-back did not verify; original restored.")
+            let rb = rollback()
+            return (false, "Read-back did not verify\(rb ? "; original restored." : "; rollback failed.")")
         }
         if let postWrite, !postWrite(check) {
-            rollback()
-            return (false, "Post-write verification failed; original restored.")
+            let rb = rollback()
+            return (false, "Post-write verification failed\(rb ? "; original restored." : "; rollback failed.")")
         }
         return (true, "written")
     }
@@ -212,7 +270,7 @@ enum SupervisionOps {
             return st
         }
         let dict = loaded.dict
-        st.supervised = (dict["IsSupervised"] as? Bool) == true
+        st.supervised = FileTools.boolValue(dict["IsSupervised"]) == true
         st.organization = dict["OrganizationName"] as? String ?? ""
         return st
     }
@@ -226,7 +284,7 @@ enum SupervisionOps {
         }
         let dict = loaded.dict
         let format = loaded.format
-        let supervised = (dict["IsSupervised"] as? Bool) == true
+        let supervised = FileTools.boolValue(dict["IsSupervised"]) == true
         let org = dict["OrganizationName"] as? String ?? ""
         if supervised && org != organization {
             return (false, "This device is already supervised by \"\(org.isEmpty ? "another organization" : org)\"; left unchanged.")
@@ -240,10 +298,11 @@ enum SupervisionOps {
         dict["IsSupervised"] = true
         dict["OrganizationName"] = organization
         let result = PlistEdit.writeVerified(path: path, dict: dict, format: format) { check in
-            (check["IsSupervised"] as? Bool) == true
+            FileTools.boolValue(check["IsSupervised"]) == true
                 && (check["OrganizationName"] as? String) == organization
         }
         guard result.ok else { return (false, result.message) }
+        VesperNotify.flushCfprefsd()
         return (true, "Supervision activated (organization: \(organization)). Reopen Settings to see it.")
     }
 
@@ -260,14 +319,20 @@ enum SupervisionOps {
         guard let current = read() else {
             return (false, "CloudConfigurationDetails.plist could not be parsed; nothing was changed.")
         }
-        // Only revert the two keys Vesper writes; newer unrelated cloud
-        // configuration keys stay untouched. Use the full backup for that.
+        let currentOrg = current.dict["OrganizationName"] as? String ?? ""
+        guard currentOrg == organization else {
+            return (false, "Current supervision belongs to \"\(currentOrg.isEmpty ? "another organization" : currentOrg)\"; refusing to deactivate.")
+        }
+        let fm = FileManager.default
         let backupURL = TweakBackup.backupURL(folder: folder, target: path)
         let originalDict: NSDictionary?
-        if let data = FileTools.readData(backupURL.path),
-           let object = try? PropertyListSerialization.propertyList(
-            from: data, options: [], format: nil
-           ) as? NSDictionary {
+        if fm.fileExists(atPath: backupURL.path) {
+            guard let data = FileTools.readData(backupURL.path),
+                  let object = try? PropertyListSerialization.propertyList(
+                    from: data, options: [], format: nil
+                  ) as? NSDictionary else {
+                return (false, "Supervision backup exists but could not be parsed; refusing to modify live plist.")
+            }
             originalDict = object
         } else {
             originalDict = nil
@@ -280,8 +345,8 @@ enum SupervisionOps {
             }
         }
         let result = PlistEdit.writeVerified(path: path, dict: current.dict, format: current.format) { check in
-            let wantSupervised = (originalDict?["IsSupervised"] as? Bool) ?? false
-            let currentSupervised = (check["IsSupervised"] as? Bool) ?? false
+            let wantSupervised = FileTools.boolValue(originalDict?["IsSupervised"]) ?? false
+            let currentSupervised = FileTools.boolValue(check["IsSupervised"]) ?? false
             let wantOrg = originalDict?["OrganizationName"] as? String
             return currentSupervised == wantSupervised
                 && (check["OrganizationName"] as? String) == wantOrg
@@ -295,7 +360,9 @@ enum SupervisionOps {
         guard vesper_has_sandbox_access() else {
             return (false, "Prepare access first.")
         }
-        return TweakBackup.restore(folder: folder, target: path)
+        let result = TweakBackup.restore(folder: folder, target: path)
+        if result.ok { VesperNotify.flushCfprefsd() }
+        return result
     }
 }
 
@@ -328,57 +395,35 @@ enum WatchPairingOps {
         var error: String?
     }
 
-    static func readCurrent() -> Values {
+    private static func valuesFrom(_ dict: NSDictionary) -> Values {
         var vals = Values()
-        guard vesper_has_sandbox_access(),
-              let read = PlistEdit.read(plistPath),
-              read.exists else { return vals }
-        let dict = read.dict
-        if let v = dict[keys[0]] as? Int { vals.max = v }
-        if let v = dict[keys[1]] as? Int { vals.min = v }
-        if let v = dict[keys[2]] as? Int { vals.chip = v }
-        if let v = dict[keys[3]] as? Int { vals.quick = v }
+        if let v = (dict[keys[0]] as? NSNumber)?.intValue { vals.max = v }
+        if let v = (dict[keys[1]] as? NSNumber)?.intValue { vals.min = v }
+        if let v = (dict[keys[2]] as? NSNumber)?.intValue { vals.chip = v }
+        if let v = (dict[keys[3]] as? NSNumber)?.intValue { vals.quick = v }
         return vals
-    }
-
-    /// Resolve the compatibility index next to nanoregistryd's latestAssetURL.
-    static func compatibilityIndexPath() -> String? {
-        guard let dRead = PlistEdit.read(daemonPlistPath), dRead.exists,
-              let urlString = dRead.dict["latestAssetURL"] as? String, !urlString.isEmpty else {
-            return nil
-        }
-        var assetPath = urlString
-        if let url = URL(string: urlString), url.isFileURL { assetPath = url.path }
-        return assetPath.hasSuffix("/") ? assetPath + assetName : assetPath + "/" + assetName
     }
 
     static func state() -> State {
         var st = State()
         st.backup = TweakBackup.hasBackup(folder: folder, target: plistPath)
+        guard vesper_has_sandbox_access() else { return st }
         if !st.backup, let compat = compatibilityIndexPath() {
             st.backup = TweakBackup.hasBackup(folder: folder, target: compat)
         }
-        guard vesper_has_sandbox_access() else { return st }
         guard let read = PlistEdit.read(plistPath), read.exists else { return st }
-        let dict = read.dict
-        st.values = readCurrent()
-        st.hasOverride = keys.allSatisfy { dict[$0] != nil }
+        st.values = valuesFrom(read.dict)
+        st.hasOverride = keys.allSatisfy { read.dict[$0] != nil }
         return st
     }
 
-    private static func writePairingPlist(_ path: String, dict: NSDictionary) -> (ok: Bool, message: String) {
-        guard let data = PlistEdit.serialize(dict, format: .binary) else {
-            return (false, "Could not serialize the property list.")
-        }
-        let original = FileTools.readData(path)
-        if let error = FileTools.overwriteInPlace(path: path, data: data, createIfMissing: true, mode: 0o644) {
-            if let original { _ = FileTools.overwriteInPlace(path: path, data: original) }
-            return (false, "Write failed: \(error)")
-        }
-        guard FileTools.readData(path) == data else {
-            if let original { _ = FileTools.overwriteInPlace(path: path, data: original) }
-            return (false, "Read-back did not verify; original restored.")
-        }
+    private static func writePairingPlist(
+        _ path: String,
+        dict: NSDictionary,
+        format: PropertyListSerialization.PropertyListFormat = .binary
+    ) -> (ok: Bool, message: String) {
+        let result = PlistEdit.writeVerified(path: path, dict: dict, format: format)
+        guard result.ok else { return result }
         try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path)
         VesperNotify.post(notifyName)
         VesperNotify.flushCfprefsd()
@@ -390,31 +435,31 @@ enum WatchPairingOps {
         guard values.min <= values.max, values.chip <= values.max, values.quick <= values.max else {
             return (false, "Minimum values must not exceed the maximum.")
         }
-        if let error = TweakBackup.ensureOriginal(folder: folder, target: plistPath) {
-            return (false, error)
-        }
         let dict: NSMutableDictionary
+        let format: PropertyListSerialization.PropertyListFormat
         if let read = PlistEdit.read(plistPath), read.exists {
             dict = read.dict
+            format = read.format
         } else if FileManager.default.fileExists(atPath: plistPath) {
             return (false, "com.apple.NanoRegistry.plist could not be parsed; nothing changed.")
         } else {
             dict = NSMutableDictionary()
+            format = .binary
+        }
+        if let error = TweakBackup.ensureOriginal(folder: folder, target: plistPath) {
+            return (false, error)
         }
         dict[keys[0]] = NSNumber(value: values.max)
         dict[keys[1]] = NSNumber(value: values.min)
         dict[keys[2]] = NSNumber(value: values.chip)
         dict[keys[3]] = NSNumber(value: values.quick)
-        let result = writePairingPlist(plistPath, dict: dict)
+        let result = writePairingPlist(plistPath, dict: dict, format: format)
         guard result.ok else { return (false, result.message) }
         return (true, "Pairing override written (\(values.max)/\(values.min)/\(values.chip)/\(values.quick)). Respring before pairing.")
     }
 
     static func clear() -> (ok: Bool, message: String) {
         guard vesper_has_sandbox_access() else { return (false, "Prepare access first.") }
-        // Remove only the four override keys from the current plist instead
-        // of restoring the whole first-run snapshot, which would discard
-        // unrelated registry data written since.
         guard let read = PlistEdit.read(plistPath), read.exists else {
             return (false, "No pairing override plist exists.")
         }
@@ -424,7 +469,7 @@ enum WatchPairingOps {
             removed += 1
         }
         guard removed > 0 else { return (true, "There were no override keys to clear.") }
-        let result = writePairingPlist(plistPath, dict: read.dict)
+        let result = writePairingPlist(plistPath, dict: read.dict, format: read.format)
         guard result.ok else { return (false, result.message) }
         return (true, "Cleared \(removed) override key(s). Respring to apply.")
     }
@@ -445,7 +490,10 @@ enum WatchPairingOps {
         if restored.isEmpty && failures.isEmpty {
             return (false, "No Watch Pairing backups exist yet.")
         }
-        if !restored.isEmpty { VesperNotify.post(notifyName) }
+        if !restored.isEmpty {
+            VesperNotify.post(notifyName)
+            VesperNotify.flushCfprefsd()
+        }
         if failures.isEmpty {
             return (true, "Restored \(restored.joined(separator: " and ")). Respring to apply.")
         }
@@ -471,8 +519,13 @@ enum WatchPairingOps {
         }
         iphone[machine] = NSNumber(value: maxValue)
         read.dict["iPhone"] = iphone
-        let result = writePairingPlist(compatPath, dict: read.dict)
-        guard result.ok else { return (false, result.message) }
+        let result = writePairingPlist(compatPath, dict: read.dict, format: read.format)
+        guard result.ok else {
+            if compatPath.contains("/MobileAsset/") && result.message.lowercased().contains("permission") {
+                return (false, "\(result.message) (MobileAsset files are root-owned and intentionally excluded from Vesper's ownership allowlist.)")
+            }
+            return (false, result.message)
+        }
         return (true, "Seeded \(machine) = \(maxValue) in the compatibility index. Respring to apply.")
     }
 }
@@ -487,8 +540,47 @@ enum CallRecordingOps {
     /// A 0.25 s silent AAC-LC m4a generated locally (no third-party asset).
     private static let silentBase64 = "AAAAHGZ0eXBNNEEgAAACAE00QSBpc29taXNvMgAAAyptb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAKxEAAArEQABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAACVXRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAArEQAAAAAAAAAAAAAAAQEAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAACRlZHRzAAAAHGVsc3QAAAAAAAAAAQAAKxEAAAQAAAEAAAAAAc1tZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAAKxEAAAvEVXEAAAAAAAtaGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kSGFuZGxlcgAAAAF4bWluZgAAABBzbWhkAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAAE8c3RibAAAAGpzdHNkAAAAAAAAAAEAAABabXA0YQAAAAAAAAABAAAAAAAAAAAAAQAQAAAAAKxEAAAAAAA2ZXNkcwAAAAADgICAJQABAASAgIAXQBUAAAAAAH0AAAAHNAWAgIAFEghW5QAGgICAAQIAAAAgc3R0cwAAAAAAAAACAAAACwAABAAAAAABAAADEQAAABxzdHNjAAAAAAAAAAEAAAABAAAADAAAAAEAAABEc3RzegAAAAAAAAAAAAAADAAAABMAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAABRzdGNvAAAAAAAAAAEAAANWAAAAGnNncGQBAAAAcm9sbAAAAAIAAAAB//8AAAAcc2JncAAAAAByb2xsAAAAAQAAAAwAAAABAAAAYXVkdGEAAABZbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAsaWxzdAAAACSpdG9vAAAAHGRhdGEAAAABAAAAAExhdmY2My4xLjEwMgAAAAhmcmVlAAAAR21kYXTcAExhdmM2My4xLjEwMgACMEAOARggBwEYIAcBGCAHARggBwEYIAcBGCAHARggBwEYIAcBGCAHARggBwEYIAc="
 
-    static var silentData: Data? {
+    /// A valid 0.1 s silent Core Audio Format (.caf) v1.0 clip (8 kHz 16-bit mono LPCM).
+    private static let silentCAFData: Data = {
+        func appendBE<T: FixedWidthInteger>(_ data: inout Data, _ value: T) {
+            var big = value.bigEndian
+            withUnsafeBytes(of: &big) { data.append(contentsOf: $0) }
+        }
+        var out = Data()
+        out.append(contentsOf: "caff".utf8)
+        appendBE(&out, UInt16(1))
+        appendBE(&out, UInt16(0))
+
+        // Audio Description chunk ('desc', 32 bytes)
+        out.append(contentsOf: "desc".utf8)
+        appendBE(&out, Int64(32))
+        var sampleRateBits = Float64(8000.0).bitPattern.bigEndian
+        withUnsafeBytes(of: &sampleRateBits) { out.append(contentsOf: $0) }
+        out.append(contentsOf: "lpcm".utf8)
+        appendBE(&out, UInt32(0)) // signed big-endian integer LPCM
+        appendBE(&out, UInt32(2)) // bytes per packet
+        appendBE(&out, UInt32(1)) // frames per packet
+        appendBE(&out, UInt32(1)) // channels per frame
+        appendBE(&out, UInt32(16)) // bits per channel
+
+        // Audio Data chunk ('data', 4-byte editCount + 1600 bytes of silence)
+        let pcmBytes = 1600
+        out.append(contentsOf: "data".utf8)
+        appendBE(&out, Int64(4 + pcmBytes))
+        appendBE(&out, UInt32(0))
+        out.append(Data(count: pcmBytes))
+        return out
+    }()
+
+    static var silentM4AData: Data? {
         Data(base64Encoded: silentBase64)
+    }
+
+    static func payload(for name: String) -> Data? {
+        if name.lowercased().hasSuffix(".caf") {
+            return silentCAFData
+        }
+        return silentM4AData
     }
 
     static func state() -> (silenced: Bool, backup: Bool) {
@@ -499,12 +591,14 @@ enum CallRecordingOps {
                 backup = true
             }
         }
-        guard vesper_has_sandbox_access(), let payload = silentData else { return (false, backup) }
+        guard vesper_has_sandbox_access() else { return (false, backup) }
         var all = true
         for name in names {
+            guard let expected = payload(for: name) else { return (false, backup) }
             let target = targetDir + "/" + name
             guard fm.fileExists(atPath: target),
-                  let current = FileTools.readData(target), current == payload else {
+                  let current = FileTools.readData(target),
+                  current == expected || current == silentM4AData else {
                 all = false
                 continue
             }
@@ -514,33 +608,56 @@ enum CallRecordingOps {
 
     static func silence() -> (ok: Bool, message: String) {
         guard vesper_has_sandbox_access() else { return (false, "Prepare access first.") }
-        guard let payload = silentData else { return (false, "Silent payload missing.") }
-        var changed = 0
-        var failures: [String] = []
+        let fm = FileManager.default
+        struct Written {
+            let path: String
+            let existed: Bool
+            let original: Data?
+        }
+        var written: [Written] = []
+        func rollbackAll() {
+            for item in written.reversed() {
+                if let data = item.original {
+                    _ = FileTools.overwriteInPlace(path: item.path, data: data, createIfMissing: true, mode: 0o644)
+                } else if !item.existed {
+                    _ = FileTools.removeItem(atPath: item.path)
+                }
+            }
+        }
         for name in names {
+            guard let payload = payload(for: name) else {
+                rollbackAll()
+                return (false, "Silent payload missing for \(name).")
+            }
             let target = targetDir + "/" + name
             if let error = TweakBackup.ensureOriginal(folder: folder, target: target) {
-                failures.append(error)
-                continue
+                rollbackAll()
+                return (false, error)
             }
-            let original = FileTools.readData(target)
+            let existed = fm.fileExists(atPath: target)
+            let original = existed ? FileTools.readData(target) : nil
             if let error = FileTools.overwriteInPlace(path: target, data: payload,
                                                       createIfMissing: true, mode: 0o644) {
-                if let original { _ = FileTools.overwriteInPlace(path: target, data: original) }
-                failures.append("\(name): \(error)")
-                continue
+                if let original {
+                    _ = FileTools.overwriteInPlace(path: target, data: original, createIfMissing: true, mode: 0o644)
+                } else if !existed {
+                    _ = FileTools.removeItem(atPath: target)
+                }
+                rollbackAll()
+                return (false, "\(name): \(error)")
             }
-            if FileTools.readData(target) == payload {
-                changed += 1
-            } else {
-                if let original { _ = FileTools.overwriteInPlace(path: target, data: original) }
-                failures.append("\(name): read-back mismatch")
+            guard FileTools.readData(target) == payload else {
+                if let original {
+                    _ = FileTools.overwriteInPlace(path: target, data: original, createIfMissing: true, mode: 0o644)
+                } else if !existed {
+                    _ = FileTools.removeItem(atPath: target)
+                }
+                rollbackAll()
+                return (false, "\(name): read-back mismatch")
             }
+            written.append(Written(path: target, existed: existed, original: original))
         }
-        if failures.isEmpty {
-            return (true, "Silenced \(changed) call-recording disclosure sound(s). Respring or reboot to reload call services.")
-        }
-        return (false, "Silenced \(changed); failures: \(failures.prefix(2).joined(separator: "; "))")
+        return (true, "Silenced \(written.count) call-recording disclosure sound(s). Respring or reboot to reload call services.")
     }
 
     static func restore() -> (ok: Bool, message: String) {
@@ -582,12 +699,14 @@ enum LockScreenDurationOps {
 
     static func apply(seconds: Int64) -> (ok: Bool, message: String) {
         guard vesper_has_sandbox_access() else { return (false, "Prepare access first.") }
-        guard seconds >= 1 else { return (false, "Enter a duration of at least 1 second, or use Remove.") }
-        if let error = TweakBackup.ensureOriginal(folder: folder, target: path) {
-            return (false, error)
+        guard seconds >= 1 && seconds <= 86_400 else {
+            return (false, "Enter a duration between 1 and 86400 seconds, or use Remove.")
         }
         guard let read = PlistEdit.read(path) else {
             return (false, "com.apple.springboard.plist could not be parsed; nothing changed.")
+        }
+        if let error = TweakBackup.ensureOriginal(folder: folder, target: path) {
+            return (false, error)
         }
         read.dict[key] = NSNumber(value: seconds)
         let format: PropertyListSerialization.PropertyListFormat = read.exists ? read.format : .binary
@@ -635,12 +754,46 @@ enum HiddenIconsOps {
     static let stateDB = "/var/mobile/Library/FrontBoard/applicationState.db"
     static let stateDBSiblings = [stateDB, stateDB + "-wal", stateDB + "-shm"]
 
+    private static func hasSharedGlobalBackup() -> Bool {
+        let fm = FileManager.default
+        return PrefsStore.isValidBackupPlist(at: PrefsStore.backupURL(for: PrefFiles.global))
+            || fm.fileExists(atPath: PrefsStore.missingMarkerURL(for: PrefFiles.global).path)
+            || TweakBackup.hasBackup(folder: folder, target: globalPrefs)
+    }
+
+    private static func ensureSharedGlobalBackup() -> String? {
+        if hasSharedGlobalBackup() { return nil }
+        let fm = FileManager.default
+        if let err = FileTools.ensureDirectory(PrefsStore.backupDirectory()) {
+            return "Could not create Prefs backup folder: \(err)"
+        }
+        if fm.fileExists(atPath: globalPrefs) {
+            guard let data = FileTools.readData(globalPrefs), !data.isEmpty else {
+                return "Could not read GlobalPreferences.plist to back it up."
+            }
+            let dest = PrefsStore.backupURL(for: PrefFiles.global)
+            if let err = FileTools.overwriteInPlace(path: dest.path, data: data, createIfMissing: true, mode: 0o600) {
+                try? fm.removeItem(atPath: dest.path)
+                return "Could not back up GlobalPreferences.plist: \(err)"
+            }
+        } else {
+            let marker = PrefsStore.missingMarkerURL(for: PrefFiles.global)
+            let markerData = Data("created by Vesper".utf8)
+            if let err = FileTools.overwriteInPlace(path: marker.path, data: markerData, createIfMissing: true, mode: 0o600) {
+                try? fm.removeItem(atPath: marker.path)
+                return "Could not record missing GlobalPreferences.plist: \(err)"
+            }
+        }
+        return nil
+    }
+
     static func state() -> (enabled: Bool, backup: Bool, dbBytes: Int64) {
         let fm = FileManager.default
-        var backup = TweakBackup.hasBackup(folder: folder, target: globalPrefs)
+        var backup = hasSharedGlobalBackup()
         for path in stateDBSiblings {
             if TweakBackup.hasBackup(folder: folder, target: path) { backup = true }
         }
+        guard vesper_has_sandbox_access() else { return (false, backup, 0) }
         var bytes: Int64 = 0
         for path in stateDBSiblings {
             if let attrs = try? fm.attributesOfItem(atPath: path),
@@ -648,18 +801,17 @@ enum HiddenIconsOps {
                 bytes += size.int64Value
             }
         }
-        guard vesper_has_sandbox_access(),
-              let read = PlistEdit.read(globalPrefs), read.exists else { return (false, backup, bytes) }
-        return ((read.dict[key] as? Bool) == true, backup, bytes)
+        guard let read = PlistEdit.read(globalPrefs), read.exists else { return (false, backup, bytes) }
+        return (FileTools.boolValue(read.dict[key]) == true, backup, bytes)
     }
 
     static func setEnabled(_ enabled: Bool) -> (ok: Bool, message: String) {
         guard vesper_has_sandbox_access() else { return (false, "Prepare access first.") }
-        if let error = TweakBackup.ensureOriginal(folder: folder, target: globalPrefs) {
-            return (false, error)
-        }
         guard let read = PlistEdit.read(globalPrefs) else {
             return (false, "GlobalPreferences.plist could not be parsed; nothing changed.")
+        }
+        if let error = ensureSharedGlobalBackup() {
+            return (false, error)
         }
         if enabled {
             read.dict[key] = true
@@ -668,10 +820,11 @@ enum HiddenIconsOps {
         }
         let format: PropertyListSerialization.PropertyListFormat = read.exists ? read.format : .binary
         let result = PlistEdit.writeVerified(path: globalPrefs, dict: read.dict, format: format) { check in
-            enabled ? ((check[key] as? Bool) == true) : (check[key] == nil)
+            enabled ? (FileTools.boolValue(check[key]) == true) : (check[key] == nil)
         }
         guard result.ok else { return (false, result.message) }
         VesperNotify.flushCfprefsd()
+        NotificationCenter.default.post(name: .vesperGlobalPrefsDidChange, object: nil)
         return (true, enabled
             ? "SBIconVisibility enabled. If hidden icons still do not appear, rebuild the Application State DB and reboot."
             : "SBIconVisibility removed. Rebuild the Application State DB and reboot if SpringBoard cached the old state.")
@@ -679,36 +832,64 @@ enum HiddenIconsOps {
 
     static func rebuildApplicationStateDB() -> (ok: Bool, message: String) {
         guard vesper_has_sandbox_access() else { return (false, "Prepare access first.") }
-        var failures: [String] = []
+        let fm = FileManager.default
+        var truncated: [(path: String, original: Data)] = []
+        func rollbackAll() {
+            for item in truncated.reversed() {
+                _ = FileTools.overwriteInPlace(path: item.path, data: item.original, createIfMissing: true, mode: 0o644)
+            }
+        }
         for path in stateDBSiblings {
-            let fm = FileManager.default
             guard fm.fileExists(atPath: path) else { continue }
             if let error = TweakBackup.ensureOriginal(folder: folder, target: path) {
-                failures.append(error)
-                continue
+                rollbackAll()
+                return (false, error)
             }
-            let original = FileTools.readData(path)
+            guard let original = FileTools.readData(path) else {
+                rollbackAll()
+                return (false, "\((path as NSString).lastPathComponent): could not read original bytes before truncating")
+            }
             if let error = FileTools.overwriteInPlace(path: path, data: Data()) {
-                if let original { _ = FileTools.overwriteInPlace(path: path, data: original) }
-                failures.append("\((path as NSString).lastPathComponent): \(error)")
-                continue
+                _ = FileTools.overwriteInPlace(path: path, data: original, createIfMissing: true, mode: 0o644)
+                rollbackAll()
+                return (false, "\((path as NSString).lastPathComponent): \(error)")
             }
-            if let after = FileTools.readData(path), !after.isEmpty {
-                if let original { _ = FileTools.overwriteInPlace(path: path, data: original) }
-                failures.append("\((path as NSString).lastPathComponent): not truncated")
+            guard let after = FileTools.readData(path), after.isEmpty else {
+                _ = FileTools.overwriteInPlace(path: path, data: original, createIfMissing: true, mode: 0o644)
+                rollbackAll()
+                return (false, "\((path as NSString).lastPathComponent): truncation read-back failed")
             }
+            truncated.append((path: path, original: original))
         }
-        if failures.isEmpty {
-            return (true, "Application State DB cleared. Reboot the device now; do not rely on respring, and expect some widget configuration to reset.")
-        }
-        return (false, "Rebuild had errors: \(failures.prefix(2).joined(separator: "; "))")
+        return (true, "Application State DB cleared. Reboot the device now; do not rely on respring, and expect some widget configuration to reset.")
     }
 
     static func restoreBackup() -> (ok: Bool, message: String) {
         guard vesper_has_sandbox_access() else { return (false, "Prepare access first.") }
+        let fm = FileManager.default
         var restored = 0
         var failures: [String] = []
-        for path in [globalPrefs] + stateDBSiblings {
+        // Restore GlobalPreferences from shared Prefs backup first, then legacy HiddenIcons backup.
+        let sharedBackup = PrefsStore.backupURL(for: PrefFiles.global)
+        let sharedMarker = PrefsStore.missingMarkerURL(for: PrefFiles.global)
+        if PrefsStore.isValidBackupPlist(at: sharedBackup), let data = FileTools.readData(sharedBackup.path) {
+            if let err = FileTools.overwriteInPlace(path: globalPrefs, data: data, createIfMissing: true, mode: 0o644) {
+                failures.append("GlobalPreferences.plist: \(err)")
+            } else {
+                restored += 1
+            }
+        } else if fm.fileExists(atPath: sharedMarker.path) {
+            if fm.fileExists(atPath: globalPrefs), let err = FileTools.removeItem(atPath: globalPrefs) {
+                failures.append("GlobalPreferences.plist: \(err)")
+            } else {
+                try? fm.removeItem(atPath: sharedMarker.path)
+                restored += 1
+            }
+        } else if TweakBackup.hasBackup(folder: folder, target: globalPrefs) {
+            let result = TweakBackup.restore(folder: folder, target: globalPrefs)
+            if result.ok { restored += 1 } else { failures.append(result.message) }
+        }
+        for path in stateDBSiblings {
             guard TweakBackup.hasBackup(folder: folder, target: path) else { continue }
             let result = TweakBackup.restore(folder: folder, target: path)
             if result.ok { restored += 1 } else { failures.append(result.message) }
@@ -716,8 +897,11 @@ enum HiddenIconsOps {
         if restored == 0 && failures.isEmpty {
             return (false, "No Hidden Icons backups exist yet.")
         }
-        if failures.isEmpty {
+        if restored > 0 {
             VesperNotify.flushCfprefsd()
+            NotificationCenter.default.post(name: .vesperGlobalPrefsDidChange, object: nil)
+        }
+        if failures.isEmpty {
             return (true, "Restored \(restored) hidden-icons file(s). Reboot to apply.")
         }
         return (false, "Restored \(restored); \(failures.prefix(2).joined(separator: "; "))")
@@ -749,22 +933,13 @@ final class SystemTweaksStore: ObservableObject {
     @Published private(set) var banner: String?
     @Published private(set) var bannerIsError = false
     private var watchFieldsLoaded = false
+    private var refreshGeneration = 0
 
-    /// Refresh state from disk. `reloadWatch` reloads the four stepper fields
-    /// from disk (after apply/clear/restore); other refreshes keep whatever
-    /// the user has typed.
-    func refresh(reloadWatch: Bool = false) {
+    private nonisolated static func loadStatus() -> (status: SystemTweaksStatus, hasAccess: Bool) {
+        let hasAccess = vesper_has_sandbox_access()
         var st = SystemTweaksStatus()
         st.supervision = SupervisionOps.state()
         st.watch = WatchPairingOps.state()
-        st.watch.values = WatchPairingOps.readCurrent()
-        if vesper_has_sandbox_access() && (reloadWatch || !watchFieldsLoaded) {
-            watchMax = st.watch.values.max
-            watchMin = st.watch.values.min
-            watchChip = st.watch.values.chip
-            watchQuick = st.watch.values.quick
-            watchFieldsLoaded = true
-        }
         let call = CallRecordingOps.state()
         st.callSilenced = call.silenced
         st.callBackup = call.backup
@@ -774,22 +949,55 @@ final class SystemTweaksStore: ObservableObject {
         st.hiddenIcons = hidden.enabled
         st.hiddenBackup = hidden.backup
         st.hiddenDBBytes = hidden.dbBytes
-        status = st
+        return (st, hasAccess)
+    }
+
+    /// Refresh state from disk off the main thread. `reloadWatch` reloads the
+    /// four stepper fields from disk (after apply/clear/restore); other
+    /// refreshes keep whatever the user has typed.
+    func refresh(reloadWatch: Bool = false) {
+        guard !isBusy else { return }
+        refreshGeneration += 1
+        let gen = refreshGeneration
+        DispatchQueue.global(qos: .userInitiated).async {
+            let loaded = SystemTweaksStore.loadStatus()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isBusy, self.refreshGeneration == gen else { return }
+                if loaded.hasAccess && (reloadWatch || !self.watchFieldsLoaded) {
+                    self.watchMax = loaded.status.watch.values.max
+                    self.watchMin = loaded.status.watch.values.min
+                    self.watchChip = loaded.status.watch.values.chip
+                    self.watchQuick = loaded.status.watch.values.quick
+                    self.watchFieldsLoaded = true
+                }
+                self.status = loaded.status
+            }
+        }
     }
 
     func run(clearBanner: Bool = true, reloadWatch: Bool = false,
              _ work: @escaping () -> (ok: Bool, message: String)) {
         guard !isBusy else { return }
+        refreshGeneration += 1
         isBusy = true
         if clearBanner { banner = nil }
         DispatchQueue.global(qos: .userInitiated).async {
             let result = work()
+            let loaded = SystemTweaksStore.loadStatus()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.isBusy = false
                 self.banner = result.message
                 self.bannerIsError = !result.ok
-                self.refresh(reloadWatch: reloadWatch)
+                if loaded.hasAccess && (reloadWatch || !self.watchFieldsLoaded) {
+                    self.watchMax = loaded.status.watch.values.max
+                    self.watchMin = loaded.status.watch.values.min
+                    self.watchChip = loaded.status.watch.values.chip
+                    self.watchQuick = loaded.status.watch.values.quick
+                    self.watchFieldsLoaded = true
+                }
+                self.status = loaded.status
+                UINotificationFeedbackGenerator().notificationOccurred(result.ok ? .success : .error)
             }
         }
     }
@@ -947,6 +1155,12 @@ struct SystemTweaksView: View {
         .onChange(of: access.isReady) { _, _ in
             store.refresh()
         }
+        .onChange(of: store.status.lockSeconds) { _, newValue in
+            if newValue > 0 { lockText = String(newValue) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .vesperGlobalPrefsDidChange)) { _ in
+            store.refresh()
+        }
         .alert("Rebuild Application State DB?", isPresented: $showRebuildConfirm) {
             Button("Cancel", role: .cancel) {}
             Button("Rebuild", role: .destructive) {
@@ -1024,6 +1238,7 @@ struct SystemTweaksView: View {
                     }
                     .buttonStyle(PressStyle())
                     .disabled(!canEdit)
+                    .opacity(!canEdit ? 0.38 : 1)
                     Button {
                         pendingAction = .restoreWatch
                     } label: {
@@ -1031,6 +1246,7 @@ struct SystemTweaksView: View {
                     }
                     .buttonStyle(PressStyle())
                     .disabled(!canEdit || !s.backup)
+                    .opacity(!canEdit || !s.backup ? 0.38 : 1)
                 }
             }
         }
@@ -1101,7 +1317,7 @@ struct SystemTweaksView: View {
             VStack(spacing: 9) {
                 KeyRow(label: "PREFERENCE", value: locked(store.status.hiddenIcons ? "Enabled" : "Disabled"),
                        tint: store.status.hiddenIcons ? VColor.signal : VColor.muted)
-                KeyRow(label: "APP STATE DB", value: store.status.hiddenDBBytes > 0 ? "\(store.status.hiddenDBBytes) bytes" : "Absent / empty")
+                KeyRow(label: "APP STATE DB", value: locked(store.status.hiddenDBBytes > 0 ? "\(store.status.hiddenDBBytes) bytes" : "Absent / empty"))
                 ActionButton(title: store.status.hiddenIcons ? "Remove preference" : "Enable preference",
                              icon: store.status.hiddenIcons ? "xmark.circle" : "app.badge.checkmark",
                              tint: VColor.copper,

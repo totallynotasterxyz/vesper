@@ -88,10 +88,11 @@ final class AccessModel: ObservableObject {
     func restoreCachedIfPossible() {
         guard !isReady, !isPreparing, supported else { return }
         tokensCached = vesper_tokens_cached_for_boot()
-        guard tokensCached || vesper_has_sandbox_access() else { return }
         isPreparing = true
+        let hadCache = tokensCached
         DispatchQueue.global(qos: .userInitiated).async {
-            let live = vesper_has_sandbox_access() || vesper_consume_cached_tokens()
+            let alreadyLive = vesper_has_sandbox_access()
+            let live = alreadyLive || (hadCache && vesper_consume_cached_tokens())
             let window = vesper_misdb_window_state()
             let stillCached = vesper_tokens_cached_for_boot()
             DispatchQueue.main.async { [weak self] in
@@ -107,7 +108,7 @@ final class AccessModel: ObservableObject {
                         ? "Access ready — sandbox access restored for this boot."
                         : "Access ready — sandbox tokens restored; mis.db uses the \(window) path window."
                     self.refreshAttemptState()
-                } else {
+                } else if hadCache {
                     self.statusLine = "Cached tokens do not cover the protected mis.db paths — tap Prepare Access."
                     self.lastError = "Cached sandbox tokens could not open /private/var/MobileDevice/ProvisioningProfiles in this process."
                 }
@@ -127,15 +128,6 @@ final class AccessModel: ObservableObject {
             lastError = blockedMessage
             return
         }
-        if vesper_has_sandbox_access() {
-            isReady = true
-            lastError = nil
-            progress = 1
-            statusLine = "Access ready — sandbox tokens are live."
-            tokensCached = vesper_tokens_cached_for_boot()
-            refreshAttemptState()
-            return
-        }
 
         isPreparing = true
         lastError = nil
@@ -146,6 +138,17 @@ final class AccessModel: ObservableObject {
         beginKeepAlive()
 
         DispatchQueue.global(qos: .userInitiated).async {
+            if vesper_has_sandbox_access() {
+                let window = vesper_misdb_window_state()
+                DispatchQueue.main.async { [weak self] in
+                    let message = window == "none"
+                        ? "Access ready — sandbox tokens are live."
+                        : "Access ready — sandbox tokens live; mis.db uses the \(window) path window."
+                    self?.finish(success: true, message: message)
+                }
+                return
+            }
+
             let cached = vesper_consume_cached_tokens()
             if cached {
                 let window = vesper_misdb_window_state()
@@ -165,7 +168,7 @@ final class AccessModel: ObservableObject {
                 guard let self else { return }
                 if status == 0 {
                     let message = window == "none"
-                        ? "Access ready — sandbox bypass is live for / and /private/var."
+                        ? "Access ready — sandbox extensions live for / and /private/var."
                         : "Access ready — sandbox tokens live; mis.db uses the \(window) path window."
                     self.finish(success: true, message: message)
                 } else {
@@ -233,8 +236,15 @@ final class AccessModel: ObservableObject {
         guard backgroundTask == .invalid else { return }
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Terminus") { [weak self] in
             DispatchQueue.main.async {
-                self?.ingest("— background time expired; iOS may pause Vesper —")
-                self?.endKeepAlive()
+                guard let self else { return }
+                self.ingest("— background time expired; iOS may pause Vesper —")
+                if self.backgroundTask != .invalid {
+                    UIApplication.shared.endBackgroundTask(self.backgroundTask)
+                    self.backgroundTask = .invalid
+                }
+                if !self.isPreparing {
+                    UIApplication.shared.isIdleTimerDisabled = false
+                }
             }
         }
     }

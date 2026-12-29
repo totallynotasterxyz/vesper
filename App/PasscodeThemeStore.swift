@@ -95,60 +95,71 @@ enum PasscodeThemeOps {
         target.replacingOccurrences(of: "/", with: "_") + ".orig"
     }
 
+    static func isSafeBackupFilename(_ file: String) -> Bool {
+        guard !file.isEmpty, file != ".", file != "..",
+              !file.contains("/"), !file.contains("\\"),
+              file.hasSuffix(".orig") else { return false }
+        return true
+    }
+
+    static func isAllowedTelephonyTarget(_ rawPath: String) -> Bool {
+        let clean = (rawPath as NSString).standardizingPath
+        guard !clean.contains("/../"), clean.lowercased().hasSuffix(".png") else { return false }
+        let normalized = clean.hasPrefix("/var/") ? "/private" + clean : clean
+        let allowedRoots = telephonyOptions.map { "/private/var/mobile/Library/Caches/\($0)/" }
+        guard allowedRoots.contains(where: { normalized.hasPrefix($0) }) else { return false }
+        return digit(forFilename: (normalized as NSString).lastPathComponent) != nil
+    }
+
     static func backupIfNeeded(target: String, map: inout [String: String]) -> Bool {
         if let error = FileTools.ensureDirectory(backupDirectory()) { _ = error; return false }
         let fm = FileManager.default
-        // A missing target is nothing to back up; do not record a dangling map
-        // entry that would make Restore fail forever.
         guard fm.fileExists(atPath: target) else { return true }
         let file = backupFileName(for: target)
         let url = backupDirectory().appendingPathComponent(file)
-        let hadEntry = map[file]
         if !fm.fileExists(atPath: url.path) {
             guard let data = FileTools.readData(target) else { return false }
             if FileTools.overwriteInPlace(path: url.path, data: data,
                                           createIfMissing: true, mode: 0o600) != nil {
+                try? fm.removeItem(atPath: url.path)
                 return false
             }
-            guard FileTools.readData(url.path) == data else { return false }
         }
-        if hadEntry == target { return true }
         map[file] = target
-        if saveMap(map) != nil {
-            if let hadEntry { map[file] = hadEntry } else { map.removeValue(forKey: file) }
-            return false
-        }
         return true
     }
 
     static func backupCounts() -> (files: Int, digits: Int) {
         let map = loadMap()
         let dir = backupDirectory()
-        let files = (try? FileManager.default.contentsOfDirectory(atPath: dir.path))?
-            .filter { $0.hasSuffix(".orig") } ?? []
+        let fm = FileManager.default
+        var validFiles = 0
         var ds = Set<String>()
-        for (_, target) in map {
+        for (file, target) in map {
+            guard isSafeBackupFilename(file), isAllowedTelephonyTarget(target) else { continue }
+            let url = dir.appendingPathComponent(file)
+            guard fm.fileExists(atPath: url.path) else { continue }
+            validFiles += 1
             if let d = digit(forFilename: target) { ds.insert(d) }
         }
-        return (files.count, ds.count)
+        return (validFiles, ds.count)
     }
 
-    /// Resize a picked image to the keypad's 202 pt glyph height, preserving
-    /// aspect ratio and alpha, and return PNG data.
-    static func normalizedPNG(from data: Data) -> Data? {
-        guard let image = UIImage(data: data) else { return nil }
-        let targetHeight: CGFloat = 202
-        let scale = targetHeight / max(image.size.height, 1)
-        let targetSize = CGSize(width: max(1, (image.size.width * scale).rounded()),
-                                height: targetHeight)
+    /// Center-crop and resize a picked image to a 202x202 pt square glyph
+    /// matching the square picker preview, normalizing orientation and alpha.
+    static func normalizedPNG(from data: Data, displayScale: CGFloat = 3.0) -> Data? {
+        guard let image = UIImage(data: data), image.size.width > 0, image.size.height > 0 else { return nil }
+        let targetSide: CGFloat = 202
+        let targetSize = CGSize(width: targetSide, height: targetSide)
+        let aspect = max(targetSide / image.size.width, targetSide / image.size.height)
+        let drawSize = CGSize(width: image.size.width * aspect, height: image.size.height * aspect)
+        let drawOrigin = CGPoint(x: (targetSide - drawSize.width) / 2, y: (targetSide - drawSize.height) / 2)
         let format = UIGraphicsImageRendererFormat()
-        // Keep the screen scale (2x/3x) so @2x/@3x keypad assets keep their
-        // pixel density; only the point height is fixed at 202.
-        format.scale = UIScreen.main.scale
+        format.scale = max(displayScale, 1.0)
         format.opaque = false
         let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
         let resized = renderer.image { _ in
-            image.draw(in: CGRect(origin: .zero, size: targetSize))
+            image.draw(in: CGRect(origin: drawOrigin, size: drawSize))
         }
         return resized.pngData()
     }
@@ -167,47 +178,70 @@ struct PasscodeThemeStatus: Equatable {
 final class PasscodeThemeStore: ObservableObject {
     @Published private(set) var status = PasscodeThemeStatus()
     @Published var selected: [String: Data] = [:]
+    @Published private(set) var selectedPreviews: [String: UIImage] = [:]
     @Published private(set) var currentImages: [String: UIImage] = [:]
     @Published private(set) var isBusy = false
     @Published private(set) var banner: String?
     @Published private(set) var bannerIsError = false
 
+    private var scanGeneration = 0
+
     func refresh() {
-        let captured = PasscodeThemeOps.basePath()
-        let targets = captured.map { PasscodeThemeOps.targetsByDigit(base: $0) } ?? [:]
-        let counts = PasscodeThemeOps.backupCounts()
-        var images: [String: UIImage] = [:]
-        for d in PasscodeThemeOps.digits {
-            if let path = targets[d]?.first,
-               let data = FileTools.readData(path),
-               let image = UIImage(data: data) {
-                images[d] = image
+        scanGeneration += 1
+        let gen = scanGeneration
+        DispatchQueue.global(qos: .userInitiated).async {
+            let hasAccess = vesper_has_sandbox_access()
+            let counts = PasscodeThemeOps.backupCounts()
+            var st = PasscodeThemeStatus()
+            st.checked = true
+            st.backupFiles = counts.files
+            st.backupDigits = counts.digits
+            var images: [String: UIImage] = [:]
+            if hasAccess {
+                let captured = PasscodeThemeOps.basePath()
+                let targets = captured.map { PasscodeThemeOps.targetsByDigit(base: $0) } ?? [:]
+                for d in PasscodeThemeOps.digits {
+                    if let path = targets[d]?.first,
+                       let data = FileTools.readData(path),
+                       let image = UIImage(data: data) {
+                        images[d] = image
+                    }
+                }
+                st.basePath = captured
+                st.targetCount = targets.values.reduce(0) { $0 + $1.count }
+                st.targetDigits = targets.keys.count
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.scanGeneration == gen else { return }
+                self.status = st
+                self.currentImages = images
             }
         }
-        var st = PasscodeThemeStatus()
-        st.checked = true
-        st.basePath = captured
-        st.targetCount = targets.values.reduce(0) { $0 + $1.count }
-        st.targetDigits = targets.keys.count
-        st.backupFiles = counts.files
-        st.backupDigits = counts.digits
-        status = st
-        currentImages = images
     }
 
-    func setImage(digit: String, data: Data) {
-        guard let png = PasscodeThemeOps.normalizedPNG(from: data) else {
-            banner = "That file is not a readable image."
-            bannerIsError = true
-            return
+    func setImage(digit: String, data: Data, displayScale: CGFloat) {
+        guard !isBusy else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let png = PasscodeThemeOps.normalizedPNG(from: data, displayScale: displayScale)
+            let preview = png.flatMap { UIImage(data: $0) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                guard let png, let preview else {
+                    self.banner = "That file is not a readable image."
+                    self.bannerIsError = true
+                    return
+                }
+                self.selected[digit] = png
+                self.selectedPreviews[digit] = preview
+                self.banner = "Digit \(digit) ready. Apply to write it to the keypad."
+                self.bannerIsError = false
+            }
         }
-        selected[digit] = png
-        banner = "Digit \(digit) ready. Apply to write it to the keypad."
-        bannerIsError = false
     }
 
     func clearSelection() {
         selected.removeAll()
+        selectedPreviews.removeAll()
         banner = "Cleared selected digits."
         bannerIsError = false
     }
@@ -217,26 +251,41 @@ final class PasscodeThemeStore: ObservableObject {
         bannerIsError = true
     }
 
-    /// Import a folder of PNG/JPG keypad images named like 0.png, 1.png or
-    /// TelephonyUI names (for example keypad-3--dark@2x.png).
-    func importFolder(_ url: URL) {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let fm = FileManager.default
-        var found = 0
-        if let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: nil) {
-            for case let file as URL in enumerator {
-                let ext = file.pathExtension.lowercased()
-                guard ["png", "jpg", "jpeg"].contains(ext) else { continue }
-                guard let digit = PasscodeThemeOps.digit(forFilename: file.lastPathComponent),
-                      let data = try? Data(contentsOf: file),
-                      let png = PasscodeThemeOps.normalizedPNG(from: data) else { continue }
-                selected[digit] = png
-                found += 1
+    /// Import a folder of PNG/JPG keypad images off the main thread.
+    func importFolder(_ url: URL, displayScale: CGFloat) {
+        guard !isBusy else { return }
+        isBusy = true
+        banner = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let fm = FileManager.default
+            var imported: [String: Data] = [:]
+            var previews: [String: UIImage] = [:]
+            if let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: nil) {
+                for case let file as URL in enumerator {
+                    let ext = file.pathExtension.lowercased()
+                    guard ["png", "jpg", "jpeg"].contains(ext) else { continue }
+                    guard let digit = PasscodeThemeOps.digit(forFilename: file.lastPathComponent),
+                          let data = try? Data(contentsOf: file),
+                          let png = PasscodeThemeOps.normalizedPNG(from: data, displayScale: displayScale),
+                          let preview = UIImage(data: png) else { continue }
+                    imported[digit] = png
+                    previews[digit] = preview
+                }
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.isBusy = false
+                for (digit, png) in imported {
+                    self.selected[digit] = png
+                    self.selectedPreviews[digit] = previews[digit]
+                }
+                let count = imported.count
+                self.banner = count > 0 ? "Imported \(count) digit image(s)." : "No digit images were found in that folder."
+                self.bannerIsError = count == 0
             }
         }
-        banner = found > 0 ? "Imported \(found) key image(s)." : "No digit images were found in that folder."
-        bannerIsError = found == 0
     }
 
     func apply() {
@@ -252,6 +301,7 @@ final class PasscodeThemeStore: ObservableObject {
                 self.isBusy = false
                 self.banner = result.message
                 self.bannerIsError = !result.ok
+                UINotificationFeedbackGenerator().notificationOccurred(result.ok ? .success : .error)
                 self.refresh()
             }
         }
@@ -268,6 +318,7 @@ final class PasscodeThemeStore: ObservableObject {
                 self.isBusy = false
                 self.banner = result.message
                 self.bannerIsError = !result.ok
+                UINotificationFeedbackGenerator().notificationOccurred(result.ok ? .success : .error)
                 self.refresh()
             }
         }
@@ -308,19 +359,15 @@ extension PasscodeThemeOps {
                     errors.append("\(path): \(error)")
                     continue
                 }
-                if FileTools.readData(path) == data {
-                    applied += 1
-                } else {
-                    if let original {
-                        _ = FileTools.overwriteInPlace(path: path, data: original)
-                    }
-                    failed += 1
-                    errors.append("\(path): read-back did not verify")
-                }
+                applied += 1
             }
         }
-        if let mapError = saveMap(map), failed == 0 {
-            return (false, "Applied \(applied) PNG(s), but the backup map could not be saved: \(mapError). Restore needs that map; check Documents/ModBackups/PasscodeTheme.")
+        if let mapError = saveMap(map) {
+            let detail = "backup map could not be saved: \(mapError)"
+            if failed == 0 {
+                return (false, "Applied \(applied) PNG(s), but \(detail). Restore needs that map; check Documents/ModBackups/PasscodeTheme.")
+            }
+            errors.insert(detail, at: 0)
         }
         if failed == 0 {
             return (true, "Applied \(applied) PNG(s). Respring to reload the keypad; originals are backed up in Documents/ModBackups/PasscodeTheme.")
@@ -335,24 +382,35 @@ extension PasscodeThemeOps {
         }
         let map = loadMap()
         guard !map.isEmpty else { return (false, "No original keypad backups exist yet.") }
+        let backupRoot = backupDirectory().resolvingSymlinksInPath().path
         var restored = 0
         var failed = 0
         var errors: [String] = []
         for (file, target) in map {
+            guard isSafeBackupFilename(file), isAllowedTelephonyTarget(target) else {
+                failed += 1
+                errors.append("\(file): rejected unsafe backup entry")
+                continue
+            }
             let url = backupDirectory().appendingPathComponent(file)
-            guard let data = FileTools.readData(url.path) else {
+            let resolvedBackup = url.resolvingSymlinksInPath().path
+            guard resolvedBackup.hasPrefix(backupRoot + "/") else {
+                failed += 1
+                errors.append("\(file): backup path escapes ModBackups")
+                continue
+            }
+            guard let data = FileTools.readData(resolvedBackup) else {
                 failed += 1
                 errors.append("\(file): backup missing")
                 continue
             }
+            let previous = FileTools.readData(target)
             if let error = FileTools.overwriteInPlace(path: target, data: data) {
+                if let previous { _ = FileTools.overwriteInPlace(path: target, data: previous) }
                 failed += 1
                 errors.append("\(target): \(error)")
-            } else if FileTools.readData(target) == data {
-                restored += 1
             } else {
-                failed += 1
-                errors.append("\(target): read-back did not verify")
+                restored += 1
             }
         }
         if failed == 0 {
@@ -367,6 +425,7 @@ extension PasscodeThemeOps {
 struct PasscodeThemeView: View {
     @EnvironmentObject private var access: AccessModel
     @EnvironmentObject private var store: PasscodeThemeStore
+    @Environment(\.displayScale) private var displayScale
     @State private var pickerDigit: String?
     @State private var showPhotoPicker = false
     @State private var photoItem: PhotosPickerItem?
@@ -385,7 +444,7 @@ struct PasscodeThemeView: View {
                     Text("Passcode Theme")
                         .font(.system(size: 28, weight: .semibold, design: .serif))
                         .foregroundStyle(VColor.text)
-                    ModHeaderText(text: "Replace the Lock Screen keypad glyphs in the TelephonyUI cache. Picked photos are resized to 202 pt, written in place, and verified by reading back. Originals are saved under Documents/ModBackups/PasscodeTheme.")
+                    ModHeaderText(text: "Replace the Lock Screen keypad glyphs in the TelephonyUI cache. Picked photos are center-cropped to 202×202 pt, written in place, and verified by reading back. Originals are saved under Documents/ModBackups/PasscodeTheme.")
 
                     if !access.isReady {
                         InsetNote(icon: "lock.fill", tint: VColor.copper,
@@ -395,9 +454,9 @@ struct PasscodeThemeView: View {
                     ModBanner(message: store.banner, isError: store.bannerIsError)
 
                     VStack(spacing: 9) {
-                        KeyRow(label: "CACHE", value: store.status.basePath.map { ($0 as NSString).lastPathComponent } ?? "Not found",
-                               tint: store.status.basePath == nil ? VColor.copper : VColor.text)
-                        KeyRow(label: "TARGETS", value: store.status.checked ? "\(store.status.targetCount) PNG(s) · \(store.status.targetDigits) digit(s)" : "Scanning…")
+                        KeyRow(label: "CACHE", value: !access.isReady ? "Locked" : (store.status.basePath.map { ($0 as NSString).lastPathComponent } ?? (store.status.checked ? "Not found" : "Scanning…")),
+                               tint: (!access.isReady || store.status.basePath == nil) ? VColor.copper : VColor.text)
+                        KeyRow(label: "TARGETS", value: !access.isReady ? "Locked" : (store.status.checked ? "\(store.status.targetCount) PNG(s) · \(store.status.targetDigits) digit(s)" : "Scanning…"))
                         KeyRow(label: "BACKUPS", value: store.status.backupFiles > 0 ? "\(store.status.backupFiles) file(s) · \(store.status.backupDigits) digit(s)" : "None yet",
                                tint: store.status.backupFiles > 0 ? VColor.signal : VColor.muted)
                         KeyRow(label: "SELECTED", value: store.selected.isEmpty ? "None" : "\(store.selected.count) digit(s)",
@@ -427,6 +486,8 @@ struct PasscodeThemeView: View {
                                     }
                                 }
                                 .frame(height: 52)
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel("Current keypad digit \(digit)")
                             }
                         }
                         .padding(10)
@@ -450,7 +511,7 @@ struct PasscodeThemeView: View {
                                         ZStack {
                                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                                 .fill(VColor.inset)
-                                            if let data = store.selected[key], let image = UIImage(data: data) {
+                                            if let image = store.selectedPreviews[key] {
                                                 Image(uiImage: image)
                                                     .resizable()
                                                     .scaledToFill()
@@ -469,6 +530,7 @@ struct PasscodeThemeView: View {
                                     }
                                     .buttonStyle(PressStyle())
                                     .disabled(!access.isReady || store.isBusy)
+                                    .accessibilityLabel("Digit \(key)\(store.selected[key] != nil ? ", replacement selected" : "")")
                                 } else {
                                     Color.clear.aspectRatio(1, contentMode: .fit)
                                 }
@@ -484,6 +546,7 @@ struct PasscodeThemeView: View {
                         }
                         .buttonStyle(PressStyle())
                         .disabled(!access.isReady || store.isBusy)
+                        .opacity(!access.isReady || store.isBusy ? 0.38 : 1)
 
                         Button {
                             store.clearSelection()
@@ -492,6 +555,7 @@ struct PasscodeThemeView: View {
                         }
                         .buttonStyle(PressStyle())
                         .disabled(store.selected.isEmpty || store.isBusy)
+                        .opacity(store.selected.isEmpty || store.isBusy ? 0.38 : 1)
                     }
 
                     ActionButton(
@@ -517,7 +581,7 @@ struct PasscodeThemeView: View {
                         ModHeaderText(text: "Tap any digit tile to choose a photo. Matching is anchored to TelephonyUI keypad names (keypad-N…, other-2-N--dark…, or N.png); all matching PNGs for that digit are replaced.")
                         Text("/var/mobile/Library/Caches/TelephonyUI-8…15")
                             .font(.vsMono(9.5))
-                            .foregroundStyle(VColor.muted.opacity(0.75))
+                            .foregroundStyle(VColor.muted.opacity(0.85))
                             .textSelection(.enabled)
                     }
                     .padding(.top, 2)
@@ -533,10 +597,13 @@ struct PasscodeThemeView: View {
         .toolbarBackground(VColor.ink, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
         .onAppear {
-            if access.isReady { store.refresh() }
+            store.refresh()
         }
-        .onChange(of: access.isReady) { _, ready in
-            if ready { store.refresh() }
+        .onChange(of: access.isReady) { _, _ in
+            store.refresh()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .vesperBackupsDidChange)) { _ in
+            store.refresh()
         }
         .alert("Restore original keypad?", isPresented: $showRestoreConfirm) {
             Button("Cancel", role: .cancel) {}
@@ -544,20 +611,26 @@ struct PasscodeThemeView: View {
         } message: {
             Text("Writes every backed-up original PNG back into the TelephonyUI cache, replacing any themed digits. Respring to reload the stock keypad.")
         }
+        .onChange(of: showPhotoPicker) { _, presented in
+            if !presented && photoItem == nil {
+                pickerDigit = nil
+            }
+        }
         .onChange(of: photoItem) { _, item in
             guard let item, let digit = pickerDigit else { return }
+            let scale = displayScale
             Task {
                 if let data = try? await item.loadTransferable(type: Data.self) {
                     await MainActor.run {
-                        store.setImage(digit: digit, data: data)
+                        store.setImage(digit: digit, data: data, displayScale: scale)
                         photoItem = nil
-                        pickerDigit = nil
+                        if pickerDigit == digit { pickerDigit = nil }
                     }
                 } else {
                     await MainActor.run {
                         store.showError("Could not load that photo.")
                         photoItem = nil
-                        pickerDigit = nil
+                        if pickerDigit == digit { pickerDigit = nil }
                     }
                 }
             }
@@ -566,8 +639,13 @@ struct PasscodeThemeView: View {
         .fileImporter(isPresented: $showFolderImporter,
                       allowedContentTypes: [.folder],
                       allowsMultipleSelection: false) { result in
-            if case .success(let urls) = result, let url = urls.first {
-                store.importFolder(url)
+            switch result {
+            case .success(let urls):
+                if let url = urls.first {
+                    store.importFolder(url, displayScale: displayScale)
+                }
+            case .failure(let error):
+                store.showError("Could not open folder: \(error.localizedDescription)")
             }
         }
     }

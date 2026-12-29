@@ -165,7 +165,7 @@ struct ModsSheet: View {
                             } label: {
                                 ModRow(icon: "internaldrive",
                                        title: "Cache Cleaner",
-                                       detail: "Clear third-party app Library/Caches folders and delete .ips/.crash logs after backing nothing up — deletion is confirmed first.",
+                                       detail: "Clear third-party app Library/Caches folders and delete .ips/.crash logs without taking backups — deletion is confirmed first.",
                                        badge: cacheBadgeText, badgeTint: cacheBadgeTint,
                                        locked: !access.isReady)
                             }
@@ -221,36 +221,25 @@ struct ModsSheet: View {
         }
         .preferredColorScheme(.dark)
         .onAppear {
+            // Refresh lightweight hub badge stores only; heavy filesystem/image
+            // tools scan lazily when opened to avoid an 11-store launch storm.
             misdb.refresh()
             prefs.refresh()
             launchd.refresh()
-            if access.isReady { appLimit.refresh() }
-            if access.isReady { passcodeTheme.refresh() }
-            if access.isReady { cardOverwrite.refresh() }
-            systemTweaks.refresh()
-            if access.isReady { daemonManager.refresh() }
-            cacheCleaner.refresh()
-            varClean.refresh()
             backupBrowser.refresh()
         }
-        .onChange(of: access.isReady) { _, _ in
+        .onChange(of: access.isReady) { _, ready in
+            if ready { MisDBLocations.invalidateDiscoveryCache() }
             misdb.refresh()
             prefs.refresh()
             launchd.refresh()
-            if access.isReady { appLimit.refresh() }
-            if access.isReady { passcodeTheme.refresh() }
-            if access.isReady { cardOverwrite.refresh() }
-            systemTweaks.refresh()
-            if access.isReady { daemonManager.refresh() }
-            cacheCleaner.refresh()
-            varClean.refresh()
             backupBrowser.refresh()
         }
     }
 
     private var cacheBadgeText: String? {
         if !access.isReady { return "Locked" }
-        if !cacheCleaner.scanned { return "…" }
+        if !cacheCleaner.scanned { return nil }
         let total = cacheCleaner.totalBytes
         if total <= 0 { return "Empty" }
         return CacheCleanerStore.sizeText(total)
@@ -261,8 +250,9 @@ struct ModsSheet: View {
         return cacheCleaner.totalBytes > 0 ? VColor.copper : VColor.muted
     }
 
-    private var daemonBadgeText: String {
+    private var daemonBadgeText: String? {
         if !access.isReady { return "Locked" }
+        if !daemonManager.loaded { return nil }
         let count = daemonManager.disabledGroupCount
         return count > 0 ? "\(count) off" : "Default"
     }
@@ -272,8 +262,9 @@ struct ModsSheet: View {
         return daemonManager.disabledGroupCount > 0 ? VColor.copper : VColor.muted
     }
 
-    private var passcodeBadgeText: String {
+    private var passcodeBadgeText: String? {
         if !access.isReady { return "Locked" }
+        if !passcodeTheme.status.checked && passcodeTheme.selected.isEmpty { return nil }
         if passcodeTheme.selected.isEmpty && passcodeTheme.status.backupFiles == 0 { return "Stock" }
         return passcodeTheme.selected.isEmpty ? "\(passcodeTheme.status.backupFiles) backed up" : "\(passcodeTheme.selected.count) picked"
     }
@@ -283,9 +274,9 @@ struct ModsSheet: View {
         return passcodeTheme.selected.isEmpty ? (passcodeTheme.status.backupFiles > 0 ? VColor.signal : VColor.muted) : VColor.copper
     }
 
-    private var cardBadgeText: String {
+    private var cardBadgeText: String? {
         if !access.isReady { return "Locked" }
-        if !cardOverwrite.status.scanned { return "…" }
+        if !cardOverwrite.status.scanned { return nil }
         let total = cardOverwrite.status.protectedCount
         return total > 0 ? "\(total) edited" : "\(cardOverwrite.status.cards.count) cards"
     }
@@ -295,7 +286,7 @@ struct ModsSheet: View {
         return cardOverwrite.status.protectedCount > 0 ? VColor.copper : VColor.muted
     }
 
-    private var systemBadgeText: String {
+    private var systemBadgeText: String? {
         if !access.isReady { return "Locked" }
         let s = systemTweaks.status
         var count = 0
@@ -304,17 +295,17 @@ struct ModsSheet: View {
         if s.callSilenced { count += 1 }
         if s.lockSeconds > 0 { count += 1 }
         if s.hiddenIcons { count += 1 }
-        return count > 0 ? "\(count) on" : "Default"
+        return count > 0 ? "\(count) on" : nil
     }
 
     private var systemBadgeTint: Color {
         if !access.isReady { return VColor.muted }
-        return systemBadgeText == "Default" ? VColor.muted : VColor.copper
+        return systemBadgeText == nil ? VColor.muted : VColor.copper
     }
 
-    private var varCleanBadgeText: String {
+    private var varCleanBadgeText: String? {
         if !access.isReady { return "Locked" }
-        if !varClean.scanned { return "…" }
+        if !varClean.scanned { return nil }
         let total = varClean.totalMatches
         return total > 0 ? "\(total) found" : "Clean"
     }
@@ -360,9 +351,9 @@ struct ModsSheet: View {
         return misdb.statuses.contains(where: { $0.exists }) ? VColor.copper : VColor.muted
     }
 
-    private var appLimitBadgeText: String {
+    private var appLimitBadgeText: String? {
         if !access.isReady { return "Locked" }
-        if !appLimit.scanned { return "…" }
+        if !appLimit.scanned { return nil }
         return appLimit.markedCount > 0 ? "\(appLimit.markedCount) marked" : "Clean"
     }
 
@@ -375,7 +366,7 @@ struct ModsSheet: View {
         if !access.isReady { return "Locked" }
         if launchd.status.otaDisabled && launchd.status.screenTimeDisabled { return "Both off" }
         if launchd.status.otaDisabled { return "OTA off" }
-        if launchd.status.screenTimeDisabled { return "SC off" }
+        if launchd.status.screenTimeDisabled { return "ST off" }
         return "Default"
     }
 
@@ -601,6 +592,15 @@ struct PrefsFileView: View {
         .onAppear {
             prefs.refresh(fileID: fileID)
         }
+        .onChange(of: access.isReady) { _, _ in
+            prefs.refresh(fileID: fileID)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .vesperGlobalPrefsDidChange)) { _ in
+            if fileID == PrefFiles.global.id { prefs.refresh(fileID: fileID) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .vesperBackupsDidChange)) { _ in
+            prefs.refresh(fileID: fileID)
+        }
         .alert("Apply risky MobileGestalt changes?", isPresented: $showApplyConfirm) {
             Button("Cancel", role: .cancel) {}
             Button("Apply", role: .destructive) {
@@ -668,6 +668,7 @@ struct MisDBView: View {
     @State private var pendingRestore: MisDBBackup?
     @State private var relatedStores: [RelatedRevokeStore] = []
     @State private var legacyProfileCount = 0
+    @State private var relatedRefreshToken = 0
 
     private var visibleStatuses: [MisDBStatus] {
         let found = misdb.existingStatuses
@@ -799,12 +800,25 @@ struct MisDBView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(VColor.ink, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
-        .onAppear { misdb.refresh() }
-        .onChange(of: access.isReady) { _, _ in misdb.refresh() }
-        .task(id: "\(access.isReady)|\(misdb.banner ?? "")") {
+        .onAppear {
+            misdb.refresh()
+            relatedRefreshToken += 1
+        }
+        .onChange(of: access.isReady) { _, _ in
+            misdb.refresh()
+            relatedRefreshToken += 1
+        }
+        .onChange(of: misdb.isBusy) { wasBusy, nowBusy in
+            if wasBusy && !nowBusy { relatedRefreshToken += 1 }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .vesperBackupsDidChange)) { _ in
+            misdb.refresh()
+        }
+        .task(id: relatedRefreshToken) {
             let loaded = await Task.detached(priority: .utility) {
                 (MisDBRelatedStores.inspect(), MisDBRelatedStores.legacyProfileCount())
             }.value
+            guard !Task.isCancelled else { return }
             relatedStores = loaded.0
             legacyProfileCount = loaded.1
         }
@@ -1006,7 +1020,7 @@ struct LaunchdView: View {
                     .panel(padding: 14)
 
                     ActionButton(
-                        title: launchd.status.otaDisabled ? "Re-enable OTA updates" : "Disable OTA updates",
+                        title: launchd.isBusy ? "Working…" : (launchd.status.otaDisabled ? "Re-enable OTA updates" : "Disable OTA updates"),
                         icon: launchd.status.otaDisabled ? "arrow.clockwise" : "arrow.down.circle.fill",
                         tint: launchd.status.otaDisabled ? VColor.signal : VColor.copper,
                         enabled: canEdit
@@ -1015,7 +1029,7 @@ struct LaunchdView: View {
                     }
 
                     ActionButton(
-                        title: launchd.status.screenTimeDisabled ? "Re-enable Screen Time" : "Disable Screen Time",
+                        title: launchd.isBusy ? "Working…" : (launchd.status.screenTimeDisabled ? "Re-enable Screen Time" : "Disable Screen Time"),
                         icon: launchd.status.screenTimeDisabled ? "arrow.clockwise" : "hourglass.badge.minus",
                         tint: launchd.status.screenTimeDisabled ? VColor.signal : VColor.copper,
                         enabled: canEdit
@@ -1039,10 +1053,10 @@ struct LaunchdView: View {
 
                     VStack(alignment: .leading, spacing: 7) {
                         ModHeaderText(text: "OTA disables com.apple.mobile.softwareupdated, com.apple.OTATaskingAgent, com.apple.softwareupdateservicesd and com.apple.mobile.NRDUpdated.")
-                        ModHeaderText(text: "Screen Time disables com.apple.ScreenTimeAgent and com.apple.UsageTrackingAgent, and moves ScreenTimeAgent.plist aside to .bak. Re-enabling restores the plist and removes the labels.")
+                        ModHeaderText(text: "Screen Time disables com.apple.ScreenTimeAgent and com.apple.UsageTrackingAgent, and backs up ScreenTimeAgent.plist under Documents/ModBackups/ScreenTime before removing it. Re-enabling restores the plist and removes the labels.")
                         Text(LaunchdOps.disabledPath)
                             .font(.vsMono(9.5))
-                            .foregroundStyle(VColor.muted.opacity(0.75))
+                            .foregroundStyle(VColor.muted.opacity(0.85))
                             .textSelection(.enabled)
                         Text("Original plist saved to Documents/ModBackups/Launchd.")
                             .font(.system(size: 12))
@@ -1062,13 +1076,16 @@ struct LaunchdView: View {
         .toolbarBackground(.visible, for: .navigationBar)
         .onAppear { launchd.refresh() }
         .onChange(of: access.isReady) { _, _ in launchd.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: .vesperBackupsDidChange)) { _ in
+            launchd.refresh()
+        }
         .alert("Disable Screen Time?", isPresented: $showScreenTimeConfirm) {
             Button("Cancel", role: .cancel) {}
             Button("Disable", role: .destructive) {
                 launchd.setScreenTime(true)
             }
         } message: {
-            Text("Vesper disables the ScreenTimeAgent and UsageTrackingAgent launchd labels and removes com.apple.ScreenTimeAgent.plist after saving it as .bak. Reboot to apply.")
+            Text("Vesper disables the ScreenTimeAgent and UsageTrackingAgent launchd labels and backs up com.apple.ScreenTimeAgent.plist to Documents/ModBackups/ScreenTime before removing it. Reboot to apply.")
         }
         .alert("Restore original disabled.plist?", isPresented: $showRestoreConfirm) {
             Button("Cancel", role: .cancel) {}
@@ -1104,35 +1121,43 @@ struct AppLimitView: View {
                     ModBanner(message: appLimit.banner, isError: appLimit.bannerIsError)
 
                     VStack(spacing: 9) {
-                        KeyRow(label: "SIDELOADED", value: appLimit.scanned ? "\(appLimit.apps.count) app(s) with a profile" : "Scanning…")
-                        KeyRow(label: "MARKED", value: "\(appLimit.markedCount) app(s) count against the limit",
-                               tint: appLimit.markedCount > 0 ? VColor.copper : VColor.signal)
+                        KeyRow(label: "SIDELOADED", value: !access.isReady ? "Locked" : (appLimit.isScanning ? "Scanning…" : (appLimit.scanned ? "\(appLimit.apps.count) app(s) with a profile" : "Scanning…")))
+                        KeyRow(label: "MARKED", value: !access.isReady ? "Locked" : "\(appLimit.markedCount) app(s) count against the limit",
+                               tint: !access.isReady ? VColor.muted : (appLimit.markedCount > 0 ? VColor.copper : VColor.signal))
                     }
                     .panel(padding: 14)
 
                     if !appLimit.apps.isEmpty {
                         VStack(spacing: 0) {
                             ForEach(Array(appLimit.apps.enumerated()), id: \.element.id) { index, app in
-                                HStack(alignment: .center, spacing: 10) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(app.name)
-                                            .font(.system(size: 14, weight: .semibold, design: .rounded))
-                                            .foregroundStyle(VColor.text)
-                                        Text(app.bundleID)
-                                            .font(.vsMono(10.5))
-                                            .foregroundStyle(VColor.muted)
-                                            .lineLimit(1)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(alignment: .center, spacing: 10) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(app.name)
+                                                .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                                .foregroundStyle(VColor.text)
+                                            Text(app.bundleID)
+                                                .font(.vsMono(10.5))
+                                                .foregroundStyle(VColor.muted)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: 0)
+                                        Text(app.error != nil ? "Error"
+                                             : (app.hasValidationXattr ? "Marked" : "Clean"))
+                                            .font(.vsMono(9.5, weight: .semibold))
+                                            .foregroundStyle(app.error != nil ? VColor.danger
+                                                             : (app.hasValidationXattr ? VColor.copper : VColor.signal))
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 4)
+                                            .background(Capsule().fill((app.error != nil ? VColor.danger
+                                                                        : (app.hasValidationXattr ? VColor.copper : VColor.signal)).opacity(0.13)))
                                     }
-                                    Spacer(minLength: 0)
-                                    Text(app.error != nil ? "Error"
-                                         : (app.hasValidationXattr ? "Marked" : "Clean"))
-                                        .font(.vsMono(9.5, weight: .semibold))
-                                        .foregroundStyle(app.error != nil ? VColor.danger
-                                                         : (app.hasValidationXattr ? VColor.copper : VColor.signal))
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 4)
-                                        .background(Capsule().fill((app.error != nil ? VColor.danger
-                                                                    : (app.hasValidationXattr ? VColor.copper : VColor.signal)).opacity(0.13)))
+                                    if let err = app.error {
+                                        Text(err)
+                                            .font(.vsMono(9.5))
+                                            .foregroundStyle(VColor.danger)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
                                 }
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 11)
@@ -1160,12 +1185,12 @@ struct AppLimitView: View {
                     Button {
                         appLimit.refresh()
                     } label: {
-                        SecondaryLabel(icon: "arrow.clockwise", title: "Rescan apps")
+                        SecondaryLabel(icon: "arrow.clockwise", title: appLimit.isScanning ? "Scanning…" : "Rescan apps")
                     }
                     .buttonStyle(PressStyle())
                     .frame(maxWidth: .infinity)
-                    .disabled(!access.isReady || appLimit.isBusy)
-                    .opacity(!access.isReady || appLimit.isBusy ? 0.38 : 1)
+                    .disabled(!access.isReady || appLimit.isBusy || appLimit.isScanning)
+                    .opacity(!access.isReady || appLimit.isBusy || appLimit.isScanning ? 0.38 : 1)
 
                     ModHeaderText(text: "Reinstalling or refreshing an app can add the marker back, so rescan and run this again after a refresh. No app files are modified.")
                         .padding(.top, 2)

@@ -157,6 +157,39 @@ enum VarCleanOps {
         return (groups, nil)
     }
 
+    /// Recursively collect all descendants in post-order (children before
+    /// parents) without following symlinks, repairing permissions on any
+    /// unreadable nested directory along the way.
+    private static func collectPostOrder(under path: String) -> (paths: [String], error: String?) {
+        var out: [String] = []
+        var firstError: String?
+        let probe = probeExists(path)
+        guard probe.exists else { return ([], nil) }
+        if probe.isSymlink || !probe.isDir {
+            return ([path], nil)
+        }
+        let children: [String]
+        do {
+            children = try FileManager.default.contentsOfDirectory(atPath: path)
+        } catch {
+            _ = FileTools.makeReadable([path])
+            do {
+                children = try FileManager.default.contentsOfDirectory(atPath: path)
+            } catch let second {
+                firstError = "\(path): \(second.localizedDescription)"
+                return ([path], firstError)
+            }
+        }
+        for child in children {
+            let full = (path as NSString).appendingPathComponent(child)
+            let nested = collectPostOrder(under: full)
+            out.append(contentsOf: nested.paths)
+            if firstError == nil, let err = nested.error { firstError = err }
+        }
+        out.append(path)
+        return (out, firstError)
+    }
+
     /// Delete one path, recursing into directories from the deepest child up
     /// and routing each unlink through FileTools so root-owned/immutable
     /// leftovers get the same APFS ownership fallback as every other mod.
@@ -166,28 +199,12 @@ enum VarCleanOps {
         if probe.isSymlink || !probe.isDir {
             return FileTools.removeItem(atPath: path)
         }
-        var children: [String] = []
-        if let enumerator = FileManager.default.enumerator(atPath: path) {
-            for case let child as String in enumerator {
-                children.append((path as NSString).appendingPathComponent(child))
+        let plan = collectPostOrder(under: path)
+        var firstError = plan.error
+        for target in plan.paths {
+            if let err = FileTools.removeItem(atPath: target), firstError == nil {
+                firstError = "\(target): \(err)"
             }
-        } else {
-            _ = FileTools.makeReadable([path])
-            if let retry = FileManager.default.enumerator(atPath: path) {
-                for case let child as String in retry {
-                    children.append((path as NSString).appendingPathComponent(child))
-                }
-            }
-        }
-        children.sort { $0.count > $1.count }
-        var firstError: String?
-        for child in children {
-            if let err = FileTools.removeItem(atPath: child), firstError == nil {
-                firstError = "\(child): \(err)"
-            }
-        }
-        if let err = FileTools.removeItem(atPath: path), firstError == nil {
-            firstError = "\(path): \(err)"
         }
         return firstError
     }
@@ -205,6 +222,7 @@ final class VarCleanStore: ObservableObject {
     @Published private(set) var groups: [VarCleanOps.Group] = []
     @Published var selected: Set<String> = []
     @Published private(set) var scanned = false
+    @Published private(set) var isScanning = false
     @Published private(set) var isBusy = false
     @Published private(set) var banner: String?
     @Published private(set) var bannerIsError = false
@@ -225,19 +243,20 @@ final class VarCleanStore: ObservableObject {
         guard !isBusy else { return }
         scanGeneration += 1
         let generation = scanGeneration
-        let canScan = vesper_has_sandbox_access()
-        if !canScan {
-            groups = []
-            selected.removeAll()
-            scanned = false
-            scanError = "Prepare access first; the scan did not run."
-            return
-        }
+        isScanning = true
         DispatchQueue.global(qos: .userInitiated).async {
             let result = VarCleanOps.scan()
             let groups = result.groups
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.scanGeneration == generation else { return }
+                guard let self, !self.isBusy, self.scanGeneration == generation else { return }
+                self.isScanning = false
+                if result.error != nil && groups.isEmpty {
+                    self.groups = []
+                    self.selected.removeAll()
+                    self.scanned = false
+                    self.scanError = result.error
+                    return
+                }
                 self.groups = groups
                 self.scanError = result.error
                 let live = Set(groups.flatMap { $0.items.map(\.path) })
@@ -319,12 +338,12 @@ struct VarCleanView: View {
                     }
 
                     ModBanner(message: store.banner, isError: store.bannerIsError)
-                    if let scanError = store.scanError {
+                    if access.isReady, let scanError = store.scanError {
                         ModBanner(message: scanError, isError: true)
                     }
 
                     VStack(spacing: 9) {
-                        KeyRow(label: "MATCHES", value: !access.isReady ? "Locked" : (store.scanned ? "\(store.groups.reduce(0) { $0 + $1.items.count }) path(s)" : "Scanning…"))
+                        KeyRow(label: "MATCHES", value: !access.isReady ? "Locked" : (store.isScanning ? "Scanning…" : (store.scanned ? "\(store.groups.reduce(0) { $0 + $1.items.count }) path(s)" : "Scanning…")))
                         KeyRow(label: "SELECTED", value: "\(store.selectedCount)",
                                tint: store.selectedCount > 0 ? VColor.danger : VColor.muted)
                     }
@@ -366,6 +385,7 @@ struct VarCleanView: View {
                                     }
                                     .buttonStyle(.plain)
                                     .disabled(!access.isReady || store.isBusy)
+                                    .accessibilityAddTraits(store.selected.contains(item.path) ? .isSelected : [])
                                     if index < group.items.count - 1 {
                                         Rectangle().fill(VColor.stroke).frame(height: 1)
                                     }
@@ -380,18 +400,20 @@ struct VarCleanView: View {
                         Button {
                             store.refresh()
                         } label: {
-                            SecondaryLabel(icon: "arrow.clockwise", title: "Rescan")
+                            SecondaryLabel(icon: "arrow.clockwise", title: store.isScanning ? "Scanning…" : "Rescan")
                         }
                         .buttonStyle(PressStyle())
-                        .disabled(!access.isReady || store.isBusy)
+                        .disabled(!access.isReady || store.isBusy || store.isScanning)
+                        .opacity(!access.isReady || store.isBusy || store.isScanning ? 0.38 : 1)
 
                         Button {
                             store.selectAll()
                         } label: {
-                            SecondaryLabel(icon: "checklist", title: store.allSelected ? "Clear all" : "Select all")
+                            SecondaryLabel(icon: "checklist", title: store.allSelected ? "Deselect all" : "Select all")
                         }
                         .buttonStyle(PressStyle())
                         .disabled(!access.isReady || store.isBusy || store.groups.isEmpty)
+                        .opacity(!access.isReady || store.isBusy || store.groups.isEmpty ? 0.38 : 1)
                     }
 
                     ActionButton(
@@ -403,10 +425,9 @@ struct VarCleanView: View {
                         showDeleteConfirm = true
                     }
 
-                    Text("Rules: \(Bundle.main.path(forResource: VarCleanOps.rulesResource, ofType: "json") ?? "embedded")")
+                    Text("Rules: VarCleanRules.json (bundled)")
                         .font(.vsMono(9))
-                        .foregroundStyle(VColor.muted.opacity(0.7))
-                        .lineLimit(2)
+                        .foregroundStyle(VColor.muted.opacity(0.85))
                 }
                 .padding(.horizontal, VMetric.gutter)
                 .padding(.top, 8)
@@ -421,7 +442,7 @@ struct VarCleanView: View {
         .onAppear {
             store.refresh()
         }
-        .onChange(of: access.isReady) { _, ready in
+        .onChange(of: access.isReady) { _, _ in
             store.refresh()
         }
         .alert("Delete selected paths?", isPresented: $showDeleteConfirm) {

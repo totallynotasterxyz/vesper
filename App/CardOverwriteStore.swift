@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SwiftUI
 import UIKit
@@ -103,6 +104,21 @@ enum CardOverwriteOps {
         parent.hasSuffix("/") ? parent + child : parent + "/" + child
     }
 
+    static func isSafeBackupFilename(_ file: String) -> Bool {
+        guard !file.isEmpty, file != ".", file != "..",
+              !file.contains("/"), !file.contains("\\"),
+              file.hasSuffix(".orig") else { return false }
+        return true
+    }
+
+    static func resolveBackupFile(_ file: String) -> String? {
+        guard isSafeBackupFilename(file) else { return nil }
+        let root = backupDirectory().resolvingSymlinksInPath().path
+        let candidate = backupDirectory().appendingPathComponent(file).resolvingSymlinksInPath().path
+        guard candidate.hasPrefix(root + "/") else { return nil }
+        return candidate
+    }
+
     static func collectBundles(in root: String) -> [WalletCard] {
         let entries = listdir(root)
         guard !entries.isEmpty else { return [] }
@@ -110,31 +126,39 @@ enum CardOverwriteOps {
         var seen = Set<String>()
         for entry in entries where entry != "." && entry != ".." {
             let dir = join(root, entry)
-            if let bg = backgroundFile(in: dir) {
+            let bgs = backgroundFiles(in: dir)
+            if let primary = bgs.first {
                 if seen.insert(dir).inserted {
                     cards.append(WalletCard(id: dir, dirPath: dir, bundleName: entry,
-                                            backgroundName: bg, imagePath: join(dir, bg)))
+                                            backgroundName: primary,
+                                            imagePath: join(dir, primary),
+                                            allImagePaths: bgs.map { join(dir, $0) }))
                 }
                 continue
             }
             for nested in listdir(dir) where nested != "." && nested != ".." {
                 let nestedDir = join(dir, nested)
-                if let bg = backgroundFile(in: nestedDir), seen.insert(nestedDir).inserted {
+                let nestedBgs = backgroundFiles(in: nestedDir)
+                if let primary = nestedBgs.first, seen.insert(nestedDir).inserted {
                     cards.append(WalletCard(id: nestedDir, dirPath: nestedDir,
                                             bundleName: "\(entry)/\(nested)",
-                                            backgroundName: bg,
-                                            imagePath: join(nestedDir, bg)))
+                                            backgroundName: primary,
+                                            imagePath: join(nestedDir, primary),
+                                            allImagePaths: nestedBgs.map { join(nestedDir, $0) }))
                 }
             }
         }
         return cards
     }
 
-    static func backgroundFile(in dir: String) -> String? {
+    static func backgroundFiles(in dir: String) -> [String] {
         let files = Set(listdir(dir))
-        guard !files.isEmpty else { return nil }
-        for name in cardFiles where files.contains(name) { return name }
-        return nil
+        guard !files.isEmpty else { return [] }
+        return cardFiles.filter { files.contains($0) }
+    }
+
+    static func backgroundFile(in dir: String) -> String? {
+        backgroundFiles(in: dir).first
     }
 
     static func scan() -> [WalletCard] {
@@ -187,9 +211,24 @@ enum CardOverwriteOps {
         return suffix
     }
 
-    static func encodeCardImage(_ data: Data) -> Data? {
-        guard let image = UIImage(data: data) else { return nil }
-        return image.pngData()
+    /// Normalize EXIF orientation and cap pixel dimensions to Wallet card scale
+    /// before PNG encoding so portrait photos stay upright and file sizes remain bounded.
+    static func encodeCardImage(_ data: Data, maxDimension: CGFloat = 1536) -> Data? {
+        guard let image = UIImage(data: data), image.size.width > 0, image.size.height > 0 else { return nil }
+        let pixelWidth = image.size.width * image.scale
+        let pixelHeight = image.size.height * image.scale
+        let longest = max(pixelWidth, pixelHeight)
+        let ratio = longest > maxDimension ? (maxDimension / longest) : 1.0
+        let targetSize = CGSize(width: max(1, (pixelWidth * ratio).rounded()),
+                                height: max(1, (pixelHeight * ratio).rounded()))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+        let normalized = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+        return normalized.pngData()
     }
 }
 
@@ -199,11 +238,11 @@ struct WalletCard: Identifiable, Hashable, Sendable {
     let bundleName: String
     let backgroundName: String
     let imagePath: String
-}
+    var allImagePaths: [String] = []
 
-struct CardPreview: Equatable, Sendable {
-    var imageData: Data?
-    var suffix: String?
+    var targetImagePaths: [String] {
+        allImagePaths.isEmpty ? [imagePath] : allImagePaths
+    }
 }
 
 struct CardOverwriteStatus: Equatable {
@@ -213,7 +252,7 @@ struct CardOverwriteStatus: Equatable {
     var backupPassJSON = 0
     var imageBackups: Set<String> = []
     var passJSONBackups: Set<String> = []
-    var previews: [String: CardPreview] = [:]
+    var suffixes: [String: String] = [:]
 
     var protectedCount: Int { backupImages + backupPassJSON }
 }
@@ -221,6 +260,7 @@ struct CardOverwriteStatus: Equatable {
 @MainActor
 final class CardOverwriteStore: ObservableObject {
     @Published private(set) var status = CardOverwriteStatus()
+    @Published private(set) var previewImages: [String: UIImage] = [:]
     @Published private(set) var isBusy = false
     @Published private(set) var banner: String?
     @Published private(set) var bannerIsError = false
@@ -229,8 +269,8 @@ final class CardOverwriteStore: ObservableObject {
     func refresh() {
         scanGeneration += 1
         let generation = scanGeneration
-        let ready = accessReady
         DispatchQueue.global(qos: .userInitiated).async {
+            let ready = vesper_has_sandbox_access()
             var st = CardOverwriteStatus()
             st.scanned = true
             let imgMap = CardOverwriteOps.loadMap("images.plist")
@@ -239,39 +279,62 @@ final class CardOverwriteStore: ObservableObject {
             st.backupPassJSON = jsonMap.count
             st.imageBackups = Set(imgMap.keys)
             st.passJSONBackups = Set(jsonMap.keys)
+            var decoded: [String: UIImage] = [:]
             if ready {
                 let cards = CardOverwriteOps.scan()
                 st.cards = cards
-                var previews: [String: CardPreview] = [:]
+                var suffixes: [String: String] = [:]
                 for card in cards {
-                    previews[card.id] = CardPreview(
-                        imageData: FileTools.readData(card.imagePath),
-                        suffix: CardOverwriteOps.readSuffix(for: card)
-                    )
+                    if let data = FileTools.readData(card.imagePath),
+                       let image = UIImage(data: data) {
+                        decoded[card.id] = image
+                    }
+                    if let suffix = CardOverwriteOps.readSuffix(for: card) {
+                        suffixes[card.id] = suffix
+                    }
                 }
-                st.previews = previews
+                st.suffixes = suffixes
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.scanGeneration == generation else { return }
                 self.status = st
+                self.previewImages = decoded
             }
         }
     }
 
-    private var accessReady: Bool {
-        vesper_has_sandbox_access()
-    }
-
     func replaceImage(card: WalletCard, sourceData: Data) {
         guard !isBusy else { return }
-        guard let png = CardOverwriteOps.encodeCardImage(sourceData) else {
-            banner = "That file is not a readable image."
-            bannerIsError = true
-            return
-        }
         isBusy = true
         banner = nil
         DispatchQueue.global(qos: .userInitiated).async {
+            guard let png = CardOverwriteOps.encodeCardImage(sourceData) else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.finish(CardOperationResult(ok: false, message: "That file is not a readable image."))
+                }
+                return
+            }
+            let result = CardOverwriteOps.performReplaceImage(card: card, png: png)
+            DispatchQueue.main.async { [weak self] in
+                self?.finish(result)
+            }
+        }
+    }
+
+    func replaceImage(card: WalletCard, fromFileURL url: URL) {
+        guard !isBusy else { return }
+        isBusy = true
+        banner = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            let scoped = url.startAccessingSecurityScopedResource()
+            let sourceData = try? Data(contentsOf: url)
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            guard let sourceData, let png = CardOverwriteOps.encodeCardImage(sourceData) else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.finish(CardOperationResult(ok: false, message: "Could not read or decode that image file."))
+                }
+                return
+            }
             let result = CardOverwriteOps.performReplaceImage(card: card, png: png)
             DispatchQueue.main.async { [weak self] in
                 self?.finish(result)
@@ -324,6 +387,7 @@ final class CardOverwriteStore: ObservableObject {
         isBusy = false
         banner = result.message
         bannerIsError = !result.ok
+        UINotificationFeedbackGenerator().notificationOccurred(result.ok ? .success : .error)
         refresh()
     }
 }
@@ -338,23 +402,34 @@ extension CardOverwriteOps {
         guard vesper_has_sandbox_access() else {
             return CardOperationResult(ok: false, message: "Prepare access first — Wallet cards are hidden from the sandbox.")
         }
-        guard FileManager.default.fileExists(atPath: card.imagePath) else {
+        let targets = card.targetImagePaths.filter { FileManager.default.fileExists(atPath: $0) }
+        guard !targets.isEmpty else {
             return CardOperationResult(ok: false, message: "Card image disappeared: \(card.imagePath)")
         }
-        guard backupIfNeeded(target: card.imagePath, mapName: "images.plist") else {
-            return CardOperationResult(ok: false, message: "Could not back up the card image; nothing was changed.")
+        var written: [(path: String, original: Data)] = []
+        func rollbackAll() {
+            for item in written.reversed() {
+                _ = FileTools.overwriteInPlace(path: item.path, data: item.original)
+            }
         }
-        let original = FileTools.readData(card.imagePath)
-        if let error = FileTools.overwriteInPlace(path: card.imagePath, data: png) {
-            if let original { _ = FileTools.overwriteInPlace(path: card.imagePath, data: original) }
-            return CardOperationResult(ok: false, message: "Write failed: \(error)")
+        for targetPath in targets {
+            guard backupIfNeeded(target: targetPath, mapName: "images.plist") else {
+                rollbackAll()
+                return CardOperationResult(ok: false, message: "Could not back up \((targetPath as NSString).lastPathComponent); nothing was changed.")
+            }
+            guard let original = FileTools.readData(targetPath) else {
+                rollbackAll()
+                return CardOperationResult(ok: false, message: "Could not read \((targetPath as NSString).lastPathComponent) before replacing.")
+            }
+            if let error = FileTools.overwriteInPlace(path: targetPath, data: png) {
+                _ = FileTools.overwriteInPlace(path: targetPath, data: original)
+                rollbackAll()
+                return CardOperationResult(ok: false, message: "Write failed on \((targetPath as NSString).lastPathComponent): \(error)")
+            }
+            written.append((path: targetPath, original: original))
         }
-        guard FileTools.readData(card.imagePath) == png else {
-            if let original { _ = FileTools.overwriteInPlace(path: card.imagePath, data: original) }
-            return CardOperationResult(ok: false, message: "Read-back did not verify; original restored.")
-        }
-        let cacheNote = clearCache(for: card).map { " Cache cleanup failed: \($0)." } ?? ""
-        return CardOperationResult(ok: true, message: "Card image replaced. Close Wallet or reboot if the old artwork is cached.\(cacheNote)")
+        let cacheNote = clearCache(for: card).map { " Cache cleanup warning: \($0)." } ?? ""
+        return CardOperationResult(ok: true, message: "Replaced \(written.count) card artwork file(s). Close Wallet or reboot if the old artwork is cached.\(cacheNote)")
     }
 
     static func performRestoreImage(card: WalletCard) -> CardOperationResult {
@@ -362,21 +437,34 @@ extension CardOverwriteOps {
             return CardOperationResult(ok: false, message: "Prepare access first — Wallet cards are hidden from the sandbox.")
         }
         let map = loadMap("images.plist")
-        guard let file = map[card.imagePath] else {
+        let targets = card.targetImagePaths.filter { map[$0] != nil }
+        guard !targets.isEmpty else {
             return CardOperationResult(ok: false, message: "No original backup exists for this card image.")
         }
-        let url = backupDirectory().appendingPathComponent(file)
-        guard let data = FileTools.readData(url.path) else {
-            return CardOperationResult(ok: false, message: "The original backup file is missing.")
+        var restored = 0
+        var failures: [String] = []
+        for targetPath in targets {
+            guard let file = map[targetPath], let backupPath = resolveBackupFile(file) else {
+                failures.append("\((targetPath as NSString).lastPathComponent): unsafe backup entry")
+                continue
+            }
+            guard let data = FileTools.readData(backupPath) else {
+                failures.append("\((targetPath as NSString).lastPathComponent): backup file missing")
+                continue
+            }
+            let previous = FileTools.readData(targetPath)
+            if let error = FileTools.overwriteInPlace(path: targetPath, data: data) {
+                if let previous { _ = FileTools.overwriteInPlace(path: targetPath, data: previous) }
+                failures.append("\((targetPath as NSString).lastPathComponent): \(error)")
+            } else {
+                restored += 1
+            }
         }
-        if let error = FileTools.overwriteInPlace(path: card.imagePath, data: data) {
-            return CardOperationResult(ok: false, message: "Restore failed: \(error)")
+        let cacheNote = clearCache(for: card).map { " Cache cleanup warning: \($0)." } ?? ""
+        if failures.isEmpty {
+            return CardOperationResult(ok: true, message: "Restored \(restored) original card image(s).\(cacheNote)")
         }
-        guard FileTools.readData(card.imagePath) == data else {
-            return CardOperationResult(ok: false, message: "Restore read-back did not verify.")
-        }
-        clearCache(for: card)
-        return CardOperationResult(ok: true, message: "Original card image restored.")
+        return CardOperationResult(ok: false, message: "Restored \(restored), failed \(failures.count): \(failures.prefix(2).joined(separator: "; "))\(cacheNote)")
     }
 
     static func performUpdateSuffix(card: WalletCard, suffix: String) -> CardOperationResult {
@@ -405,14 +493,10 @@ extension CardOverwriteOps {
             _ = FileTools.overwriteInPlace(path: target, data: data)
             return CardOperationResult(ok: false, message: "Write failed: \(error)")
         }
-        guard FileTools.readData(target) == encoded else {
-            _ = FileTools.overwriteInPlace(path: target, data: data)
-            return CardOperationResult(ok: false, message: "Read-back did not verify; pass.json restored.")
-        }
-        clearCache(for: card)
-        return CardOperationResult(ok: true, message: trimmed.isEmpty
+        let cacheNote = clearCache(for: card).map { " Cache cleanup warning: \($0)." } ?? ""
+        return CardOperationResult(ok: true, message: (trimmed.isEmpty
             ? "Removed the card number suffix."
-            : "Card number suffix updated to \(trimmed).")
+            : "Card number suffix updated to \(trimmed).") + cacheNote)
     }
 
     static func performRestorePassJSON(card: WalletCard) -> CardOperationResult {
@@ -424,18 +508,19 @@ extension CardOverwriteOps {
         guard let file = map[target] else {
             return CardOperationResult(ok: false, message: "No pass.json backup exists for this card.")
         }
-        let url = backupDirectory().appendingPathComponent(file)
-        guard let data = FileTools.readData(url.path) else {
+        guard let backupPath = resolveBackupFile(file) else {
+            return CardOperationResult(ok: false, message: "Rejected unsafe pass.json backup entry.")
+        }
+        guard let data = FileTools.readData(backupPath) else {
             return CardOperationResult(ok: false, message: "The pass.json backup file is missing.")
         }
+        let previous = FileTools.readData(target)
         if let error = FileTools.overwriteInPlace(path: target, data: data) {
+            if let previous { _ = FileTools.overwriteInPlace(path: target, data: previous) }
             return CardOperationResult(ok: false, message: "Restore failed: \(error)")
         }
-        guard FileTools.readData(target) == data else {
-            return CardOperationResult(ok: false, message: "Restore read-back did not verify.")
-        }
-        clearCache(for: card)
-        return CardOperationResult(ok: true, message: "Original pass.json restored.")
+        let cacheNote = clearCache(for: card).map { " Cache cleanup warning: \($0)." } ?? ""
+        return CardOperationResult(ok: true, message: "Original pass.json restored.\(cacheNote)")
     }
 }
 
@@ -447,7 +532,6 @@ struct CardOverwriteView: View {
     @State private var pendingCard: WalletCard?
     @State private var pendingRestoreCard: WalletCard?
     @State private var pendingNumberCard: WalletCard?
-    @State private var numberInput = ""
     @State private var showPhotoPicker = false
     @State private var photoItem: PhotosPickerItem?
     @State private var showFilePicker = false
@@ -514,16 +598,27 @@ struct CardOverwriteView: View {
         .toolbarBackground(VColor.ink, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
         .onAppear {
-            if access.isReady { store.refresh() }
+            store.refresh()
         }
-        .onChange(of: access.isReady) { _, ready in
-            if ready { store.refresh() }
+        .onChange(of: access.isReady) { _, _ in
+            store.refresh()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .vesperBackupsDidChange)) { _ in
+            store.refresh()
         }
         .sheet(item: $pendingNumberCard) { card in
-            CardNumberSheet(card: card, initial: store.status.previews[card.id]?.suffix ?? "") { value in
+            let hasBackup = store.status.passJSONBackups.contains(CardOverwriteOps.passJSONPath(for: card))
+            CardNumberSheet(card: card,
+                            initial: store.status.suffixes[card.id] ?? "",
+                            hasBackup: hasBackup) { value in
                 store.updateSuffix(card: card, suffix: value)
             } onRestore: {
                 store.restorePassJSON(card: card)
+            }
+        }
+        .onChange(of: showPhotoPicker) { _, presented in
+            if !presented && photoItem == nil {
+                pendingCard = nil
             }
         }
         .onChange(of: photoItem) { _, item in
@@ -548,38 +643,37 @@ struct CardOverwriteView: View {
         .fileImporter(isPresented: $showFilePicker,
                       allowedContentTypes: [.image],
                       allowsMultipleSelection: false) { result in
-            guard let card = pendingCard else { return }
-            if case .success(let urls) = result, let url = urls.first {
-                let scoped = url.startAccessingSecurityScopedResource()
-                let data = try? Data(contentsOf: url)
-                if scoped { url.stopAccessingSecurityScopedResource() }
-                if let data {
-                    store.replaceImage(card: card, sourceData: data)
-                } else {
-                    store.showError("Could not read that image file.")
-                }
-            }
+            let card = pendingCard
             pendingCard = nil
+            guard let card else { return }
+            switch result {
+            case .success(let urls):
+                if let url = urls.first {
+                    store.replaceImage(card: card, fromFileURL: url)
+                }
+            case .failure(let error):
+                store.showError("Could not open image file: \(error.localizedDescription)")
+            }
         }
         .alert("Restore original card image?", isPresented: $showRestoreConfirm) {
-            Button("Cancel", role: .cancel) {}
+            Button("Cancel", role: .cancel) { pendingRestoreCard = nil }
             Button("Restore", role: .destructive) {
                 if let card = pendingRestoreCard { store.restoreImage(card: card) }
                 pendingRestoreCard = nil
             }
         } message: {
-            Text("Writes the backed-up original PNG back and clears the cached Wallet preview.")
+            Text("Writes the backed-up original PNG(s) back and clears the cached Wallet preview.")
         }
     }
 
     @ViewBuilder
     private func cardPanel(_ card: WalletCard) -> some View {
-        let dbg = store.status.imageBackups.contains(card.imagePath)
-        let preview = store.status.previews[card.id]
+        let hasImgBackup = card.targetImagePaths.contains { store.status.imageBackups.contains($0) }
+        let suffix = store.status.suffixes[card.id]
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
                 Group {
-                    if let data = preview?.imageData, let image = UIImage(data: data) {
+                    if let image = store.previewImages[card.id] {
                         Image(uiImage: image)
                             .resizable()
                             .scaledToFill()
@@ -592,15 +686,18 @@ struct CardOverwriteView: View {
                 .frame(width: 112, height: 70)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .background(VColor.inset)
+                .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(card.bundleName)
                         .font(.system(size: 14, weight: .semibold, design: .rounded))
                         .foregroundStyle(VColor.text)
-                    Text(card.backgroundName)
+                    Text(card.targetImagePaths.count > 1
+                         ? "\(card.backgroundName) (+\(card.targetImagePaths.count - 1) variant)"
+                         : card.backgroundName)
                         .font(.vsMono(10))
                         .foregroundStyle(VColor.muted)
-                    if let suffix = preview?.suffix {
+                    if let suffix {
                         Text("suffix \(suffix)")
                             .font(.vsMono(10))
                             .foregroundStyle(VColor.copper)
@@ -640,13 +737,13 @@ struct CardOverwriteView: View {
                     SecondaryLabel(icon: "arrow.uturn.backward", title: "Restore image")
                 }
                 .buttonStyle(PressStyle())
-                .disabled(!dbg)
-                .opacity(dbg ? 1 : 0.38)
+                .disabled(!hasImgBackup)
+                .opacity(hasImgBackup ? 1 : 0.38)
             }
 
             Text(card.imagePath)
                 .font(.vsMono(9))
-                .foregroundStyle(VColor.muted.opacity(0.7))
+                .foregroundStyle(VColor.muted.opacity(0.85))
                 .lineLimit(2)
                 .textSelection(.enabled)
         }
@@ -662,6 +759,7 @@ struct CardOverwriteView: View {
 private struct CardNumberSheet: View {
     let card: WalletCard
     let initial: String
+    let hasBackup: Bool
     let onSave: (String) -> Void
     let onRestore: () -> Void
     @Environment(\.dismiss) private var dismiss
@@ -696,6 +794,8 @@ private struct CardNumberSheet: View {
                         SecondaryLabel(icon: "arrow.uturn.backward", title: "Restore original pass.json")
                     }
                     .buttonStyle(PressStyle())
+                    .disabled(!hasBackup)
+                    .opacity(hasBackup ? 1 : 0.38)
                     .alert("Restore original pass.json?", isPresented: $showRestoreConfirm) {
                         Button("Cancel", role: .cancel) {}
                         Button("Restore", role: .destructive) {
@@ -708,7 +808,7 @@ private struct CardNumberSheet: View {
                     Spacer(minLength: 0)
                     Text(card.dirPath)
                         .font(.vsMono(9))
-                        .foregroundStyle(VColor.muted.opacity(0.7))
+                        .foregroundStyle(VColor.muted.opacity(0.85))
                 }
                 .padding(VMetric.gutter)
             }

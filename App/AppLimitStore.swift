@@ -18,6 +18,7 @@ enum AppLimitOps {
     static let roots = ["/private/var/containers/Bundle/Application"]
 
     static func scan() -> [InstalledAppEntry] {
+        guard vesper_has_sandbox_access() else { return [] }
         let fm = FileManager.default
         var results: [InstalledAppEntry] = []
         var seen = Set<String>()
@@ -31,13 +32,24 @@ enum AppLimitOps {
                     let bundlePath = dir + "/" + app
                     guard fm.fileExists(atPath: bundlePath + "/embedded.mobileprovision") else { continue }
                     guard seen.insert(bundlePath).inserted else { continue }
-                    let info = NSDictionary(contentsOfFile: bundlePath + "/Info.plist") as? [String: Any]
-                    let name = (info?["CFBundleDisplayName"] as? String)
-                        ?? (info?["CFBundleName"] as? String) ?? app
+                    let info: [String: Any]?
+                    if let data = FileTools.readData(bundlePath + "/Info.plist"),
+                       let parsed = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+                        info = parsed
+                    } else {
+                        info = nil
+                    }
+                    let displayName = (info?["CFBundleDisplayName"] as? String)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let bundleName = (info?["CFBundleName"] as? String)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let name = (displayName?.isEmpty == false ? displayName : nil)
+                        ?? (bundleName?.isEmpty == false ? bundleName : nil)
+                        ?? app
                     let bundleID = (info?["CFBundleIdentifier"] as? String) ?? "unknown"
 
                     errno = 0
-                    let size = getxattr(bundlePath, key, nil, 0, 0, 0)
+                    let size = getxattr(bundlePath, key, nil, 0, 0, XATTR_NOFOLLOW)
                     var has = false
                     var errorText: String?
                     if size >= 0 {
@@ -57,7 +69,7 @@ enum AppLimitOps {
 
     private static func attemptRemoveXattr(_ path: String) -> (error: String?, code: Int32) {
         errno = 0
-        if removexattr(path, key, 0) != 0 {
+        if removexattr(path, key, XATTR_NOFOLLOW) != 0 {
             let code = errno
             if code == ENOATTR { return (nil, 0) }
             return (String(cString: strerror(code)), code)
@@ -69,8 +81,6 @@ enum AppLimitOps {
         var result = attemptRemoveXattr(path)
         var ownNote: String?
         if result.error != nil && (result.code == EACCES || result.code == EPERM) {
-            // The bundle directory may be root-owned or immutable; hand it to
-            // mobile (and add owner write) before retrying the xattr removal.
             ownNote = FileTools.makeWritable(items: [path], forceItems: true)
             result = attemptRemoveXattr(path)
         }
@@ -80,9 +90,8 @@ enum AppLimitOps {
             }
             return error
         }
-        // Verify it is really gone.
         errno = 0
-        if getxattr(path, key, nil, 0, 0, 0) >= 0 {
+        if getxattr(path, key, nil, 0, 0, XATTR_NOFOLLOW) >= 0 {
             return "marker is still present"
         }
         if errno != ENOATTR {
@@ -92,8 +101,14 @@ enum AppLimitOps {
     }
 
     static func bypassAll() -> (ok: Bool, message: String) {
-        let targets = scan().filter(\.hasValidationXattr)
+        let allApps = scan()
+        let targets = allApps.filter(\.hasValidationXattr)
+        let unreadable = allApps.filter { $0.error != nil }
         guard !targets.isEmpty else {
+            if !unreadable.isEmpty {
+                let sample = unreadable.prefix(2).map { "\($0.name): \($0.error ?? "unreadable")" }.joined(separator: "; ")
+                return (false, "Could not inspect \(unreadable.count) sideloaded app(s) (\(sample)).")
+            }
             return (true, "No sideloaded app currently carries the free-profile validation marker.")
         }
         var cleared = 0
@@ -106,7 +121,8 @@ enum AppLimitOps {
             }
         }
         if failed.isEmpty {
-            return (true, "Cleared the validation marker from \(cleared) app(s). Opening a blocked app again should skip the 3-app limit.")
+            let warn = unreadable.isEmpty ? "" : " (\(unreadable.count) other app(s) could not be inspected.)"
+            return (true, "Cleared the validation marker from \(cleared) app(s). Opening a blocked app again should skip the 3-app limit.\(warn)")
         }
         if cleared == 0 {
             return (false, "No apps were changed. " + failed.joined(separator: "; "))
@@ -119,26 +135,36 @@ enum AppLimitOps {
 final class AppLimitStore: ObservableObject {
     @Published private(set) var apps: [InstalledAppEntry] = []
     @Published private(set) var scanned = false
+    @Published private(set) var isScanning = false
     @Published private(set) var isBusy = false
     @Published private(set) var banner: String?
     @Published private(set) var bannerIsError = false
+
+    private var scanGeneration = 0
 
     var markedCount: Int { apps.filter(\.hasValidationXattr).count }
 
     func refresh() {
         guard !isBusy else { return }
+        scanGeneration += 1
+        let gen = scanGeneration
+        isScanning = true
         DispatchQueue.global(qos: .userInitiated).async {
             let scannedApps = AppLimitOps.scan()
             DispatchQueue.main.async { [weak self] in
-                self?.apps = scannedApps
-                self?.scanned = true
+                guard let self, !self.isBusy, self.scanGeneration == gen else { return }
+                self.apps = scannedApps
+                self.scanned = true
+                self.isScanning = false
             }
         }
     }
 
     func bypassAll() {
         guard !isBusy else { return }
+        scanGeneration += 1
         isBusy = true
+        isScanning = false
         banner = nil
         DispatchQueue.global(qos: .userInitiated).async {
             let result = AppLimitOps.bypassAll()

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -12,9 +13,7 @@ struct BackupItem: Identifiable, Hashable, Sendable {
     let isDirectory: Bool
 
     var sizeText: String {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
-        return formatter.string(fromByteCount: byteCount)
+        ByteCountFormatter.string(fromByteCount: byteCount, countStyle: .file)
     }
 }
 
@@ -27,9 +26,7 @@ struct BackupGroup: Identifiable, Hashable, Sendable {
 
     var byteCount: Int64 { items.reduce(0) { $0 + $1.byteCount } }
     var sizeText: String {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
-        return formatter.string(fromByteCount: byteCount)
+        ByteCountFormatter.string(fromByteCount: byteCount, countStyle: .file)
     }
 }
 
@@ -62,12 +59,12 @@ enum BackupBrowserOps {
         guard let children = try? fm.contentsOfDirectory(
             at: dir,
             includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey],
-            options: [.skipsHiddenFiles]
+            options: []
         ) else { return nil }
 
         // Map/manifest files tell Vesper how to restore the .orig files next
-        // to them; deleting one would orphan every backup in the folder.
-        let manifests: Set<String> = ["map.plist", "images.plist", "passjson.plist", "manifest.plist"]
+        // to them; deleting one directly would orphan every backup in the folder.
+        let manifests: Set<String> = ["map.plist", "images.plist", "passjson.plist", "manifest.plist", ".DS_Store"]
         var items: [BackupItem] = []
         for child in children {
             if manifests.contains(child.lastPathComponent) { continue }
@@ -125,9 +122,10 @@ enum BackupBrowserOps {
         if let enumerator = fm.enumerator(
             at: url,
             includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey],
-            options: [.skipsHiddenFiles]
+            options: []
         ) {
             for case let item as URL in enumerator {
+                if item.lastPathComponent == ".DS_Store" { continue }
                 guard let values = try? item.resourceValues(
                     forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]
                 ) else { continue }
@@ -143,12 +141,67 @@ enum BackupBrowserOps {
         return (bytes, files, newest)
     }
 
-    /// Verify `url` is strictly inside Documents/ModBackups before removing.
+    private static func resolveReal(_ path: String) -> String? {
+        guard let raw = path.withCString({ realpath($0, nil) }) else { return nil }
+        defer { free(raw) }
+        return String(cString: raw)
+    }
+
+    /// Verify `url` resolves strictly inside Documents/ModBackups (following
+    /// symlinks on parent directories) before removing.
     static func isSafeBackupPath(_ url: URL) -> Bool {
-        let root = FileTools.backupsRoot().standardizedFileURL.path
-        let target = url.standardizedFileURL.path
-        guard target != root, target.hasPrefix(root + "/") else { return false }
-        return !target.contains("/../")
+        guard let root = resolveReal(FileTools.backupsRoot().path) else { return false }
+        let parent = url.deletingLastPathComponent().path
+        guard let resolvedParent = resolveReal(parent) else { return false }
+        let name = url.lastPathComponent
+        guard !name.isEmpty, name != ".", name != ".." else { return false }
+        let candidate = (resolvedParent as NSString).appendingPathComponent(name)
+        guard candidate != root, candidate.hasPrefix(root + "/") else { return false }
+        // If the target itself resolves, it must also stay inside ModBackups.
+        if let resolvedTarget = resolveReal(url.path) {
+            guard resolvedTarget != root, resolvedTarget.hasPrefix(root + "/") else { return false }
+        }
+        return true
+    }
+
+    /// Keep manifest-backed folders consistent when an individual .orig file
+    /// is deleted, and remove empty manifest-only folders afterward.
+    private static func pruneManifests(in dir: URL, removedFileName: String) {
+        let fm = FileManager.default
+        let manifestNames = ["map.plist", "images.plist", "passjson.plist"]
+        for manifestName in manifestNames {
+            let manifestURL = dir.appendingPathComponent(manifestName)
+            guard fm.fileExists(atPath: manifestURL.path),
+                  let data = FileTools.readData(manifestURL.path),
+                  let raw = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: String] else {
+                continue
+            }
+            var updated = raw
+            var changed = false
+            // PasscodeTheme map.plist maps [backupFile: targetPath];
+            // CardOverwrite images.plist/passjson.plist map [targetPath: backupFile].
+            if updated.removeValue(forKey: removedFileName) != nil {
+                changed = true
+            }
+            for (k, v) in updated where v == removedFileName {
+                updated.removeValue(forKey: k)
+                changed = true
+            }
+            if changed {
+                if updated.isEmpty {
+                    try? fm.removeItem(at: manifestURL)
+                } else if let encoded = try? PropertyListSerialization.data(fromPropertyList: updated, format: .binary, options: 0) {
+                    _ = FileTools.overwriteInPlace(path: manifestURL.path, data: encoded, createIfMissing: true, mode: 0o600)
+                }
+            }
+        }
+        // If only hidden/empty leftovers remain in the group folder, clean it up.
+        if let remaining = try? fm.contentsOfDirectory(atPath: dir.path) {
+            let visible = remaining.filter { $0 != ".DS_Store" }
+            if visible.isEmpty {
+                try? fm.removeItem(at: dir)
+            }
+        }
     }
 
     static func delete(_ url: URL) -> String? {
@@ -156,8 +209,15 @@ enum BackupBrowserOps {
             return "Refusing to delete a path outside ModBackups."
         }
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let parent = url.deletingLastPathComponent()
+        let fileName = url.lastPathComponent
         do {
             try FileManager.default.removeItem(at: url)
+            let rootReal = resolveReal(FileTools.backupsRoot().path)
+            let parentReal = resolveReal(parent.path)
+            if let rootReal, let parentReal, parentReal != rootReal {
+                pruneManifests(in: parent, removedFileName: fileName)
+            }
             return nil
         } catch {
             return error.localizedDescription
@@ -169,16 +229,21 @@ enum BackupBrowserOps {
 final class BackupBrowserStore: ObservableObject {
     @Published private(set) var groups: [BackupGroup] = []
     @Published private(set) var isScanning = false
+    @Published private(set) var isBusy = false
     @Published private(set) var message: String?
     @Published private(set) var messageIsError = false
 
+    private var generation = 0
+
     func refresh() {
-        guard !isScanning else { return }
+        guard !isScanning && !isBusy else { return }
+        generation += 1
+        let gen = generation
         isScanning = true
         DispatchQueue.global(qos: .userInitiated).async {
             let next = BackupBrowserOps.scanAll()
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.generation == gen else { return }
                 self.groups = next
                 self.isScanning = false
             }
@@ -194,20 +259,26 @@ final class BackupBrowserStore: ObservableObject {
     }
 
     private func performDelete(_ url: URL, label: String) {
+        guard !isBusy else { return }
+        generation += 1
+        let gen = generation
+        isBusy = true
         let target = url
         DispatchQueue.global(qos: .userInitiated).async {
             let error = BackupBrowserOps.delete(target)
             let next = BackupBrowserOps.scanAll()
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.generation == gen else { return }
                 if let error {
                     self.message = "Could not delete \(label): \(error)"
                     self.messageIsError = true
                 } else {
                     self.message = "Deleted \(label) from ModBackups."
                     self.messageIsError = false
+                    NotificationCenter.default.post(name: .vesperBackupsDidChange, object: nil)
                 }
                 self.groups = next
+                self.isBusy = false
                 self.isScanning = false
             }
         }
@@ -261,6 +332,8 @@ struct BackupBrowserView: View {
                                     SecondaryLabel(icon: "trash", title: "Delete all")
                                 }
                                 .buttonStyle(PressStyle())
+                                .disabled(store.isBusy || store.isScanning)
+                                .opacity(store.isBusy || store.isScanning ? 0.38 : 1)
                             }
                             VStack(spacing: 8) {
                                 ForEach(group.items) { item in
@@ -278,7 +351,8 @@ struct BackupBrowserView: View {
                             SecondaryLabel(icon: "arrow.clockwise", title: store.isScanning ? "Scanning…" : "Refresh")
                         }
                         .buttonStyle(PressStyle())
-                        .disabled(store.isScanning)
+                        .disabled(store.isScanning || store.isBusy)
+                        .opacity(store.isScanning || store.isBusy ? 0.38 : 1)
                     }
 
                     Text("Backups are stored inside Vesper's container at Documents/ModBackups. Deleting them frees space but removes your ability to restore those originals.")
@@ -363,17 +437,25 @@ struct BackupBrowserView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(store.isBusy || store.isScanning)
+            .opacity(store.isBusy || store.isScanning ? 0.38 : 1)
             .accessibilityLabel("Delete backup \(displayName(item.name))")
         }
         .padding(.vertical, 2)
     }
 
     private func displayName(_ raw: String) -> String {
+        func formatEncoded(_ body: String) -> String {
+            if body.hasPrefix("_private_var_") || body.hasPrefix("_var_") {
+                return body.replacingOccurrences(of: "_", with: "/")
+            }
+            return body
+        }
         if raw.hasSuffix(".orig") {
-            return String(raw.dropLast(5)).replacingOccurrences(of: "_", with: "/")
+            return formatEncoded(String(raw.dropLast(5)))
         }
         if raw.hasSuffix(".missing") {
-            return "missing: " + String(raw.dropLast(8)).replacingOccurrences(of: "_", with: "/")
+            return "missing: " + formatEncoded(String(raw.dropLast(8)))
         }
         return raw
     }

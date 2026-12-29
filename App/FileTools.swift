@@ -7,7 +7,9 @@ import Foundation
 /// class survive. Backups are only ever taken inside the app container.
 enum FileTools {
     nonisolated static func backupsRoot() -> URL {
-        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+                .appendingPathComponent("Documents", isDirectory: true)
         return documents.appendingPathComponent("ModBackups", isDirectory: true)
     }
 
@@ -164,9 +166,14 @@ enum FileTools {
               result.code == EACCES || result.code == EPERM else {
             return result.error
         }
-        let exists = FileManager.default.fileExists(atPath: path)
+        var st = stat()
+        errno = 0
+        let statRC = lstat(path, &st)
+        let statErr = errno
+        let exists = statRC == 0
         let parent = (path as NSString).deletingLastPathComponent
-        let parentForWrites = createIfMissing && !exists ? parent : nil
+        let parentBlocked = statRC != 0 && (statErr == EACCES || statErr == EPERM)
+        let parentForWrites = (createIfMissing && !exists) || parentBlocked ? parent : nil
         let note = FileOwnership.makeWritable(
             items: exists ? [path] : [],
             parent: parentForWrites,
@@ -221,16 +228,66 @@ enum FileTools {
         return "\(secondError) (ownership and permission repair did not unblock this file)"
     }
 
+    /// Read a regular file without following symlinks on the final component.
+    nonisolated static func readRegularNoFollow(_ path: String, maxBytes: Int64 = 128 * 1_048_576) throws -> Data {
+        errno = 0
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            let code = errno
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code),
+                          userInfo: [NSLocalizedDescriptionKey: String(cString: strerror(code))])
+        }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            let code = errno
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code),
+                          userInfo: [NSLocalizedDescriptionKey: String(cString: strerror(code))])
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL),
+                          userInfo: [NSLocalizedDescriptionKey: "Target is not a regular file"])
+        }
+        if st.st_size < 0 || st.st_size > maxBytes {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EFBIG),
+                          userInfo: [NSLocalizedDescriptionKey: "File exceeds safe size limit"])
+        }
+        if st.st_size == 0 { return Data() }
+        var data = Data(count: Int(st.st_size))
+        let total = Int(st.st_size)
+        var offset = 0
+        while offset < total {
+            let got = data.withUnsafeMutableBytes { raw -> ssize_t in
+                guard let base = raw.baseAddress else { return -1 }
+                return pread(fd, base.advanced(by: offset), total - offset, off_t(offset))
+            }
+            if got < 0 {
+                if errno == EINTR { continue }
+                let code = errno
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(code),
+                              userInfo: [NSLocalizedDescriptionKey: String(cString: strerror(code))])
+            }
+            if got == 0 { break }
+            offset += got
+        }
+        if offset < total { data.count = offset }
+        return data
+    }
+
     /// Read a file, requesting ownership only when POSIX permissions actually
     /// block the read (for example a root-only plist that must be backed up).
     nonisolated static func readFile(_ path: String) throws -> Data {
         do {
-            return try Data(contentsOf: URL(fileURLWithPath: path))
-        } catch {
-            guard vesper_has_sandbox_access() else { throw error }
+            return try readRegularNoFollow(path)
+        } catch let first as NSError {
+            let isPerm = (first.domain == NSPOSIXErrorDomain &&
+                          (first.code == Int(EACCES) || first.code == Int(EPERM)))
+                || (first.domain == NSCocoaErrorDomain &&
+                    first.code == NSFileReadNoPermissionError)
+            guard isPerm, vesper_has_sandbox_access() else { throw first }
             let note = FileOwnership.makeReadable([path])
             do {
-                return try Data(contentsOf: URL(fileURLWithPath: path))
+                return try readRegularNoFollow(path)
             } catch let second {
                 if let note, !note.isEmpty {
                     throw NSError(domain: "VesperFileTools", code: 1,
@@ -246,15 +303,31 @@ enum FileTools {
         try? readFile(path)
     }
 
-    /// Parse a plist into a mutable container tree.
-    nonisolated static func readMutablePlist(_ path: String) -> (dict: NSMutableDictionary, data: Data)? {
+    /// Standardize plist boolean decoding across Swift SE-0170 bridging so
+    /// NSNumber(1)/NSNumber(0) and Bool decode identically.
+    nonisolated static func boolValue(_ value: Any?) -> Bool? {
+        if let flag = value as? Bool { return flag }
+        if let number = value as? NSNumber { return number.boolValue }
+        return nil
+    }
+
+    /// Parse a plist into a mutable container tree, preserving its original format.
+    nonisolated static func readMutablePlistWithFormat(
+        _ path: String
+    ) -> (dict: NSMutableDictionary, data: Data, format: PropertyListSerialization.PropertyListFormat)? {
         guard let data = readData(path), !data.isEmpty else { return nil }
         var format = PropertyListSerialization.PropertyListFormat.binary
         guard let object = try? PropertyListSerialization.propertyList(
             from: data, options: [.mutableContainersAndLeaves], format: &format
         ) else { return nil }
         guard let dict = object as? NSMutableDictionary else { return nil }
-        return (dict, data)
+        return (dict, data, format)
+    }
+
+    /// Parse a plist into a mutable container tree.
+    nonisolated static func readMutablePlist(_ path: String) -> (dict: NSMutableDictionary, data: Data)? {
+        guard let parsed = readMutablePlistWithFormat(path) else { return nil }
+        return (parsed.dict, parsed.data)
     }
 
     enum PlistSerializeResult {
@@ -262,14 +335,19 @@ enum FileTools {
         case failure(String)
     }
 
-    /// Serialize a plist dictionary as a binary plist and prove the bytes
-    /// parse back to a dictionary before anyone writes them.
-    nonisolated static func serializeBinaryPlist(_ dict: NSDictionary) -> PlistSerializeResult {
-        guard PropertyListSerialization.propertyList(dict, isValidFor: .binary) else {
-            return .failure("Plist is not valid for binary serialization.")
+    /// Serialize a plist dictionary in the requested format and prove the bytes
+    /// parse back identically before writing.
+    nonisolated static func serializePlist(
+        _ dict: NSDictionary,
+        format: PropertyListSerialization.PropertyListFormat = .binary
+    ) -> PlistSerializeResult {
+        let targetFormat: PropertyListSerialization.PropertyListFormat =
+            (format == .xml || format == .binary) ? format : .binary
+        guard PropertyListSerialization.propertyList(dict, isValidFor: targetFormat) else {
+            return .failure("Plist is not valid for serialization.")
         }
         guard let data = try? PropertyListSerialization.data(
-            fromPropertyList: dict, format: .binary, options: 0
+            fromPropertyList: dict, format: targetFormat, options: 0
         ), !data.isEmpty else {
             return .failure("Could not serialize the plist.")
         }
@@ -279,6 +357,12 @@ enum FileTools {
             return .failure("Serialized plist did not verify.")
         }
         return .success(data)
+    }
+
+    /// Serialize a plist dictionary as a binary plist and prove the bytes
+    /// parse back to a dictionary before anyone writes them.
+    nonisolated static func serializeBinaryPlist(_ dict: NSDictionary) -> PlistSerializeResult {
+        serializePlist(dict, format: .binary)
     }
 
     nonisolated static func isDirectory(_ path: String) -> Bool {
@@ -393,8 +477,8 @@ enum FileOwnership {
         guard path.hasPrefix("/private/var/"), path != "/" else { return false }
         if path.contains("/../") || path.hasSuffix("/..") { return false }
         guard underOwnershipRoot(path) else { return false }
-        if let resolved = resolvedPath(path) {
-            guard underOwnershipRoot(resolved) else { return false }
+        guard let resolved = resolvedPath(path), underOwnershipRoot(resolved) else {
+            return false
         }
         let home = NSHomeDirectory()
         if path == home || path.hasPrefix(home + "/") { return false }
@@ -497,7 +581,7 @@ enum FileOwnership {
                 if let st = statPath(dir), !isSymlink(st.st_mode) {
                     var needs = false
                     errno = 0
-                    if access(dir, X_OK) != 0 {
+                    if faccessat(AT_FDCWD, dir, X_OK, AT_EACCESS) != 0 {
                         // Only a POSIX permission denial is fixed by handing
                         // the directory to mobile. A sandbox EPERM on access()
                         // is not an ownership problem and must never make a
@@ -591,7 +675,9 @@ enum FileOwnership {
                 candidates.insert(path)
             } else {
                 errno = 0
-                if access(path, W_OK) != 0 && errno == EACCES { candidates.insert(path) }
+                if faccessat(AT_FDCWD, path, W_OK, AT_EACCESS) != 0 && errno == EACCES {
+                    candidates.insert(path)
+                }
                 if (st.st_flags & userImmutableFlags) != 0 { candidates.insert(path) }
             }
             addAncestors(of: path, to: &candidates)
@@ -603,7 +689,9 @@ enum FileOwnership {
                     candidates.insert(path)
                 } else {
                     errno = 0
-                    if access(path, W_OK | X_OK) != 0 && errno == EACCES { candidates.insert(path) }
+                    if faccessat(AT_FDCWD, path, W_OK | X_OK, AT_EACCESS) != 0 && errno == EACCES {
+                        candidates.insert(path)
+                    }
                     if (st.st_flags & userImmutableFlags) != 0 { candidates.insert(path) }
                 }
                 addAncestors(of: path, to: &candidates)
@@ -627,7 +715,9 @@ enum FileOwnership {
             let path = normalized(raw)
             guard let st = statPath(path), !isSymlink(st.st_mode) else { continue }
             errno = 0
-            if access(path, R_OK) != 0 { candidates.insert(path) }
+            if faccessat(AT_FDCWD, path, R_OK, AT_EACCESS) != 0 && errno == EACCES {
+                candidates.insert(path)
+            }
             addAncestors(of: path, to: &candidates)
         }
         return resolve(candidates: candidates, wantWrite: false)

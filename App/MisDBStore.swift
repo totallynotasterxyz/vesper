@@ -160,30 +160,22 @@ enum MisDBSQL {
             let flags = String(st.st_flags, radix: 16)
 
             errno = 0
-            let accessOK = access(path, W_OK) == 0
+            let accessOK = faccessat(AT_FDCWD, path, isDirectory ? (W_OK | X_OK) : W_OK, AT_EACCESS) == 0
             let accessCode = errno
             let write = accessOK
                 ? "writable"
                 : "not-writable(errno \(accessCode) \(String(cString: strerror(accessCode))))"
 
-            var probeText: String
+            let probeText: String
             if isDirectory {
-                let unique = ".vesper_sbx_probe_\(getpid())_\(UInt32.random(in: 0...UInt32.max))"
-                let probe = path + "/" + unique
                 errno = 0
-                let fd = Darwin.open(probe, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600)
-                if fd >= 0 {
-                    close(fd)
-                    errno = 0
-                    if unlink(probe) == 0 {
-                        probeText = "probe=writable"
-                    } else {
-                        let code = errno
-                        probeText = "probe=writable unlink=errno \(code) \(String(cString: strerror(code)))"
-                    }
+                let dfd = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                if dfd >= 0 {
+                    close(dfd)
+                    probeText = accessOK ? "dir=open-ok,writable" : "dir=open-ok,not-writable"
                 } else {
                     let code = errno
-                    probeText = "probe=errno \(code) \(String(cString: strerror(code)))"
+                    probeText = "dir=errno \(code) \(String(cString: strerror(code)))"
                 }
             } else {
                 errno = 0
@@ -199,9 +191,9 @@ enum MisDBSQL {
 
             var xattrText = "xattr=?"
             errno = 0
-            let namesSize = listxattr(path, nil, 0, 0)
+            let namesSize = listxattr(path, nil, 0, XATTR_NOFOLLOW)
             if namesSize >= 0 {
-                let aclSize = getxattr(path, "com.apple.system.Security", nil, 0, 0, 0)
+                let aclSize = getxattr(path, "com.apple.system.Security", nil, 0, 0, XATTR_NOFOLLOW)
                 let aclCode = errno
                 let acl = aclSize >= 0 ? "acl=\(aclSize)B" : "acl=errno \(aclCode)"
                 xattrText = "xattr=\(namesSize)B \(acl)"
@@ -365,19 +357,27 @@ enum MisDBSQL {
         }
     }
 
-    static func triggerDefinitions(_ db: OpaquePointer) -> [String: String] {
+    static func triggerDefinitions(_ db: OpaquePointer) -> (defs: [String: String], error: String?) {
         var stmt: OpaquePointer?
         let sql = "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [:] }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return ([:], lastError(db))
+        }
         defer { sqlite3_finalize(stmt) }
         var out: [String: String] = [:]
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            guard let n = sqlite3_column_text(stmt, 0) else { continue }
-            let name = String(cString: n)
-            let body = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
-            out[name] = body
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_ROW {
+                guard let n = sqlite3_column_text(stmt, 0) else { continue }
+                let name = String(cString: n)
+                let body = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
+                out[name] = body
+            } else if rc == SQLITE_DONE {
+                return (out, nil)
+            } else {
+                return (out, lastError(db))
+            }
         }
-        return out
     }
 
     static func validTriggerNames(defs: [String: String], expected: [MisDBTrigger]) -> [String] {
@@ -388,9 +388,16 @@ enum MisDBSQL {
         }
     }
 
-    static func checkpoint(_ db: OpaquePointer, mode: String) -> String? {
+    enum CheckpointMode: String {
+        case passive = "PASSIVE"
+        case full = "FULL"
+        case restart = "RESTART"
+        case truncate = "TRUNCATE"
+    }
+
+    static func checkpoint(_ db: OpaquePointer, mode: CheckpointMode) -> String? {
         var stmt: OpaquePointer?
-        let sql = "PRAGMA wal_checkpoint(\(mode))"
+        let sql = "PRAGMA wal_checkpoint(\(mode.rawValue))"
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
             return lastError(db)
         }
@@ -429,13 +436,7 @@ enum MisDBSQL {
         serialized {
             let infos = MisDBLocations.existingTargets()
             return infos.map { info -> MisDBStatus in
-                if !info.exists && FileManager.default.fileExists(atPath: info.target.path) {
-                    // Present but unreadable/not a valid database.
-                    var st = statusUnlocked(target: info.target)
-                    if st.error == nil { st.error = "File at this path is not a readable mis.db." }
-                    return st
-                }
-                return statusUnlocked(target: info.target)
+                statusUnlocked(target: info.target)
             }
         }
     }
@@ -446,69 +447,65 @@ enum MisDBSQL {
         st.path = target.path
         st.label = target.label
         let fm = FileManager.default
-        guard fm.fileExists(atPath: target.path) else { return st }
-        st.exists = true
-
-        let direct = statusDirect(path: target.path, target: target)
-        if direct.accessible { return direct }
-
-        // Read-only temp snapshot for diagnostics when the live file is held
-        // or cannot be opened directly (never used for writes).
-        if let snapshot = statusFromSnapshot(target: target) {
-            if snapshot.accessible { return snapshot }
-        }
-
-        if !vesper_has_sandbox_access() && !statusConsumeAttempted {
-            // Restore cached tokens silently once per launch; never launch the
-            // exploit from a background status refresh.
+        if vesper_has_sandbox_access() {
+            statusConsumeAttempted = false
+        } else if !statusConsumeAttempted {
             statusConsumeAttempted = true
             _ = vesper_consume_cached_tokens()
         }
-        guard target.usesMobileDeviceWindow else {
-            var failed = direct
-            if vesper_has_sandbox_access() && !direct.accessible {
-                let note = FileTools.makeReadable(target.sidecarPaths.filter { fm.fileExists(atPath: $0) })
-                let retry = statusDirect(path: target.path, target: target)
-                if retry.accessible { return retry }
-                failed = retry
-                failed.error = annotate(failed.error ?? "Could not open mis.db.", with: note)
+
+        if fm.fileExists(atPath: target.path) {
+            st.exists = true
+            let direct = statusDirect(path: target.path, target: target, verifyIntegrity: false)
+            if direct.accessible { return direct }
+            if let snapshot = statusFromSnapshot(target: target), snapshot.accessible {
+                return snapshot
+            }
+            guard target.usesMobileDeviceWindow else {
+                var failed = direct
+                failed.error = direct.error ?? "Could not open mis.db."
                 return failed
             }
+            guard vesper_has_sandbox_access() else {
+                st.error = direct.error ?? "Access is not prepared."
+                return st
+            }
+            let inWindow = withWindowRequired(target: target) { () -> MisDBStatus in
+                let opened = statusDirect(path: target.path, target: target, verifyIntegrity: false)
+                if opened.accessible { return opened }
+                if let snap = statusFromSnapshot(target: target), snap.accessible { return snap }
+                return opened
+            }
+            if inWindow.status < 0 {
+                st.error = windowUnavailableMessage()
+                return st
+            }
+            if let value = inWindow.value {
+                return value
+            }
+            var failed = direct
             failed.error = direct.error ?? "Could not open mis.db."
             return failed
         }
-        guard vesper_has_sandbox_access() else {
-            st.error = direct.error ?? "Sandbox access is not prepared."
+
+        guard target.usesMobileDeviceWindow, vesper_has_sandbox_access() else {
             return st
         }
-        let inWindow = withWindowRequired(target: target) {
-            statusDirect(path: target.path, target: target)
+        let inWindow = withWindowRequired(target: target) { () -> MisDBStatus in
+            guard fm.fileExists(atPath: target.path) else { return st }
+            let opened = statusDirect(path: target.path, target: target, verifyIntegrity: false)
+            if opened.accessible { return opened }
+            if let snap = statusFromSnapshot(target: target), snap.accessible { return snap }
+            return opened
         }
         if inWindow.status < 0 {
             st.error = windowUnavailableMessage()
             return st
         }
-        if let value = inWindow.value, value.accessible { return value }
-
-        let repaired = withWindowRequired(target: target) { () -> MisDBStatus in
-            let note = ensureLiveWritableBody(target: target, force: false)
-            var next = statusDirect(path: target.path, target: target)
-            if !next.accessible {
-                next.error = annotate(next.error ?? "Could not open mis.db.", with: note)
-            }
-            return next
-        }
-        if let value = repaired.value, value.accessible { return value }
-        var failed = repaired.value ?? inWindow.value ?? direct
-        if let snap = statusFromSnapshot(target: target), snap.accessible { return snap }
-        if failed.error == nil {
-            failed = direct
-            failed.error = direct.error ?? "Could not open mis.db."
-        }
-        return failed
+        return inWindow.value ?? st
     }
 
-    private static func statusDirect(path: String, target: MisDBTarget) -> MisDBStatus {
+    private static func statusDirect(path: String, target: MisDBTarget, verifyIntegrity: Bool) -> MisDBStatus {
         var st = MisDBStatus()
         st.checked = true
         st.exists = true
@@ -520,16 +517,37 @@ enum MisDBSQL {
             return st
         }
         defer { sqlite3_close(db) }
-        let schema = MisDBInspector.introspect(db)
+        if verifyIntegrity {
+            let (check, checkErr) = queryStrings(db, "PRAGMA quick_check")
+            guard checkErr == nil, check == ["ok"] else {
+                st.error = "Snapshot integrity check failed (\(checkErr ?? check.joined(separator: "; ")))."
+                return st
+            }
+        }
+        let inspected = MisDBInspector.introspectChecked(db)
+        if let err = inspected.error {
+            st.error = "Could not inspect mis.db schema: \(err)."
+            return st
+        }
+        let schema = inspected.schema
         guard schema.recognizable else {
             st.error = "mis.db opened but has no recognisable schema."
             return st
         }
         st.schemaVersion = schema.schemaVersion
-        st.profileCount = scalar(db, "SELECT COUNT(*) FROM profiles") ?? 0
-        st.onlineAuthCount = scalar(db, "SELECT COUNT(*) FROM online_auth") ?? 0
+        let profilesRes = queryInt(db, "SELECT COUNT(*) FROM profiles")
+        if let err = profilesRes.error {
+            st.error = "Could not query profiles: \(err)."
+            return st
+        }
+        let authRes = queryInt(db, "SELECT COUNT(*) FROM online_auth")
+        if let err = authRes.error {
+            st.error = "Could not query online_auth: \(err)."
+            return st
+        }
+        st.profileCount = profilesRes.value ?? 0
+        st.onlineAuthCount = authRes.value ?? 0
         guard schema.hasAuthGuard else {
-            // Never report HARDENED for a schema we do not know how to guard.
             st.expectedTriggers = []
             st.validTriggers = []
             st.error = "Unsupported mis.db schema: online_auth has no recognized authorization columns."
@@ -553,7 +571,12 @@ enum MisDBSQL {
             st.bannedHashCount = scalar(db, "SELECT COUNT(*) FROM banned_cdhashes") ?? 0
         }
 
-        let defs = triggerDefinitions(db)
+        let defsResult = triggerDefinitions(db)
+        if let err = defsResult.error {
+            st.error = "Could not read triggers: \(err)."
+            return st
+        }
+        let defs = defsResult.defs
         st.triggers = defs.keys.sorted()
         let expected = MisDBBypassPlanner.triggers(for: schema)
         st.expectedTriggers = expected.map { $0.name }
@@ -563,10 +586,9 @@ enum MisDBSQL {
     }
 
     private static func copySmallFile(_ source: String, to destination: String) -> Bool {
-        var st = stat()
-        guard lstat(source, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_size >= 0, st.st_size <= 64 * 1024 * 1024 else { return false }
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: source)) else { return false }
+        guard let data = try? FileTools.readRegularNoFollow(source, maxBytes: MisDBInspector.maxDatabaseBytes) else {
+            return false
+        }
         return FileManager.default.createFile(atPath: destination, contents: data, attributes: [.posixPermissions: 0o600])
     }
 
@@ -588,7 +610,7 @@ enum MisDBSQL {
             }
         }
         guard copySmallFile(target.path, to: copy) else { return nil }
-        return statusDirect(path: copy, target: target)
+        return statusDirect(path: copy, target: target, verifyIntegrity: true)
     }
 
     // MARK: - Install / remove triggers
@@ -597,33 +619,35 @@ enum MisDBSQL {
         serialized { installBypassUnlocked(cleanRejections: cleanRejections, target: target) }
     }
 
+    private struct SQLiteOpResult {
+        let ok: Bool
+        let message: String
+        let isBusy: Bool
+        let isPermission: Bool
+    }
+
     private static func installBypassUnlocked(cleanRejections: Bool, target: MisDBTarget) -> (ok: Bool, message: String) {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: target.path) else {
-            return (false, "mis.db was not found at \(target.path).")
-        }
         _ = ensureSandboxAccess()
         let entered = withWindowRequired(target: target) { () -> (ok: Bool, message: String) in
             installBody(cleanRejections: cleanRejections, target: target)
         }
-        guard var result = entered.value else {
+        guard let result = entered.value else {
             return (false, windowUnavailableMessage())
-        }
-        if entered.status < 0 && !result.ok {
-            result.message += " \(windowUnavailableMessage())"
         }
         return result
     }
 
     private static func installBody(cleanRejections: Bool, target: MisDBTarget) -> (ok: Bool, message: String) {
+        guard FileManager.default.fileExists(atPath: target.path) else {
+            return (false, "mis.db was not found at \(target.path).")
+        }
         if let fileError = MisDBInspector.isRegularSafeFile(target.path) {
             return (false, "Refusing to modify mis.db: \(fileError).")
         }
-        _ = ensureSandboxAccess()
         let writableNote = ensureLiveWritableBody(target: target, force: false)
 
         // Always take a verified backup before any mutation.
-        let backupResult = backupLiveDetailedUnlocked(target: target)
+        let backupResult = backupLiveDetailedBody(target: target)
         guard let backup = backupResult.backup else {
             let reason = backupResult.error ?? "unknown error"
             return (false, "Could not create a verified mis.db backup on \(target.label) (\(reason)); nothing was changed.")
@@ -647,12 +671,12 @@ enum MisDBSQL {
             defer { sqlite3_close(db) }
 
             let result = installOn(db: db, cleanRejections: cleanRejections, target: target, backup: backup)
-            if result.ok { return result }
+            if result.ok { return (true, result.message) }
             lastError = result.message
-            lastPermissionFailure = isReadonlyOrPermissionFailure(result.message)
-            if !lastPermissionFailure && !isBusyError(db) { break }
+            lastPermissionFailure = result.isPermission
+            if !result.isPermission && !result.isBusy { break }
         }
-        var message = "Could not install mis.db bypass triggers on \(target.label): \(lastError ?? "unknown error")."
+        var message = "Could not install mis.db triggers on \(target.label): \(lastError ?? "unknown error")."
         if lastPermissionFailure { message += " \(livePermissionSummary(target: target))." }
         message = annotate(message, with: writableNote)
         message += " Backup: Documents/ModBackups/MisDB/\(backup.name)."
@@ -666,44 +690,61 @@ enum MisDBSQL {
         return nil
     }
 
-    private static func beginImmediate(_ db: OpaquePointer) -> String? {
+    private static func beginImmediate(_ db: OpaquePointer) -> (error: String?, isBusy: Bool, isPermission: Bool) {
+        var lastBusy = false
+        var lastPerm = false
+        var lastErr: String?
         for attempt in 0..<5 {
             if let error = exec(db, "BEGIN IMMEDIATE") {
-                if isBusyError(db) && attempt < 4 {
+                lastBusy = isBusyError(db)
+                lastPerm = primaryErrorCode(db) == SQLITE_READONLY || primaryErrorCode(db) == SQLITE_PERM || isReadonlyOrPermissionFailure(error)
+                lastErr = error
+                if lastBusy && attempt < 4 {
                     Thread.sleep(forTimeInterval: 0.2)
                     continue
                 }
-                return error
+                return (error, lastBusy, lastPerm)
             }
-            return nil
+            return (nil, false, false)
         }
-        return lastError(db)
-    }
-
-    private static func forcedAuthValue(for column: String) -> String {
-        switch column {
-        case "grace_period": return "2147483647"
-        case "last_success_monotonic_time": return "9223372036854775807"
-        case "last_success_reset_count": return "0"
-        default: return "0"
-        }
+        return (lastErr ?? lastError(db), lastBusy, lastPerm)
     }
 
     private static func installOn(db: OpaquePointer, cleanRejections: Bool, target: MisDBTarget,
-                                  backup: MisDBBackup) -> (ok: Bool, message: String) {
-        let schema = MisDBInspector.introspect(db)
+                                  backup: MisDBBackup) -> SQLiteOpResult {
+        let inspected = MisDBInspector.introspectChecked(db)
+        if let err = inspected.error {
+            return SQLiteOpResult(ok: false, message: "Could not inspect mis.db schema: \(err).",
+                                  isBusy: isBusyError(db), isPermission: isReadonlyOrPermissionFailure(err))
+        }
+        let schema = inspected.schema
         guard schema.recognizable else {
-            return (false, "mis.db opened but has no recognisable schema.")
+            return SQLiteOpResult(ok: false, message: "mis.db opened but has no recognisable schema.", isBusy: false, isPermission: false)
         }
         guard schema.hasAuthGuard else {
-            return (false, "Unsupported mis.db schema: online_auth has no recognized authorization columns.")
+            return SQLiteOpResult(ok: false, message: "Unsupported mis.db schema: online_auth has no recognized authorization columns.", isBusy: false, isPermission: false)
         }
         guard schema.usableSchema else {
-            return (false, "Unsupported mis.db schema version \(schema.schemaVersion ?? "missing").")
+            return SQLiteOpResult(ok: false, message: "Unsupported mis.db schema version \(schema.schemaVersion ?? "missing").", isBusy: false, isPermission: false)
         }
         let triggers = MisDBBypassPlanner.triggers(for: schema)
         guard !triggers.isEmpty else {
-            return (false, "No trigger could be generated for this schema.")
+            return SQLiteOpResult(ok: false, message: "No trigger could be generated for this schema.", isBusy: false, isPermission: false)
+        }
+
+        let begin = beginImmediate(db)
+        if let error = begin.error {
+            return SQLiteOpResult(ok: false, message: "Could not start transaction: \(error).",
+                                  isBusy: begin.isBusy, isPermission: begin.isPermission)
+        }
+
+        func failAndRollback(_ text: String) -> SQLiteOpResult {
+            let busy = isBusyError(db)
+            let code = primaryErrorCode(db)
+            let perm = code == SQLITE_READONLY || code == SQLITE_PERM || isReadonlyOrPermissionFailure(text)
+            let rb = rollback(db)
+            return SQLiteOpResult(ok: false, message: "\(text)\(rb.map { " (rollback: \($0))" } ?? "").",
+                                  isBusy: busy, isPermission: perm)
         }
 
         var clearedText = ""
@@ -726,19 +767,14 @@ enum MisDBSQL {
             clearedText = "Cleared \(rejected) rejected auth row(s) and \(bannedUUIDs + bannedHashes) ban row(s); reset auth timers. "
         }
 
-        if let error = beginImmediate(db) {
-            return (false, "Could not start transaction: \(error).")
-        }
         // Drop every known trigger name, including stale definitions.
         if let error = exec(db, MisDBBypassPlanner.dropSQL(names: managedTriggers)) {
-            let rb = rollback(db)
-            return (false, "Could not drop old triggers: \(error)\(rb.map { " (rollback: \($0))" } ?? "").")
+            return failAndRollback("Could not drop old triggers: \(error)")
         }
         if cleanRejections {
             let cleanup = MisDBBypassPlanner.cleanupSQL(for: schema)
             if !cleanup.isEmpty, let error = exec(db, cleanup) {
-                let rb = rollback(db)
-                return (false, "Could not clear bans/rejections: \(error)\(rb.map { " (rollback: \($0))" } ?? "").")
+                return failAndRollback("Could not clear bans/rejections: \(error)")
             }
         }
         // Normalize existing rows in the same transaction so profiles already
@@ -750,46 +786,44 @@ enum MisDBSQL {
             profilesToFix = scalar(db, "SELECT COUNT(*) FROM profiles WHERE expires IS NOT 9223372036854775807 OR is_for_all_devices IS NOT 1\(localCond)") ?? 0
         }
         let authCols = schema.tables["online_auth"] ?? []
-        let forcedAuth = ["grace_period", "last_success_monotonic_time",
-                          "last_success_reset_count", "is_rejected",
-                          "is_rejected_by_whole_profile"].filter { authCols.contains($0) }
+        let forcedAuth = MisDBBypassPlanner.forcedAuth.filter { authCols.contains($0.column) }
         var authToFix = 0
         if !forcedAuth.isEmpty {
-            let conds = forcedAuth.map { "\($0) IS NOT \(forcedAuthValue(for: $0))" }.joined(separator: " OR ")
+            let conds = forcedAuth.map { "\($0.column) IS NOT \($0.value)" }.joined(separator: " OR ")
             authToFix = scalar(db, "SELECT COUNT(*) FROM online_auth WHERE \(conds)") ?? 0
         }
         let normalize = MisDBBypassPlanner.normalizeSQL(for: schema)
         if !normalize.isEmpty, let error = exec(db, normalize) {
-            let rb = rollback(db)
-            return (false, "Could not normalize existing mis.db rows: \(error)\(rb.map { " (rollback: \($0))" } ?? "").")
+            return failAndRollback("Could not normalize existing mis.db rows: \(error)")
         }
         if profilesToFix > 0 { clearedText += "Normalized \(profilesToFix) existing profile(s). " }
         if authToFix > 0 { clearedText += "Reset \(authToFix) existing online-auth row(s). " }
         for check in MisDBBypassPlanner.normalizedVerificationSQL(for: schema, cleanRejections: cleanRejections) {
             let remaining = scalar(db, check.sql) ?? -1
             if remaining != 0 {
-                let rb = rollback(db)
-                return (false, "Verification failed after normalization (\(check.label): \(remaining) remaining)\(rb.map { " (rollback: \($0))" } ?? "").")
+                return failAndRollback("Verification failed after normalization (\(check.label): \(remaining) remaining)")
             }
         }
         for trigger in triggers {
             if let error = exec(db, trigger.sql) {
-                let rb = rollback(db)
-                return (false, "Could not create \(trigger.name): \(error)\(rb.map { " (rollback: \($0))" } ?? "").")
+                return failAndRollback("Could not create \(trigger.name): \(error)")
             }
         }
-        let defs = triggerDefinitions(db)
-        let valid = validTriggerNames(defs: defs, expected: triggers)
+        let defsResult = triggerDefinitions(db)
+        if let err = defsResult.error {
+            return failAndRollback("Could not verify triggers: \(err)")
+        }
+        let valid = validTriggerNames(defs: defsResult.defs, expected: triggers)
         guard valid.count == triggers.count else {
             let missing = triggers.map { $0.name }.filter { !valid.contains($0) }
-            let rb = rollback(db)
-            return (false, "Trigger verification failed (invalid: \(missing.joined(separator: ", ")))\(rb.map { " (rollback: \($0))" } ?? "").")
+            return failAndRollback("Trigger verification failed (invalid: \(missing.joined(separator: ", ")))")
         }
         if let error = exec(db, "COMMIT") {
-            let rb = rollback(db)
-            return (false, "Could not commit trigger install: \(error)\(rb.map { " (rollback: \($0))" } ?? "").")
+            return failAndRollback("Could not commit trigger install: \(error)")
         }
-        return (true, "Mis.db bypass installed (\(triggers.count) triggers on \(target.label)). \(clearedText)Backup: Documents/ModBackups/MisDB/\(backup.name).")
+        return SQLiteOpResult(ok: true,
+                              message: "Mis.db triggers installed (\(triggers.count) triggers on \(target.label)). \(clearedText)Backup: Documents/ModBackups/MisDB/\(backup.name).",
+                              isBusy: false, isPermission: false)
     }
 
     static func removeBypass(target: MisDBTarget = .primary) -> (ok: Bool, message: String) {
@@ -797,30 +831,39 @@ enum MisDBSQL {
     }
 
     private static func removeBypassUnlocked(target: MisDBTarget) -> (ok: Bool, message: String) {
-        guard FileManager.default.fileExists(atPath: target.path) else {
-            return (false, "mis.db was not found at \(target.path).")
-        }
         _ = ensureSandboxAccess()
         let entered = withWindowRequired(target: target) { () -> (ok: Bool, message: String) in
             removeBody(target: target)
         }
-        guard var result = entered.value else {
+        guard let result = entered.value else {
             return (false, windowUnavailableMessage())
-        }
-        if entered.status < 0 && !result.ok {
-            result.message += " \(windowUnavailableMessage())"
         }
         return result
     }
 
     private static func removeBody(target: MisDBTarget) -> (ok: Bool, message: String) {
+        guard FileManager.default.fileExists(atPath: target.path) else {
+            return (false, "mis.db was not found at \(target.path).")
+        }
         if let fileError = MisDBInspector.isRegularSafeFile(target.path) {
             return (false, "Refusing to modify mis.db: \(fileError).")
         }
-        _ = ensureSandboxAccess()
         let writableNote = ensureLiveWritableBody(target: target, force: false)
 
-        let backupResult = backupLiveDetailedUnlocked(target: target)
+        // Check whether any managed triggers are present before creating a backup
+        // so a no-op remove does not leave orphan backups on disk.
+        if let ro = openChecked(target.path, readonly: true, createIfMissing: false, busyMS: 1500).0 {
+            let defsCheck = triggerDefinitions(ro)
+            sqlite3_close(ro)
+            if defsCheck.error == nil {
+                let present = managedTriggers.filter { defsCheck.defs[$0] != nil }
+                if present.isEmpty {
+                    return (false, "None of the Vesper triggers are installed on \(target.label).")
+                }
+            }
+        }
+
+        let backupResult = backupLiveDetailedBody(target: target)
         guard let backup = backupResult.backup else {
             return (false, "Could not create a verified mis.db backup on \(target.label) (\(backupResult.error ?? "unknown error")); nothing was changed.")
         }
@@ -841,38 +884,67 @@ enum MisDBSQL {
                 continue
             }
             defer { sqlite3_close(db) }
-            if let error = beginImmediate(db) {
+            let begin = beginImmediate(db)
+            if let error = begin.error {
                 lastError = "Could not start transaction: \(error)."
-                lastPermissionFailure = isReadonlyOrPermissionFailure(lastError ?? "")
-                if !isBusyError(db) { break }
+                lastPermissionFailure = begin.isPermission
+                if !begin.isBusy && !begin.isPermission { break }
                 continue
             }
             let before = triggerDefinitions(db)
-            let installed = managedTriggers.filter { before[$0] != nil }
+            if let err = before.error {
+                let busy = isBusyError(db)
+                let perm = isReadonlyOrPermissionFailure(err)
+                let rb = rollback(db)
+                lastError = "Could not read installed triggers: \(err)\(rb.map { " (rollback: \($0))" } ?? "")."
+                lastPermissionFailure = perm
+                if !busy && !perm { break }
+                continue
+            }
+            let installed = managedTriggers.filter { before.defs[$0] != nil }
             if installed.isEmpty {
                 _ = rollback(db)
-                return (false, "None of the Vesper bypass triggers are installed on \(target.label).")
+                return (false, "None of the Vesper triggers are installed on \(target.label).")
             }
             if let error = exec(db, MisDBBypassPlanner.dropSQL(names: managedTriggers)) {
+                let busy = isBusyError(db)
+                let code = primaryErrorCode(db)
+                let perm = code == SQLITE_READONLY || code == SQLITE_PERM || isReadonlyOrPermissionFailure(error)
                 let rb = rollback(db)
                 lastError = "Could not drop triggers: \(error)\(rb.map { " (rollback: \($0))" } ?? "")."
-                break
+                lastPermissionFailure = perm
+                if !busy && !perm { break }
+                continue
             }
             let after = triggerDefinitions(db)
-            let remaining = managedTriggers.filter { after[$0] != nil }
+            if let err = after.error {
+                let busy = isBusyError(db)
+                let perm = isReadonlyOrPermissionFailure(err)
+                let rb = rollback(db)
+                lastError = "Could not verify trigger removal: \(err)\(rb.map { " (rollback: \($0))" } ?? "")."
+                lastPermissionFailure = perm
+                if !busy && !perm { break }
+                continue
+            }
+            let remaining = managedTriggers.filter { after.defs[$0] != nil }
             guard remaining.isEmpty else {
                 let rb = rollback(db)
                 lastError = "Trigger verification failed; still present: \(remaining.joined(separator: ", "))\(rb.map { " (rollback: \($0))" } ?? "")."
                 break
             }
             if let error = exec(db, "COMMIT") {
+                let busy = isBusyError(db)
+                let code = primaryErrorCode(db)
+                let perm = code == SQLITE_READONLY || code == SQLITE_PERM || isReadonlyOrPermissionFailure(error)
                 let rb = rollback(db)
                 lastError = "Could not commit trigger removal: \(error)\(rb.map { " (rollback: \($0))" } ?? "")."
-                break
+                lastPermissionFailure = perm
+                if !busy && !perm { break }
+                continue
             }
-            return (true, "Removed \(installed.count) bypass trigger(s) on \(target.label). Backup: Documents/ModBackups/MisDB/\(backup.name).")
+            return (true, "Removed \(installed.count) trigger(s) on \(target.label). Backup: Documents/ModBackups/MisDB/\(backup.name).")
         }
-        var message = "Could not remove mis.db bypass triggers on \(target.label): \(lastError ?? "unknown error")."
+        var message = "Could not remove mis.db triggers on \(target.label): \(lastError ?? "unknown error")."
         if lastPermissionFailure { message += " \(livePermissionSummary(target: target))." }
         message = annotate(message, with: writableNote)
         message += " Backup: Documents/ModBackups/MisDB/\(backup.name)."

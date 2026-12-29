@@ -5,6 +5,8 @@ struct ChecksSheet: View {
     @EnvironmentObject private var blacklist: BlacklistStore
     @Environment(\.dismiss) private var dismiss
     @State private var items: [CheckItem] = []
+    @State private var isRunning = false
+    @State private var runGeneration = 0
 
     var body: some View {
         ZStack {
@@ -24,25 +26,40 @@ struct ChecksSheet: View {
                     }
                     .padding(.top, 6)
 
-                    Text("A read-only snapshot of the device, exploit state and the three revocation lists. Nothing here changes the device.")
+                    Text("A read-only snapshot of the device, runtime state and revocation lists. Nothing here changes the device.")
                         .font(.system(size: 13))
                         .foregroundStyle(VColor.muted)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    VStack(spacing: 0) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                            CheckRow(item: item)
-                            if index < items.count - 1 {
-                                Rectangle()
-                                    .fill(VColor.stroke)
-                                    .frame(height: 1)
+                    if items.isEmpty && isRunning {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                                .tint(VColor.copper)
+                            Text("Running checks…")
+                                .font(.vsMono(11.5))
+                                .foregroundStyle(VColor.muted)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .panel(padding: 16)
+                    } else if !items.isEmpty {
+                        VStack(spacing: 0) {
+                            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                                CheckRow(item: item)
+                                if index < items.count - 1 {
+                                    Rectangle()
+                                        .fill(VColor.stroke)
+                                        .frame(height: 1)
+                                }
                             }
                         }
+                        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(VColor.panel))
+                        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
                     }
-                    .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(VColor.panel))
-                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
 
-                    ActionButton(title: "Run checks again", icon: "arrow.clockwise", filled: false) {
+                    ActionButton(title: isRunning ? "Checking…" : "Run checks again",
+                                 icon: "arrow.clockwise",
+                                 filled: false,
+                                 enabled: !isRunning) {
                         refresh()
                     }
                 }
@@ -55,20 +72,22 @@ struct ChecksSheet: View {
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .onAppear { refresh() }
+        .onDisappear { runGeneration += 1 }
     }
 
     private func refresh() {
-        access.refreshAttemptState()
+        guard !isRunning else { return }
+        runGeneration += 1
+        let gen = runGeneration
+        isRunning = true
+        let snapshot = DeviceChecks.AccessSnapshot(access: access)
         blacklist.refresh()
-        let snapshot = access
-        // mis.db status can open a kernel session; keep it off the main thread.
         DispatchQueue.global(qos: .userInitiated).async {
-            let mis = MisDBSQL.statuses()
-            let related = MisDBRelatedStores.inspect()
-            let legacy = MisDBRelatedStores.legacyProfileCount()
+            let collected = DeviceChecks.collect(snapshot: snapshot)
             DispatchQueue.main.async {
-                self.items = DeviceChecks.run(access: snapshot, misStatuses: mis,
-                                              relatedStores: related, legacyProfiles: legacy)
+                guard runGeneration == gen else { return }
+                items = collected
+                isRunning = false
             }
         }
     }

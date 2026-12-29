@@ -8,23 +8,16 @@ struct ContentView: View {
     @EnvironmentObject private var misdb: MisDBStore
     @EnvironmentObject private var prefs: PrefsStore
     @EnvironmentObject private var launchd: LaunchdStore
-    @EnvironmentObject private var appLimit: AppLimitStore
-    @EnvironmentObject private var passcodeTheme: PasscodeThemeStore
-    @EnvironmentObject private var cardOverwrite: CardOverwriteStore
-    @EnvironmentObject private var varClean: VarCleanStore
-    @EnvironmentObject private var systemTweaks: SystemTweaksStore
-    @EnvironmentObject private var daemonManager: DaemonManagerStore
-    @EnvironmentObject private var cacheCleaner: CacheCleanerStore
-    @EnvironmentObject private var deviceInfo: DeviceInfoStore
-    @EnvironmentObject private var backupBrowser: BackupBrowserStore
     @State private var showClearConfirm = false
     @State private var showMods = false
     @State private var showDeleteBackupsConfirm = false
+    @State private var pendingBlacklistRestore: BlacklistBackup?
     @State private var showPrepareConfirm = false
     @State private var showLog = false
     @State private var showChecks = false
     @State private var expandedID: String?
     @State private var logCopied = false
+    @State private var copyResetTask: Task<Void, Never>?
 
     var body: some View {
         ZStack {
@@ -51,12 +44,15 @@ struct ContentView: View {
             refreshModStates()
         }
         .onChange(of: access.isReady) { _, ready in
-            // The sandbox hides MobileIdentityData and /private/var until
-            // access is live, so re-read lists and mod state the moment it opens.
+            // Re-read lists and mod state the moment access opens.
             if ready {
+                MisDBLocations.invalidateDiscoveryCache()
                 blacklist.refresh()
                 refreshModStates()
             }
+        }
+        .onDisappear {
+            copyResetTask?.cancel()
         }
         .alert("Run Terminus?", isPresented: $showPrepareConfirm) {
             Button("Run Terminus", role: .destructive) {
@@ -90,26 +86,33 @@ struct ContentView: View {
         } message: {
             Text("The saved copies of the original blacklist lists are removed from Documents. The live lists on the device are not touched.")
         }
+        .confirmationDialog(
+            "Restore blacklist backup?",
+            isPresented: Binding(
+                get: { pendingBlacklistRestore != nil },
+                set: { if !$0 { pendingBlacklistRestore = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Restore backup", role: .destructive) {
+                if let backup = pendingBlacklistRestore {
+                    blacklist.restore(from: backup.url)
+                }
+                pendingBlacklistRestore = nil
+            }
+            Button("Cancel", role: .cancel) { pendingBlacklistRestore = nil }
+        } message: {
+            if let backup = pendingBlacklistRestore {
+                Text("Writes the backed-up plist files from \(backup.name) (\(backup.fileLabel)) back into MobileIdentityData and verifies read-back.")
+            } else {
+                Text("Restores the selected blacklist backup.")
+            }
+        }
         .sheet(isPresented: $showChecks) {
             ChecksSheet()
-                .environmentObject(access)
-                .environmentObject(blacklist)
         }
         .sheet(isPresented: $showMods, onDismiss: refreshModStates) {
             ModsSheet()
-                .environmentObject(access)
-                .environmentObject(misdb)
-                .environmentObject(prefs)
-                .environmentObject(launchd)
-                .environmentObject(appLimit)
-                .environmentObject(passcodeTheme)
-                .environmentObject(cardOverwrite)
-                .environmentObject(varClean)
-                .environmentObject(systemTweaks)
-                .environmentObject(daemonManager)
-                .environmentObject(cacheCleaner)
-                .environmentObject(deviceInfo)
-                .environmentObject(backupBrowser)
         }
     }
 
@@ -117,7 +120,6 @@ struct ContentView: View {
         misdb.refresh()
         prefs.refresh()
         launchd.refresh()
-        if access.isReady { appLimit.refresh() }
     }
 
     private var modsActiveCount: Int {
@@ -134,7 +136,7 @@ struct ContentView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                TagPill(text: "Terminus · iOS 27", tint: VColor.copper)
+                TagPill(text: "Terminus · iOS \(access.osVersion)", tint: VColor.copper)
                 if access.isReady {
                     TagPill(text: "Access live", tint: VColor.signal)
                         .transition(.opacity)
@@ -201,7 +203,8 @@ struct ContentView: View {
                 title: accessButtonTitle,
                 icon: access.isReady ? "checkmark.shield.fill" : "bolt.fill",
                 tint: access.isReady ? VColor.signal : VColor.copper,
-                enabled: !access.isReady && !access.isPreparing && access.supported && !access.attemptsBlocked
+                enabled: !access.isReady && !access.isPreparing && access.supported && !access.attemptsBlocked,
+                dimWhenDisabled: !access.isReady
             ) {
                 showPrepareConfirm = true
             }
@@ -288,25 +291,33 @@ struct ContentView: View {
                         .fill(VColor.stroke)
                         .frame(height: 1)
 
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 3) {
-                            if access.logs.isEmpty {
-                                Text("No log lines yet. Prepare access to see Terminus work.")
-                                    .font(.vsMono(11))
-                                    .foregroundStyle(VColor.muted)
-                            } else {
-                                ForEach(Array(access.logs.enumerated()), id: \.offset) { item in
-                                    Text(item.element)
-                                        .font(.vsMono(10.5))
-                                        .foregroundStyle(item.element.hasPrefix("—") ? VColor.copper : VColor.muted)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .fixedSize(horizontal: false, vertical: true)
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 3) {
+                                if access.logs.isEmpty {
+                                    Text("No log lines yet. Prepare access to see Terminus work.")
+                                        .font(.vsMono(11))
+                                        .foregroundStyle(VColor.muted)
+                                } else {
+                                    ForEach(Array(access.logs.enumerated()), id: \.offset) { item in
+                                        Text(item.element)
+                                            .font(.vsMono(10.5))
+                                            .foregroundStyle(item.element.hasPrefix("—") ? VColor.copper : VColor.muted)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .id(item.offset)
+                                    }
                                 }
                             }
+                            .padding(12)
                         }
-                        .padding(12)
+                        .frame(maxHeight: 170)
+                        .onChange(of: access.logs.count) { _, count in
+                            if count > 0 {
+                                proxy.scrollTo(count - 1, anchor: .bottom)
+                            }
+                        }
                     }
-                    .frame(maxHeight: 170)
                 }
                 .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.inset))
                 .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
@@ -333,7 +344,10 @@ struct ContentView: View {
     private func copyDiagnostics() {
         UIPasteboard.general.string = access.diagnosticsText()
         withAnimation(.easeOut(duration: 0.16)) { logCopied = true }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+        copyResetTask?.cancel()
+        copyResetTask = Task {
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
+            guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.2)) { logCopied = false }
         }
     }
@@ -500,7 +514,7 @@ struct ContentView: View {
                     } else {
                         ForEach(blacklist.backups) { backup in
                             Button("Restore \(backup.name) · \(backup.fileLabel)") {
-                                blacklist.restore(from: backup.url)
+                                pendingBlacklistRestore = backup
                             }
                         }
                         Divider()
@@ -535,12 +549,12 @@ struct ContentView: View {
 
     private var footer: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text("VESPER \(AccessModel.appVersion) · TERMINUS ANE PRIMITIVE · GPL-3.0")
-            Text("Exploit runs in-app only. Tokens and backups stay in this app's Documents folder.")
+            Text("VESPER \(AccessModel.appVersion) · TERMINUS ANE PRIMITIVE · AGPL-3.0")
+            Text("Runs in-app only. Tokens and backups stay in this app's Documents folder.")
         }
         .font(.vsMono(10))
         .tracking(0.6)
-        .foregroundStyle(VColor.muted.opacity(0.7))
+        .foregroundStyle(VColor.muted.opacity(0.85))
         .padding(.top, 4)
     }
 }
@@ -548,11 +562,13 @@ struct ContentView: View {
 // MARK: - Components
 
 struct ProgressRing: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let progress: Double
     let isReady: Bool
     let isBusy: Bool
 
     var body: some View {
+        let pct = Int((progress * 100).rounded())
         ZStack {
             Circle()
                 .stroke(VColor.stroke, lineWidth: 6)
@@ -561,8 +577,8 @@ struct ProgressRing: View {
                 .stroke(isReady ? VColor.signal : VColor.copper,
                         style: StrokeStyle(lineWidth: 6, lineCap: .round))
                 .rotationEffect(.degrees(-90))
-                .animation(.easeOut(duration: 0.45), value: progress)
-                .animation(.easeOut(duration: 0.45), value: isReady)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.45), value: progress)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.45), value: isReady)
 
             if isReady {
                 Image(systemName: "checkmark")
@@ -571,19 +587,19 @@ struct ProgressRing: View {
                     .transition(.scale.combined(with: .opacity))
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 1) {
-                    Text("\(Int((progress * 100).rounded()))")
+                    Text("\(pct)")
                         .font(.vsMono(19, weight: .semibold))
                         .foregroundStyle(VColor.text)
                     Text("%")
                         .font(.vsMono(10, weight: .medium))
                         .foregroundStyle(VColor.muted)
                 }
-                .animation(.easeOut(duration: 0.3), value: progress)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.3), value: progress)
             }
         }
         .frame(width: VMetric.ring, height: VMetric.ring)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(isReady ? "Access ready" : (isBusy ? "Preparing, \(Int(progress * 100)) percent" : "Access not prepared"))
+        .accessibilityLabel(isReady ? "Access ready" : (isBusy ? "Preparing, \(pct) percent" : "Access not prepared"))
     }
 }
 

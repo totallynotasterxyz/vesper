@@ -58,16 +58,24 @@ extension MisDBSQL {
         }
         guard let handle = sqlite3_backup_init(dst, "main", src, "main") else {
             let message = "backup init: source \(lastError(src)); destination \(lastError(dst))"
-            let code = primaryErrorCode(src)
-            let perm = code == SQLITE_READONLY || code == SQLITE_PERM || isReadonlyOrPermissionFailure(message)
-            let busy = code == SQLITE_BUSY || code == SQLITE_LOCKED
+            let srcCode = primaryErrorCode(src)
+            let dstCode = primaryErrorCode(dst)
+            let perm = srcCode == SQLITE_READONLY || srcCode == SQLITE_PERM ||
+                dstCode == SQLITE_READONLY || dstCode == SQLITE_PERM ||
+                isReadonlyOrPermissionFailure(message)
+            let busy = srcCode == SQLITE_BUSY || srcCode == SQLITE_LOCKED ||
+                dstCode == SQLITE_BUSY || dstCode == SQLITE_LOCKED
             return BackupAttempt(error: message, retryable: perm || busy, readonlyOrPermission: perm, busy: busy)
         }
         var stepError: String?
+        var completed = false
         var sawBusy = false
         for _ in 0..<12 {
             let rc = sqlite3_backup_step(handle, -1)
-            if rc == SQLITE_DONE { break }
+            if rc == SQLITE_DONE {
+                completed = true
+                break
+            }
             if rc == SQLITE_OK { continue }
             if rc == SQLITE_BUSY || rc == SQLITE_LOCKED {
                 sawBusy = true
@@ -78,16 +86,23 @@ extension MisDBSQL {
             break
         }
         let finishRC = sqlite3_backup_finish(handle)
-        if stepError == nil && finishRC != SQLITE_DONE && finishRC != SQLITE_OK {
-            stepError = "backup finish: source \(lastError(src)); destination \(lastError(dst))"
-        }
-        if stepError == nil && sawBusy && finishRC == SQLITE_DONE {
-            // A completed backup after busy retries is fine.
+        if stepError == nil && (!completed || (finishRC != SQLITE_DONE && finishRC != SQLITE_OK)) {
+            if !completed {
+                stepError = sawBusy
+                    ? "backup did not finish (database busy/locked)"
+                    : "backup did not reach SQLITE_DONE (finish rc=\(finishRC))"
+            } else {
+                stepError = "backup finish: source \(lastError(src)); destination \(lastError(dst))"
+            }
         }
         if let stepError {
-            let code = primaryErrorCode(src)
-            let perm = code == SQLITE_READONLY || code == SQLITE_PERM || isReadonlyOrPermissionFailure(stepError)
-            let busy = code == SQLITE_BUSY || code == SQLITE_LOCKED || sawBusy
+            let srcCode = primaryErrorCode(src)
+            let dstCode = primaryErrorCode(dst)
+            let perm = srcCode == SQLITE_READONLY || srcCode == SQLITE_PERM ||
+                dstCode == SQLITE_READONLY || dstCode == SQLITE_PERM ||
+                isReadonlyOrPermissionFailure(stepError)
+            let busy = srcCode == SQLITE_BUSY || srcCode == SQLITE_LOCKED ||
+                dstCode == SQLITE_BUSY || dstCode == SQLITE_LOCKED || sawBusy
             return BackupAttempt(error: stepError, retryable: perm || busy, readonlyOrPermission: perm, busy: busy)
         }
         if removeDestination {
@@ -103,7 +118,7 @@ extension MisDBSQL {
         } else {
             // Restore target is live and may be held open by a daemon; a
             // busy checkpoint is not a failed restore. Writers see the WAL.
-            _ = checkpoint(dst, mode: "PASSIVE")
+            _ = checkpoint(dst, mode: .passive)
         }
         closeDest = false
         closeSrc = false
@@ -133,7 +148,6 @@ extension MisDBSQL {
         var sourceReadonly = true
         var lastError: String?
         var lastPerm = false
-        var lastBusy = false
         for attempt in 0..<4 {
             if attempt > 0 {
                 _ = ensureSandboxAccess()
@@ -151,18 +165,10 @@ extension MisDBSQL {
                                        createDestination: createDestination,
                                        sourceReadonly: sourceReadonly)
             if result.error == nil {
-                if removeDestination && createDestination {
-                    if let verifyError = verifyDatabase(destinationPath) {
-                        removeDatabaseFiles(at: destinationPath)
-                        return "created backup failed verification: \(verifyError)"
-                    }
-                }
                 return nil
             }
             lastError = result.error
             lastPerm = result.readonlyOrPermission
-            _ = lastBusy
-            lastBusy = result.busy
             if !result.retryable { break }
         }
         if removeDestination { removeDatabaseFiles(at: destinationPath) }
@@ -172,16 +178,34 @@ extension MisDBSQL {
     static func backupDatabase(from sourcePath: String, to destinationPath: String,
                                removeDestination: Bool = true,
                                target: MisDBTarget? = nil) -> String? {
-        let windowTarget = target ?? (destinationPath.hasPrefix("/private/var/MobileDevice/")
-            ? targetForDestination(destinationPath) : .primary)
+        let windowTarget: MisDBTarget
+        if let target {
+            windowTarget = target
+        } else if destinationPath.hasPrefix("/private/var/MobileDevice/") {
+            windowTarget = targetForDestination(destinationPath)
+        } else if sourcePath.hasPrefix("/private/var/MobileDevice/") {
+            windowTarget = targetForDestination(sourcePath)
+        } else {
+            windowTarget = .primary
+        }
         let entered = withWindowRequired(target: windowTarget) { () -> String? in
-            backupDatabaseCore(from: sourcePath, to: destinationPath,
-                               removeDestination: removeDestination,
-                               createDestination: removeDestination,
-                               target: windowTarget)
+            if let error = backupDatabaseCore(from: sourcePath, to: destinationPath,
+                                              removeDestination: removeDestination,
+                                              createDestination: removeDestination,
+                                              target: windowTarget) {
+                return error
+            }
+            if removeDestination {
+                if let verifyError = verifyDatabase(destinationPath) {
+                    removeDatabaseFiles(at: destinationPath)
+                    return "created backup failed verification: \(verifyError)"
+                }
+            }
+            return nil
         }
         if entered.status < 0 { return windowUnavailableMessage() }
-        return entered.value ?? "backup failed"
+        guard let result = entered.value else { return "backup failed" }
+        return result
     }
 
     // MARK: - Backups
@@ -190,24 +214,58 @@ extension MisDBSQL {
         backupFile.deletingLastPathComponent().appendingPathComponent("manifest.plist")
     }
 
+    private struct HashCacheKey: Hashable {
+        let dev: dev_t
+        let ino: ino_t
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+    }
+
+    private static let hashCacheLock = NSLock()
+    private static var hashCache: [HashCacheKey: String] = [:]
+
     private static func sha256Hex(_ path: String) -> String? {
-        let url = URL(fileURLWithPath: path)
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0, st.st_size <= MisDBInspector.maxDatabaseBytes else { return nil }
+        let key = HashCacheKey(dev: st.st_dev, ino: st.st_ino, size: Int64(st.st_size),
+                               mtimeSec: st.st_mtimespec.tv_sec, mtimeNsec: st.st_mtimespec.tv_nsec)
+        hashCacheLock.lock()
+        let cached = hashCache[key]
+        hashCacheLock.unlock()
+        if let cached { return cached }
+
         var hasher = SHA256()
-        do {
-            while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
-                hasher.update(data: chunk)
+        var buffer = [UInt8](repeating: 0, count: 1 << 20)
+        while true {
+            let n = buffer.withUnsafeMutableBytes { raw -> ssize_t in
+                guard let base = raw.baseAddress else { return -1 }
+                return read(fd, base, raw.count)
             }
-        } catch {
-            return nil
+            if n < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if n == 0 { break }
+            buffer.withUnsafeBytes { raw in
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: raw.prefix(n)))
+            }
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        let hex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        hashCacheLock.lock()
+        if hashCache.count > 128 { hashCache.removeAll(keepingCapacity: true) }
+        hashCache[key] = hex
+        hashCacheLock.unlock()
+        return hex
     }
 
     private static func readManifest(for backupFile: URL) -> (path: String, label: String, sha256: String?)? {
         let url = manifestURL(for: backupFile)
-        guard let data = try? Data(contentsOf: url),
+        guard let data = try? FileTools.readRegularNoFollow(url.path, maxBytes: 1_048_576),
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil),
               let dict = plist as? [String: Any],
               let rawPath = dict["path"] as? String,
@@ -268,9 +326,6 @@ extension MisDBSQL {
     }
 
     static func backupLiveDetailedUnlocked(target: MisDBTarget) -> (backup: MisDBBackup?, error: String?) {
-        guard FileManager.default.fileExists(atPath: target.path) else {
-            return (nil, "mis.db was not found at \(target.path)")
-        }
         _ = ensureSandboxAccess()
         let entered = withWindowRequired(target: target) {
             backupLiveDetailedBody(target: target)
@@ -278,13 +333,13 @@ extension MisDBSQL {
         guard let result = entered.value else {
             return (nil, windowUnavailableMessage())
         }
-        if entered.status < 0, result.backup == nil {
-            return (nil, "\(result.error ?? "backup failed") \(windowUnavailableMessage())")
-        }
         return result
     }
 
-    private static func backupLiveDetailedBody(target: MisDBTarget) -> (backup: MisDBBackup?, error: String?) {
+    static func backupLiveDetailedBody(target: MisDBTarget) -> (backup: MisDBBackup?, error: String?) {
+        guard FileManager.default.fileExists(atPath: target.path) else {
+            return (nil, "mis.db was not found at \(target.path)")
+        }
         if let fileError = MisDBInspector.isRegularSafeFile(target.path) {
             return (nil, fileError)
         }
@@ -352,13 +407,17 @@ extension MisDBSQL {
         }
     }
 
-    /// Compatibility entry point. Now produces a self-contained verified
+    /// Compatibility entry point. Produces a self-contained verified
     /// backup via SQLite's online backup API (never a raw file copy).
     static func rawSnapshotBackup(to dir: URL) -> String? {
         serialized {
+            _ = ensureSandboxAccess()
             if FileTools.ensureDirectory(dir) != nil { return "could not create snapshot folder" }
             let dest = dir.appendingPathComponent("mis.db")
             let entered = withWindowRequired(target: .primary) { () -> String? in
+                if let fileError = MisDBInspector.isRegularSafeFile(MisDBTarget.primaryPath) {
+                    return fileError
+                }
                 let error = backupDatabaseCore(from: MisDBTarget.primaryPath, to: dest.path,
                                                removeDestination: true, createDestination: true,
                                                target: .primary)
@@ -366,9 +425,16 @@ extension MisDBSQL {
                     removeDatabaseFiles(at: dest.path)
                     return error
                 }
-                if let verifyError = verifyDatabase(dest.path) {
+                let verified = MisDBInspector.verify(dest.path)
+                guard let schema = verified.schema else {
                     removeDatabaseFiles(at: dest.path)
-                    return verifyError
+                    return verified.error ?? "backup verification failed"
+                }
+                if let size = statSize(dest.path) {
+                    if let manifestErr = writeManifest(in: dir, target: .primary, schema: schema, byteCount: size) {
+                        removeDatabaseFiles(at: dest.path)
+                        return manifestErr
+                    }
                 }
                 return nil
             }
@@ -378,32 +444,34 @@ extension MisDBSQL {
     }
 
     static func listBackups() -> [MisDBBackup] {
-        let fm = FileManager.default
-        let root = FileTools.backupFolder(for: "MisDB")
-        guard let dirs = try? fm.contentsOfDirectory(
-            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
-        ) else { return [] }
-        return dirs
-            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
-            .compactMap { dir -> MisDBBackup? in
-                let db = dir.appendingPathComponent("mis.db")
-                guard fm.fileExists(atPath: db.path) else { return nil }
-                var st = stat()
-                guard lstat(db.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
-                let manifest = readManifest(for: db)
-                let verified: Bool
-                if let manifest, st.st_size <= MisDBInspector.maxDatabaseBytes,
-                   let expected = manifest.sha256 {
-                    verified = sha256Hex(db.path) == expected
-                } else {
-                    verified = false
+        serialized {
+            let fm = FileManager.default
+            let root = FileTools.backupFolder(for: "MisDB")
+            guard let dirs = try? fm.contentsOfDirectory(
+                at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+            ) else { return [] }
+            return dirs
+                .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+                .compactMap { dir -> MisDBBackup? in
+                    let db = dir.appendingPathComponent("mis.db")
+                    guard fm.fileExists(atPath: db.path) else { return nil }
+                    var st = stat()
+                    guard lstat(db.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+                    let manifest = readManifest(for: db)
+                    let verified: Bool
+                    if let manifest, st.st_size <= MisDBInspector.maxDatabaseBytes,
+                       let expected = manifest.sha256, !expected.isEmpty {
+                        verified = sha256Hex(db.path) == expected
+                    } else {
+                        verified = false
+                    }
+                    return MisDBBackup(url: db, byteCount: Int(st.st_size),
+                                       path: manifest?.path ?? dbPath,
+                                       locationLabel: manifest?.label ?? "Primary",
+                                       verified: verified)
                 }
-                return MisDBBackup(url: db, byteCount: Int(st.st_size),
-                                   path: manifest?.path ?? dbPath,
-                                   locationLabel: manifest?.label ?? "Primary",
-                                   verified: verified)
-            }
-            .sorted { $0.name > $1.name }
+                .sorted { $0.name > $1.name }
+        }
     }
 
     private static func allowedRestoreTargets() -> [MisDBTarget] {
@@ -414,6 +482,30 @@ extension MisDBSQL {
             }
         }
         return targets
+    }
+
+    private static func isLegacyPrimaryBackupFolder(_ name: String) -> Bool {
+        // Pre-1.4.9 backups had timestamp-only names (yyyy-MM-dd_HH-mm-ss[-N])
+        // with no location suffix and no manifest.plist.
+        let pattern = #"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(-\d{1,2})?$"#
+        return name.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    private static func verifyDatabaseWithBusyRetry(_ path: String) -> String? {
+        var lastErr: String?
+        for attempt in 0..<3 {
+            if let err = verifyDatabase(path) {
+                lastErr = err
+                let lower = err.lowercased()
+                if (lower.contains("locked") || lower.contains("busy")) && attempt < 2 {
+                    Thread.sleep(forTimeInterval: 0.25)
+                    continue
+                }
+                return err
+            }
+            return nil
+        }
+        return lastErr
     }
 
     static func restore(from backupURL: URL) -> (ok: Bool, message: String) {
@@ -430,32 +522,33 @@ extension MisDBSQL {
             if let error = verifyDatabase(source) {
                 return (false, error)
             }
-            let manifest = readManifest(for: URL(fileURLWithPath: source))
-            if let expected = manifest?.sha256, sha256Hex(source) != expected {
-                return (false, "Backup integrity check failed (SHA-256 mismatch); refusing to restore.")
+            let sourceFileURL = URL(fileURLWithPath: source)
+            let backupName = sourceFileURL.deletingLastPathComponent().lastPathComponent
+            let manifestExists = FileManager.default.fileExists(atPath: manifestURL(for: sourceFileURL).path)
+            let manifest = readManifest(for: sourceFileURL)
+            let desiredPath: String
+            if let manifest {
+                guard let expected = manifest.sha256, !expected.isEmpty else {
+                    return (false, "Backup manifest is missing its SHA-256 digest; refusing to restore.")
+                }
+                guard sha256Hex(source) == expected else {
+                    return (false, "Backup integrity check failed (SHA-256 mismatch); refusing to restore.")
+                }
+                desiredPath = manifest.path
+            } else if !manifestExists && isLegacyPrimaryBackupFolder(backupName) {
+                desiredPath = dbPath
+            } else {
+                return (false, "Backup manifest is missing or unreadable; refusing to restore an unverified backup.")
             }
-            let desiredPath = manifest?.path ?? dbPath
             guard let target = allowedRestoreTargets().first(where: { $0.path == desiredPath }) else {
                 return (false, "Backup targets an unknown mis.db location (\(desiredPath)).")
             }
-            guard FileManager.default.fileExists(atPath: target.path) else {
-                return (false, "No live mis.db exists at \(target.path); refusing to create one.")
-            }
-            if let fileError = MisDBInspector.isRegularSafeFile(target.path) {
-                return (false, "Refusing to replace mis.db: \(fileError).")
-            }
-            if let srcPage = pageSize(source), let dstPage = pageSize(target.path), srcPage != dstPage {
-                return (false, "Backup page size (\(srcPage)) differs from live mis.db (\(dstPage)); not restored.")
-            }
             _ = ensureSandboxAccess()
             let entered = withWindowRequired(target: target) {
-                restoreBody(source: source, target: target, backupName: URL(fileURLWithPath: source).deletingLastPathComponent().lastPathComponent)
+                restoreBody(source: source, target: target, backupName: backupName)
             }
             guard let result = entered.value else {
                 return (false, windowUnavailableMessage())
-            }
-            if entered.status < 0, !result.ok {
-                return (false, "\(result.message) \(windowUnavailableMessage())")
             }
             return result
         }
@@ -463,8 +556,20 @@ extension MisDBSQL {
 
     private static func restoreBody(source: String, target: MisDBTarget,
                                     backupName: String) -> (ok: Bool, message: String) {
+        guard FileManager.default.fileExists(atPath: target.path) else {
+            return (false, "No live mis.db exists at \(target.path); refusing to create one.")
+        }
+        if let fileError = MisDBInspector.isRegularSafeFile(target.path) {
+            return (false, "Refusing to replace mis.db: \(fileError).")
+        }
+        guard let srcPage = pageSize(source) else {
+            return (false, "Could not inspect backup page size; refusing to restore.")
+        }
+        if let dstPage = pageSize(target.path), srcPage != dstPage {
+            return (false, "Backup page size (\(srcPage)) differs from live mis.db (\(dstPage)); not restored.")
+        }
         let ownNote = ensureLiveWritableBody(target: target, force: false)
-        let safety = backupLiveDetailedUnlocked(target: target)
+        let safety = backupLiveDetailedBody(target: target)
         guard let safetyBackup = safety.backup else {
             return (false, annotate(
                 "Restore cancelled: could not back up the current mis.db first (\(safety.error ?? "unknown error")).",
@@ -477,18 +582,18 @@ extension MisDBSQL {
                                               removeDestination: false, createDestination: false,
                                               target: target)
             let rollbackNote: String
-            if rollback == nil && verifyDatabase(target.path) == nil {
+            if rollback == nil && verifyDatabaseWithBusyRetry(target.path) == nil {
                 rollbackNote = " The previous database was restored from the safety backup and verified."
             } else {
                 rollbackNote = " Rolling back from the safety backup also failed (\(rollback ?? "verification failed")); restore it manually from \(safetyBackup.url.path)."
             }
             return (false, annotate("Restore failed: \(error). \(livePermissionSummary(target: target)).\(rollbackNote)", with: ownNote))
         }
-        if let error = verifyDatabase(target.path) {
+        if let error = verifyDatabaseWithBusyRetry(target.path) {
             let rollback = backupDatabaseCore(from: safetyBackup.url.path, to: target.path,
                                               removeDestination: false, createDestination: false,
                                               target: target)
-            let rollbackVerified = rollback == nil && verifyDatabase(target.path) == nil
+            let rollbackVerified = rollback == nil && verifyDatabaseWithBusyRetry(target.path) == nil
             let rollbackNote = rollbackVerified
                 ? " The previous database was restored from the safety backup and verified."
                 : " Rolling back from the safety backup failed; restore it manually from \(safetyBackup.url.path)."

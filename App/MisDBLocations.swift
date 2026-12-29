@@ -125,37 +125,64 @@ enum MisDBInspector {
         return Data(header) == Data("SQLite format 3\0".utf8)
     }
 
-    static func introspect(_ db: OpaquePointer) -> MisDBSchema {
-        let (rows, _) = MisDBSQL.queryStrings(
+    static func introspectChecked(_ db: OpaquePointer) -> (schema: MisDBSchema, error: String?) {
+        let (rows, tableErr) = MisDBSQL.queryStrings(
             db, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        if let tableErr {
+            return (MisDBSchema(tables: [:], schemaVersion: nil), tableErr)
+        }
         var tables: [String: [String]] = [:]
         for table in rows {
             let lowered = table.lowercased()
             var columns: [String] = []
             var stmt: OpaquePointer?
             let sql = "PRAGMA table_info(\"\(table.replacingOccurrences(of: "\"", with: "\"\""))\")"
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-                while sqlite3_step(stmt) == SQLITE_ROW {
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                return (MisDBSchema(tables: tables, schemaVersion: nil), MisDBSQL.lastError(db))
+            }
+            defer { sqlite3_finalize(stmt) }
+            while true {
+                let rc = sqlite3_step(stmt)
+                if rc == SQLITE_ROW {
                     if let raw = sqlite3_column_text(stmt, 1) {
                         columns.append(String(cString: raw).lowercased())
                     }
+                } else if rc == SQLITE_DONE {
+                    break
+                } else {
+                    return (MisDBSchema(tables: tables, schemaVersion: nil), MisDBSQL.lastError(db))
                 }
             }
-            if let stmt { sqlite3_finalize(stmt) }
             tables[lowered] = columns
         }
         var version: String?
         if let cols = tables["settings"] {
             if cols.contains("name") && cols.contains("value") {
-                version = MisDBSQL.textScalar(db, "SELECT value FROM settings WHERE name = 'databaseSchemaVersion' LIMIT 1")
+                let first = MisDBSQL.queryText(db, "SELECT value FROM settings WHERE name = 'databaseSchemaVersion' LIMIT 1")
+                if let err = first.error {
+                    return (MisDBSchema(tables: tables, schemaVersion: nil), err)
+                }
+                version = first.value
                 if version == nil {
-                    version = MisDBSQL.textScalar(db, "SELECT value FROM settings WHERE lower(name) = 'databaseschemaversion' LIMIT 1")
+                    let second = MisDBSQL.queryText(db, "SELECT value FROM settings WHERE lower(name) = 'databaseschemaversion' LIMIT 1")
+                    if let err = second.error {
+                        return (MisDBSchema(tables: tables, schemaVersion: nil), err)
+                    }
+                    version = second.value
                 }
             } else if cols.contains("databaseschemaversion") {
-                version = MisDBSQL.textScalar(db, "SELECT databaseSchemaVersion FROM settings LIMIT 1")
+                let res = MisDBSQL.queryText(db, "SELECT databaseSchemaVersion FROM settings LIMIT 1")
+                if let err = res.error {
+                    return (MisDBSchema(tables: tables, schemaVersion: nil), err)
+                }
+                version = res.value
             }
         }
-        return MisDBSchema(tables: tables, schemaVersion: version)
+        return (MisDBSchema(tables: tables, schemaVersion: version), nil)
+    }
+
+    static func introspect(_ db: OpaquePointer) -> MisDBSchema {
+        introspectChecked(db).schema
     }
 
     /// Full verification returning the schema on success.
@@ -179,7 +206,11 @@ enum MisDBInspector {
         guard fkError == nil, fkRows.isEmpty else {
             return (nil, "Backup rejected: foreign_key_check reported \(fkError ?? "\(fkRows.count) orphaned row(s)").")
         }
-        let schema = introspect(db)
+        let inspected = introspectChecked(db)
+        if let introspectErr = inspected.error {
+            return (nil, "Backup rejected: schema introspection failed (\(introspectErr)).")
+        }
+        let schema = inspected.schema
         guard schema.recognizable else {
             return (nil, "Backup rejected: missing profiles/online_auth schema.")
         }
@@ -223,7 +254,7 @@ enum MisDBBypassPlanner {
         ("trusted_profiles", "trigger_block_delete_trusted_profiles")
     ]
 
-    private static let forcedAuth: [(column: String, value: String)] = [
+    static let forcedAuth: [(column: String, value: String)] = [
         ("grace_period", "2147483647"),
         ("last_success_monotonic_time", "9223372036854775807"),
         ("last_success_reset_count", "0"),
@@ -263,16 +294,15 @@ enum MisDBBypassPlanner {
             AFTER INSERT ON online_auth
             WHEN \(whenSQL)
             BEGIN
-                UPDATE online_auth SET \(setSQL) WHERE uuid = NEW.uuid;
+                UPDATE online_auth SET \(setSQL) WHERE rowid = NEW.rowid;
             END
             """))
             out.append(MisDBTrigger(name: "trigger_update_bypass_ppq", sql: """
             CREATE TRIGGER trigger_update_bypass_ppq
-            BEFORE UPDATE ON online_auth
+            AFTER UPDATE ON online_auth
             WHEN \(whenSQL)
             BEGIN
-                UPDATE online_auth SET \(setSQL) WHERE uuid = NEW.uuid;
-                SELECT RAISE(IGNORE);
+                UPDATE online_auth SET \(setSQL) WHERE rowid = NEW.rowid;
             END
             """))
         }
@@ -313,16 +343,15 @@ enum MisDBBypassPlanner {
             WHEN \(whenSQL)
             BEGIN
                 \(teamInsert)
-                UPDATE profiles SET expires = 9223372036854775807, is_for_all_devices = 1\(localSet) WHERE uuid = NEW.uuid;
+                UPDATE profiles SET expires = 9223372036854775807, is_for_all_devices = 1\(localSet) WHERE rowid = NEW.rowid;
             END
             """))
             out.append(MisDBTrigger(name: "trigger_update_bypass_profiles", sql: """
             CREATE TRIGGER trigger_update_bypass_profiles
-            BEFORE UPDATE ON profiles
+            AFTER UPDATE ON profiles
             WHEN \(whenSQL)
             BEGIN
-                UPDATE profiles SET expires = 9223372036854775807, is_for_all_devices = 1\(localSet) WHERE uuid = NEW.uuid;
-                SELECT RAISE(IGNORE);
+                UPDATE profiles SET expires = 9223372036854775807, is_for_all_devices = 1\(localSet) WHERE rowid = NEW.rowid;
             END
             """))
         }
@@ -363,6 +392,8 @@ enum MisDBBypassPlanner {
             statements.append("DELETE FROM online_auth WHERE is_rejected != 0 OR is_rejected_by_whole_profile != 0;")
         } else if authColumns.contains("is_rejected") {
             statements.append("DELETE FROM online_auth WHERE is_rejected != 0;")
+        } else if authColumns.contains("is_rejected_by_whole_profile") {
+            statements.append("DELETE FROM online_auth WHERE is_rejected_by_whole_profile != 0;")
         }
         let forced = forcedAuth.filter { authColumns.contains($0.column) }
         if !forced.isEmpty {
@@ -533,11 +564,6 @@ enum MisDBLocations {
         for target in known where target != .primary {
             append(target, mustExist: true)
         }
-        for alias in aliasPaths {
-            guard let resolved = resolveAlias(alias.path) else { continue }
-            let target = MisDBTarget(path: resolved, id: alias.id, label: alias.label)
-            append(target, mustExist: true)
-        }
         for found in discover() {
             guard !seenPaths.contains(found.path) else { continue }
             if let key = inodeKey(found.path) {
@@ -564,14 +590,31 @@ enum MisDBLocations {
     private static let groupProbeLock = NSLock()
     private static var cachedGroupTargets: [MisDBTarget]?
 
+    static func invalidateDiscoveryCache() {
+        groupProbeLock.lock()
+        cachedGroupTargets = nil
+        groupProbeLock.unlock()
+    }
+
+    private static func stableID(prefix: String, path: String) -> String {
+        var hash: UInt64 = 14695981039346656037
+        for byte in path.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        return "\(prefix)-\(String(format: "%08llx", hash & 0xFFFF_FFFF))"
+    }
+
     private static func probeGroupContainers() -> [MisDBTarget] {
         groupProbeLock.lock()
         defer { groupProbeLock.unlock() }
         if let cached = cachedGroupTargets { return cached }
         var found: [MisDBTarget] = []
+        var enumeratedAnyRoot = false
         let fm = FileManager.default
         outer: for root in groupRoots {
             guard let names = try? fm.contentsOfDirectory(atPath: root) else { continue }
+            enumeratedAnyRoot = true
             for group in names.sorted().prefix(800) {
                 guard !group.hasPrefix(".") else { continue }
                 let groupDir = (root as NSString).appendingPathComponent(group)
@@ -582,12 +625,14 @@ enum MisDBLocations {
                     guard isUsableDatabase(path) else { continue }
                     let short = path.replacingOccurrences(of: "/private/var/containers/Shared/", with: "Shared/")
                         .replacingOccurrences(of: "/private/var/mobile/Containers/Shared/", with: "Shared/")
-                    found.append(MisDBTarget(path: path, id: "group-\(found.count)", label: short))
+                    found.append(MisDBTarget(path: path, id: stableID(prefix: "group", path: path), label: short))
                     if found.count >= 32 { break outer }
                 }
             }
         }
-        cachedGroupTargets = found
+        if enumeratedAnyRoot {
+            cachedGroupTargets = found
+        }
         return found
     }
 
@@ -608,13 +653,13 @@ enum MisDBLocations {
             }
             candidates += 1
             seenPaths.insert(path)
-            found.append(MisDBTarget(path: path, id: "found-\(found.count)", label: label))
+            found.append(MisDBTarget(path: path, id: stableID(prefix: "found", path: path), label: label))
         }
         for root in scanRoots {
             guard visited < maxVisited else { break }
             let rootURL = URL(fileURLWithPath: root.path, isDirectory: true)
-            var rootIsDir: ObjCBool = false
-            guard fm.fileExists(atPath: root.path, isDirectory: &rootIsDir), rootIsDir.boolValue else { continue }
+            var rootStat = stat()
+            guard lstat(root.path, &rootStat) == 0, (rootStat.st_mode & S_IFMT) == S_IFDIR else { continue }
             let rootDepth = root.path.split(separator: "/").count
             let keys: [URLResourceKey] = [.isSymbolicLinkKey, .isRegularFileKey, .isDirectoryKey, .nameKey]
             guard let enumerator = fm.enumerator(at: rootURL, includingPropertiesForKeys: keys,

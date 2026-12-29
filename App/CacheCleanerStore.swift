@@ -90,10 +90,11 @@ enum CacheCleanerOps {
             let full = (path as NSString).appendingPathComponent(rel)
             var cst = stat()
             guard lstat(full, &cst) == 0 else { continue }
-            let kind = cst.st_mode & 0o170000
-            if kind == 0o040000 {
+            let kind = cst.st_mode & S_IFMT
+            if kind == S_IFLNK {
                 enumerator.skipDescendants()
-            } else if kind == 0o100000 {
+                continue
+            } else if kind == S_IFREG {
                 total += Int64(cst.st_size)
                 files += 1
             }
@@ -112,13 +113,24 @@ enum CacheCleanerOps {
     /// Returns nil when the process list cannot be read.
     static func runningProcessNames() -> Set<String>? {
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
-        var size = 0
-        guard sysctl(&mib, 4, nil, &size, nil, 0) == 0, size > 0 else { return nil }
-        let count = size / MemoryLayout<kinfo_proc>.stride
-        guard count > 0 else { return [] }
-        var procs = [kinfo_proc](repeating: kinfo_proc(), count: count)
-        guard sysctl(&mib, 4, &procs, &size, nil, 0) == 0 else { return nil }
-        let actual = min(size / MemoryLayout<kinfo_proc>.stride, count)
+        var procs: [kinfo_proc] = []
+        var actual = -1
+        for _ in 0..<4 {
+            var size = 0
+            guard sysctl(&mib, 4, nil, &size, nil, 0) == 0, size > 0 else { return nil }
+            let padded = size + max(size / 4, MemoryLayout<kinfo_proc>.stride * 16)
+            let count = padded / MemoryLayout<kinfo_proc>.stride
+            guard count > 0 else { return [] }
+            procs = [kinfo_proc](repeating: kinfo_proc(), count: count)
+            var outSize = count * MemoryLayout<kinfo_proc>.stride
+            errno = 0
+            if sysctl(&mib, 4, &procs, &outSize, nil, 0) == 0 {
+                actual = min(outSize / MemoryLayout<kinfo_proc>.stride, count)
+                break
+            }
+            if errno != ENOMEM { return nil }
+        }
+        guard actual >= 0 else { return nil }
         var names = Set<String>()
         for i in 0..<actual {
             var cName = procs[i].kp_proc.p_comm
@@ -134,15 +146,12 @@ enum CacheCleanerOps {
 
     private static func isActive(identifier: String, running: Set<String>?) -> Bool {
         guard let running else { return true }
-        // p_comm holds at most MAXCOMLEN (16) characters of the executable
-        // name. Without the bundle's executable name, match the last bundle-id
-        // component (e.g. com.burbn.instagram -> instagram) case-insensitively,
-        // including the truncated p_comm prefix.
         let parts = identifier.lowercased().split(separator: ".")
         guard let last = parts.last, last.count >= 3 else { return false }
         let candidate = String(last)
-        let prefix = String(candidate.prefix(Int(MAXCOMLEN) - 1))
+        let prefix = String(candidate.prefix(Int(MAXCOMLEN)))
         if running.contains(prefix) || running.contains(candidate) { return true }
+        guard prefix.count >= 6 else { return false }
         return running.contains(where: { $0.count >= 6 && (candidate.hasPrefix($0) || $0.hasPrefix(prefix)) })
     }
 
@@ -206,20 +215,28 @@ enum CacheCleanerOps {
         guard lstat(path, &st) == 0 else {
             return ([], errno == ENOENT ? nil : "\((path as NSString).lastPathComponent): \(String(cString: strerror(errno)))")
         }
-        let mode = st.st_mode & 0o170000
-        if mode == 0o040000 {
+        let mode = st.st_mode & S_IFMT
+        if mode == S_IFDIR {
+            let children: [String]
             do {
-                let children = try FileManager.default.contentsOfDirectory(atPath: path)
-                for child in children {
-                    let full = (path as NSString).appendingPathComponent(child)
-                    let nested = removals(under: full, includeSelf: true)
-                    out.append(contentsOf: nested.paths)
-                    if firstError == nil, let err = nested.error { firstError = err }
-                }
+                children = try FileManager.default.contentsOfDirectory(atPath: path)
             } catch {
-                if firstError == nil {
-                    firstError = "\((path as NSString).lastPathComponent): \(error.localizedDescription)"
+                _ = FileTools.makeReadable([path])
+                do {
+                    children = try FileManager.default.contentsOfDirectory(atPath: path)
+                } catch let second {
+                    if firstError == nil {
+                        firstError = "\((path as NSString).lastPathComponent): \(second.localizedDescription)"
+                    }
+                    if includeSelf { out.append(path) }
+                    return (out, firstError)
                 }
+            }
+            for child in children {
+                let full = (path as NSString).appendingPathComponent(child)
+                let nested = removals(under: full, includeSelf: true)
+                out.append(contentsOf: nested.paths)
+                if firstError == nil, let err = nested.error { firstError = err }
             }
             if includeSelf { out.append(path) }
             return (out, firstError)
@@ -239,7 +256,7 @@ enum CacheCleanerOps {
             if let error = FileTools.removeItem(atPath: item.path) { return .failed(error) }
             return lstat(item.path, &st) == 0 ? .failed("file still exists after delete") : .cleared
         }
-        guard (st.st_mode & 0o170000) == 0o040000 else {
+        guard (st.st_mode & S_IFMT) == S_IFDIR else {
             return .failed("cache path is no longer a directory")
         }
         let children: [String]
@@ -261,8 +278,12 @@ enum CacheCleanerOps {
             }
         }
         if let firstError { return .failed(firstError) }
-        let remaining = (try? FileManager.default.contentsOfDirectory(atPath: item.path))?.isEmpty == false
-        return remaining ? .failed("some cache entries could not be removed") : .cleared
+        do {
+            let after = try FileManager.default.contentsOfDirectory(atPath: item.path)
+            return after.isEmpty ? .cleared : .failed("some cache entries could not be removed")
+        } catch {
+            return .failed("could not verify cache directory after clear: \(error.localizedDescription)")
+        }
     }
 }
 
@@ -272,6 +293,7 @@ final class CacheCleanerStore: ObservableObject {
     @Published private(set) var crashLogs: [CacheCleanerOps.Item] = []
     @Published var selected: Set<String> = []
     @Published private(set) var scanned = false
+    @Published private(set) var isScanning = false
     @Published private(set) var isBusy = false
     @Published private(set) var banner: String?
     @Published private(set) var bannerIsError = false
@@ -303,18 +325,20 @@ final class CacheCleanerStore: ObservableObject {
         guard !isBusy else { return }
         scanGeneration += 1
         let generation = scanGeneration
-        if !vesper_has_sandbox_access() {
-            caches = []
-            crashLogs = []
-            selected.removeAll()
-            scanned = false
-            scanError = "Prepare access first; the scan did not run."
-            return
-        }
+        isScanning = true
         DispatchQueue.global(qos: .userInitiated).async {
             let result = CacheCleanerOps.scan()
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.scanGeneration == generation else { return }
+                guard let self, !self.isBusy, self.scanGeneration == generation else { return }
+                self.isScanning = false
+                if result.error != nil && result.cache.isEmpty && result.logs.isEmpty {
+                    self.caches = []
+                    self.crashLogs = []
+                    self.selected.removeAll()
+                    self.scanned = false
+                    self.scanError = result.error
+                    return
+                }
                 self.caches = result.cache
                 self.crashLogs = result.logs
                 self.scanError = result.error
@@ -388,9 +412,7 @@ final class CacheCleanerStore: ObservableObject {
     }
 
     static func sizeText(_ bytes: Int64) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
-        return formatter.string(fromByteCount: bytes)
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 }
 
@@ -414,13 +436,13 @@ struct CacheCleanerView: View {
                                   text: "Prepare access first. App containers are hidden from the sandbox until Terminus opens it.")
                     }
                     ModBanner(message: store.banner, isError: store.bannerIsError)
-                    if let scanError = store.scanError {
+                    if access.isReady, let scanError = store.scanError {
                         ModBanner(message: scanError, isError: true)
                     }
 
                     VStack(spacing: 9) {
-                        KeyRow(label: "CACHES", value: !access.isReady ? "Locked" : (store.scanned ? "\(store.caches.count) app(s) · \(CacheCleanerStore.sizeText(store.caches.reduce(0) { $0 + $1.bytes }))" : "Scanning…"))
-                        KeyRow(label: "CRASH LOGS", value: !access.isReady ? "Locked" : (store.scanned ? "\(store.crashLogs.count) file(s)" : "Scanning…"))
+                        KeyRow(label: "CACHES", value: !access.isReady ? "Locked" : (store.isScanning ? "Scanning…" : (store.scanned ? "\(store.caches.count) app(s) · \(CacheCleanerStore.sizeText(store.caches.reduce(0) { $0 + $1.bytes }))" : "Scanning…")))
+                        KeyRow(label: "CRASH LOGS", value: !access.isReady ? "Locked" : (store.isScanning ? "Scanning…" : (store.scanned ? "\(store.crashLogs.count) file(s)" : "Scanning…")))
                         KeyRow(label: "SELECTED", value: store.selected.isEmpty ? "None" : "\(store.selected.count) item(s) · \(CacheCleanerStore.sizeText(store.selectedBytes))",
                                tint: store.selected.isEmpty ? VColor.muted : VColor.danger)
                     }
@@ -433,10 +455,11 @@ struct CacheCleanerView: View {
                         Button {
                             store.refresh()
                         } label: {
-                            SecondaryLabel(icon: "arrow.clockwise", title: "Rescan")
+                            SecondaryLabel(icon: "arrow.clockwise", title: store.isScanning ? "Scanning…" : "Rescan")
                         }
                         .buttonStyle(PressStyle())
-                        .disabled(!access.isReady || store.isBusy)
+                        .disabled(!access.isReady || store.isBusy || store.isScanning)
+                        .opacity(!access.isReady || store.isBusy || store.isScanning ? 0.38 : 1)
                     }
 
                     ActionButton(title: store.isBusy ? "Clearing…" : "Clear selected (\(store.selected.count))",
@@ -481,7 +504,7 @@ struct CacheCleanerView: View {
                     .foregroundStyle(VColor.muted)
                 Spacer()
                 if !store.selectableCaches.isEmpty {
-                    Button(store.allCacheSelected ? "Clear all" : "Select all") {
+                    Button(store.allCacheSelected ? "Deselect all" : "Select all") {
                         store.selectAllCache()
                     }
                     .font(.system(size: 12, weight: .semibold, design: .rounded))
@@ -520,7 +543,7 @@ struct CacheCleanerView: View {
                     .foregroundStyle(VColor.muted)
                 Spacer()
                 if !store.selectableLogs.isEmpty {
-                    Button(store.allLogsSelected ? "Clear all" : "Select all") {
+                    Button(store.allLogsSelected ? "Deselect all" : "Select all") {
                         store.selectAllLogs()
                     }
                     .font(.system(size: 12, weight: .semibold, design: .rounded))
@@ -529,7 +552,12 @@ struct CacheCleanerView: View {
                 }
             }
             .padding(.horizontal, 4)
-            if !store.crashLogs.isEmpty {
+            if store.crashLogs.isEmpty {
+                if store.scanned && store.scanError == nil && access.isReady {
+                    InsetNote(icon: "checkmark.seal", tint: VColor.signal,
+                              text: "No crash logs were found.")
+                }
+            } else {
                 VStack(spacing: 0) {
                     ForEach(Array(store.crashLogs.enumerated()), id: \.element.id) { index, item in
                         row(item)
@@ -581,5 +609,6 @@ struct CacheCleanerView: View {
         .buttonStyle(.plain)
         .disabled(!access.isReady || store.isBusy || !item.canSelect)
         .opacity(item.canSelect ? 1 : 0.55)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

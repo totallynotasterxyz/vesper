@@ -200,7 +200,7 @@ static NSDictionary *VSValidBootRecord(NSString *name);
 static BOOL VSPathWindowAvailable(void);
 static NSString *VSPathWindowDirectory(void);
 static NSString *VSPathWindowStandIn(void);
-static BOOL VSRecoverStalePathWindow(void);
+static BOOL VSRecoverStalePathWindow(NSString **errorOut);
 static NSRecursiveLock *VSWindowOperationLock(void);
 static void VSSetWindowError(NSString *text);
 
@@ -619,8 +619,11 @@ static NSInteger VSNoteFailure(BOOL failed) {
     }
     NSInteger count = [[NSString stringWithContentsOfURL:url
         encoding:NSUTF8StringEncoding error:nil] integerValue] + 1;
-    [[NSString stringWithFormat:@"%ld\n", (long)count] writeToURL:url
-        atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSData *payload = [[NSString stringWithFormat:@"%ld\n", (long)count]
+        dataUsingEncoding:NSUTF8StringEncoding];
+    if (payload) {
+        VSWriteStateFileDurable(kFailuresFile, payload);
+    }
     return count;
 }
 
@@ -681,31 +684,38 @@ bool vesper_consume_cached_tokens(void) {
     }
     NSRecursiveLock *windowLock = VSWindowOperationLock();
     BOOL recoveryFailed = NO;
+    BOOL anyConsumed = NO, pathWindowOnly = NO;
+    BOOL escaped = NO;
     [windowLock lock];
     if (!gWindowOpenNow && gWindowDepth == 0 &&
         VSValidBootRecord(kWindowOriginalFile)) {
         [VSKernelLock() lock];
-        BOOL recovered = VSRecoverStalePathWindow();
+        NSString *recoverErr = nil;
+        BOOL recovered = VSRecoverStalePathWindow(&recoverErr);
         [VSKernelLock() unlock];
         if (!recovered) {
             recoveryFailed = YES;
-            NSString *message =
-                @"Cached tokens not consumed: a path-window swap left by an earlier run could not be restored. The original pointer is kept in Documents/.terminus_window_orig; reboot and retry.";
+            NSString *detail = recoverErr.length
+                ? [NSString stringWithFormat:@" (%@)", recoverErr] : @"";
+            NSString *message = [NSString stringWithFormat:
+                @"Cached tokens not consumed: a path-window swap left by an earlier run could not be restored%@. The original pointer is kept in Documents/.terminus_window_orig; reboot and retry.",
+                detail];
             VSSetWindowError(message);
             VSRecordStatus(message);
             VSNote(message);
         }
     }
+    if (!recoveryFailed) {
+        escaped = VSConsumeTokens(tokens, &anyConsumed, &pathWindowOnly);
+    }
     [windowLock unlock];
     if (recoveryFailed) return false;
-    BOOL anyConsumed = NO, pathWindowOnly = NO;
-    BOOL escaped = VSConsumeTokens(tokens, &anyConsumed, &pathWindowOnly);
     if (escaped) {
         VSRecordStatus(@"OK: cached sandbox tokens consumed");
     } else {
         VSNote([NSString stringWithFormat:
             @"Cached sandbox tokens do not cover protected paths yet (%@).",
-            VSSandboxProbeSummary()]);
+            vesper_sandbox_probe_summary()]);
         // A consumed token stays live for the life of the process; keep the
         // cache so a retry (or the path-window fallback) can use it instead
         // of invalidating a working token set. Only a structurally unusable
@@ -817,20 +827,25 @@ static BOOL VSRestoreStalePathWindowLocked(NSString **errorOut) {
 // Bring up a temporary kernel session only when a crashed session left the
 // directory vnode swapped. Caller must hold VSKernelLock and must not already
 // have an initialized kernel session unless it will tolerate this closing it.
-static BOOL VSRecoverStalePathWindow(void) {
+static BOOL VSRecoverStalePathWindow(NSString **errorOut) {
     if (gWindowOpenNow || gWindowDepth > 0) {
-        VSNote(@"path-window recovery skipped: a path window is active");
+        NSString *msg = @"path-window recovery skipped: a path window is active";
+        if (errorOut) *errorOut = msg;
+        VSNote(msg);
         return NO;
     }
     if (!VSValidBootRecord(kWindowOriginalFile)) return YES;
     BOOL initialized = NO;
     NSString *error = nil;
     if (!VSEnsureWindowKernel(&initialized, &error)) {
-        VSNote([@"path-window recovery kernel unavailable: "
-            stringByAppendingString:error ?: @"unknown"]);
+        NSString *msg = [@"path-window recovery kernel unavailable: "
+            stringByAppendingString:error ?: @"unknown"];
+        if (errorOut) *errorOut = msg;
+        VSNote(msg);
         return NO;
     }
     BOOL restored = VSRestoreStalePathWindowLocked(&error);
+    if (!restored && errorOut) *errorOut = error;
     if (initialized && krw_is_ready()) {
         int closed = krw_deinit();
         VSNote([NSString stringWithFormat:
@@ -981,10 +996,14 @@ static int VSEstablishWindowLocked(BOOL keepOpen, NSString **errorOut) {
 }
 
 bool vesper_misdb_window_available(void) {
-    if (VSProbeDirectory(kProtectedPath, NULL) == VSWriteProbeWritable) {
-        return false;
+    NSRecursiveLock *lock = VSWindowOperationLock();
+    [lock lock];
+    bool available = false;
+    if (VSProbeDirectory(kProtectedPath, NULL) != VSWriteProbeWritable) {
+        available = VSPathWindowAvailable();
     }
-    return VSPathWindowAvailable();
+    [lock unlock];
+    return available;
 }
 
 NSString *vesper_misdb_window_state(void) {
@@ -1082,9 +1101,14 @@ int vesper_misdb_window_enter(void) {
 
 void vesper_misdb_window_leave(void) {
     NSRecursiveLock *lock = VSWindowOperationLock();
-    if (gWindowDepth <= 0) return;
+    [lock lock];
+    if (gWindowDepth <= 0) {
+        [lock unlock];
+        return;
+    }
     gWindowDepth--;
     if (gWindowDepth > 0) {
+        [lock unlock];
         [lock unlock];
         return;
     }
@@ -1142,6 +1166,7 @@ void vesper_misdb_window_leave(void) {
         }
     }
     [lock unlock];
+    [lock unlock];
 }
 
 static int VSSandboxEscapeLocked(void) {
@@ -1185,9 +1210,12 @@ static int VSSandboxEscapeLocked(void) {
         }
         void (^arm)(BOOL) = ^(BOOL armed) {
             if (armed) {
-                [[NSString stringWithFormat:@"%ld %@ %@\n", (long)panics,
-                    stamp, bootTag] writeToURL:attemptsURL atomically:YES
-                    encoding:NSUTF8StringEncoding error:nil];
+                NSData *payload = [[NSString stringWithFormat:@"%ld %@ %@\n",
+                    (long)panics, stamp, bootTag]
+                    dataUsingEncoding:NSUTF8StringEncoding];
+                if (payload) {
+                    VSWriteStateFileDurable(kAttemptsFile, payload);
+                }
             } else {
                 [NSFileManager.defaultManager removeItemAtURL:attemptsURL
                                                         error:nil];
@@ -1252,11 +1280,15 @@ static int VSSandboxEscapeLocked(void) {
         // repair fails, stop before issuing tokens or probing while the
         // directory still carries the stand-in name.
         if (VSValidBootRecord(kWindowOriginalFile)) {
-            if (!VSRecoverStalePathWindow()) {
+            NSString *recoverErr = nil;
+            if (!VSRecoverStalePathWindow(&recoverErr)) {
                 int closed = krw_deinit();
                 VSRemoveStateFile(kAttemptsFile);
-                NSString *message =
-                    @"Stopped: a path-window swap left by an earlier run could not be restored. The original pointer is kept in Documents/.terminus_window_orig; reboot and retry.";
+                NSString *detail = recoverErr.length
+                    ? [NSString stringWithFormat:@" (%@)", recoverErr] : @"";
+                NSString *message = [NSString stringWithFormat:
+                    @"Stopped: a path-window swap left by an earlier run could not be restored%@. The original pointer is kept in Documents/.terminus_window_orig; reboot and retry.",
+                    detail];
                 VSRecordStatus(message);
                 VSNote([NSString stringWithFormat:@"%@ (krw_deinit=%d)",
                     message, closed]);
@@ -1290,9 +1322,18 @@ static int VSSandboxEscapeLocked(void) {
 
         NSString *boot = VSBootIdentity();
         if (boot.length && tokens.count) {
-            [@{@"boot": boot, @"tokens": tokens,
-               @"stamp": VSAttemptStamp(), @"build": VSAppBuildTag()}
-                writeToURL:VSStateURL(kTokensFile) atomically:YES];
+            NSDictionary *tokenRecord = @{
+                @"boot": boot, @"tokens": tokens,
+                @"stamp": VSAttemptStamp(), @"build": VSAppBuildTag()
+            };
+            NSData *tokenData = [NSPropertyListSerialization
+                dataWithPropertyList:tokenRecord
+                              format:NSPropertyListXMLFormat_v1_0
+                             options:0
+                               error:nil];
+            if (tokenData) {
+                VSWriteStateFileDurable(kTokensFile, tokenData);
+            }
         }
         BOOL anyConsumed = NO, pathWindowOnly = NO;
         BOOL escaped = VSConsumeTokens(tokens, &anyConsumed, &pathWindowOnly);
@@ -1368,10 +1409,13 @@ bool vesper_ownership_guard_tripped(void) {
 }
 
 void vesper_reset_ownership_guard(void) {
+    NSRecursiveLock *windowLock = VSWindowOperationLock();
+    [windowLock lock];
     [VSKernelLock() lock];
     VSRemoveStateFile(@".terminus_own_attempt");
     VSSetOwnershipError(nil);
     [VSKernelLock() unlock];
+    [windowLock unlock];
 }
 
 // Ownership changes write to kernel heap objects. If the device goes down
@@ -1416,12 +1460,15 @@ int vesper_take_ownership(NSArray<NSString *> *paths) {
         // APFS inode writes; a kill during bring-up must not look like a
         // mid-write panic and pause ownership on the next boot.
         BOOL kernelWasReady = krw_is_ready();
-        int status = krw_init(logger);
-        if (status == KRWStatusSlideStaged) status = krw_init(logger);
+        int status = kernelWasReady ? KRWStatusOK : krw_init(logger);
+        if (!kernelWasReady && status == KRWStatusSlideStaged) {
+            status = krw_init(logger);
+        }
         BOOL initializedKernel = !kernelWasReady && status == KRWStatusOK;
         if (status == KRWStatusOK) {
-            BOOL marked = [bootTag writeToURL:markerURL atomically:YES
-                                     encoding:NSUTF8StringEncoding error:nil];
+            NSData *markerData = [bootTag dataUsingEncoding:NSUTF8StringEncoding];
+            BOOL marked = markerData != nil &&
+                VSWriteStateFileDurable(@".terminus_own_attempt", markerData);
             if (!marked) {
                 NSString *message = @"Could not arm the ownership restart guard; no files were changed.";
                 VSSetOwnershipError(message);
@@ -1474,8 +1521,9 @@ int vesper_take_ownership(NSArray<NSString *> *paths) {
                     [journal appendFormat:@"%@ %@\n", NSDate.date, path];
                 }
                 NSString *expected = [journal copy];
-                journalOK = [journal writeToURL:journalURL atomically:YES
-                                       encoding:NSUTF8StringEncoding error:nil];
+                NSData *journalData = [expected dataUsingEncoding:NSUTF8StringEncoding];
+                journalOK = journalData != nil &&
+                    VSWriteStateFileDurable(@"terminus_owned.txt", journalData);
                 if (journalOK) {
                     NSString *readBack = [NSString
                         stringWithContentsOfURL:journalURL
@@ -1522,17 +1570,28 @@ NSString *vesper_last_status(void) {
 }
 
 bool vesper_has_sandbox_access(void) {
-    return VSSandboxAllowsProtectedWrites();
+    NSRecursiveLock *lock = VSWindowOperationLock();
+    [lock lock];
+    bool allowed = VSSandboxAllowsProtectedWrites();
+    [lock unlock];
+    return allowed;
 }
 
 NSString *vesper_sandbox_probe_summary(void) {
-    return VSSandboxProbeSummary();
+    NSRecursiveLock *lock = VSWindowOperationLock();
+    [lock lock];
+    NSString *summary = VSSandboxProbeSummary();
+    [lock unlock];
+    return summary;
 }
 
 void vesper_reset_attempts(void) {
+    NSRecursiveLock *windowLock = VSWindowOperationLock();
+    [windowLock lock];
     [VSKernelLock() lock];
     VSRemoveStateFile(kAttemptsFile);
     VSRemoveStateFile(kFailuresFile);
     VSRecordStatus(@"Attempt counters reset");
     [VSKernelLock() unlock];
+    [windowLock unlock];
 }

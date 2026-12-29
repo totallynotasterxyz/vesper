@@ -96,14 +96,16 @@ enum MisDBRelatedStores {
         var writable = false
         if regular {
             errno = 0
-            readable = access(item.path, R_OK) == 0
+            readable = faccessat(AT_FDCWD, item.path, R_OK, AT_EACCESS | AT_SYMLINK_NOFOLLOW) == 0
             errno = 0
-            writable = access(item.path, W_OK) == 0
+            writable = faccessat(AT_FDCWD, item.path, W_OK, AT_EACCESS | AT_SYMLINK_NOFOLLOW) == 0
         }
         return RelatedRevokeStore(id: item.id, label: item.label, path: item.path,
                                   note: item.note, exists: true, isRegular: regular,
                                   byteCount: Int64(st.st_size), readable: readable, writable: writable)
     }
+
+    private static let hexDigits = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
 
     private static let profileDirectories: [String] = [
         "/private/var/MobileDevice/ProvisioningProfiles",
@@ -117,27 +119,25 @@ enum MisDBRelatedStores {
     ]
 
     private static func isLegacyProfileName(_ name: String) -> Bool {
-        let lower = name.lowercased()
-        if name.count == 36 { return true }
-        if lower.hasSuffix(".mobileprovision") { return true }
-        if name.count == 40 && name.unicodeScalars.allSatisfy({ CharacterSet(charactersIn: "0123456789abcdefABCDEF").contains($0) }) {
+        if UUID(uuidString: name) != nil { return true }
+        if name.lowercased().hasSuffix(".mobileprovision") { return true }
+        if name.count == 40 && name.unicodeScalars.allSatisfy({ hexDigits.contains($0) }) {
             return true
         }
-        if lower == "authlist.plist" || lower == "oids.plist" { return false }
         return false
     }
 
     static func legacyProfileCount() -> Int {
         var count = 0
-        var seen = Set<String>()
+        var seenInodes = Set<String>()
         for dir in profileDirectories {
             guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else { continue }
             for name in names where isLegacyProfileName(name) {
                 let path = (dir as NSString).appendingPathComponent(name)
-                guard !seen.contains(path) else { continue }
                 var st = stat()
                 guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
-                seen.insert(path)
+                let inodeKey = "\(st.st_dev):\(st.st_ino)"
+                guard seenInodes.insert(inodeKey).inserted else { continue }
                 count += 1
             }
         }
@@ -146,12 +146,18 @@ enum MisDBRelatedStores {
 
     static func inspect() -> [RelatedRevokeStore] {
         var items: [RelatedRevokeStore] = []
-        var seen = Set<String>()
+        var seenPaths = Set<String>()
+        var seenInodes = Set<String>()
 
         func append(_ item: Description) {
+            guard !seenPaths.contains(item.path) else { return }
+            var st = stat()
+            guard lstat(item.path, &st) == 0 else { return }
+            let inodeKey = "\(st.st_dev):\(st.st_ino)"
+            guard seenInodes.insert(inodeKey).inserted else { return }
             let existing = describe(item)
-            guard existing.exists, !seen.contains(item.path) else { return }
-            seen.insert(item.path)
+            guard existing.exists else { return }
+            seenPaths.insert(item.path)
             items.append(existing)
         }
 
@@ -164,12 +170,8 @@ enum MisDBRelatedStores {
             }
         }
         for trust in trustdFiles {
-            let described = describe(Description(id: trust.path, label: trust.label,
-                                                 path: trust.path, note: trust.note))
-            if described.exists && !seen.contains(trust.path) {
-                seen.insert(trust.path)
-                items.append(described)
-            }
+            append(Description(id: trust.path, label: trust.label,
+                               path: trust.path, note: trust.note))
         }
         if let names = try? FileManager.default.contentsOfDirectory(atPath: trustdPrivateRoot) {
             for name in names.sorted().prefix(128) where !name.hasPrefix(".") {

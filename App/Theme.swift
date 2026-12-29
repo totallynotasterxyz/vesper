@@ -99,11 +99,13 @@ extension View {
 // MARK: - Buttons
 
 struct PressStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .scaleEffect(configuration.isPressed ? (reduceMotion ? 1 : 0.97) : 1)
             .opacity(configuration.isPressed ? 0.88 : 1)
-            .animation(.easeOut(duration: 0.16), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: configuration.isPressed)
     }
 }
 
@@ -114,6 +116,7 @@ struct ActionButton: View {
     var filled: Bool = true
     var fullWidth: Bool = true
     var enabled: Bool = true
+    var dimWhenDisabled: Bool = true
     let action: () -> Void
 
     var body: some View {
@@ -123,10 +126,12 @@ struct ActionButton: View {
                     .font(.system(size: 13, weight: .semibold))
                 Text(title)
                     .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .multilineTextAlignment(.center)
             }
             .foregroundStyle(filled ? VColor.ink : VColor.text)
             .padding(.horizontal, 16)
-            .frame(height: 46)
+            .padding(.vertical, 8)
+            .frame(minHeight: 46)
             .frame(maxWidth: fullWidth ? CGFloat.infinity : nil)
             .background(
                 RoundedRectangle(cornerRadius: VMetric.radiusInner, style: .continuous)
@@ -139,7 +144,7 @@ struct ActionButton: View {
         }
         .buttonStyle(PressStyle())
         .disabled(!enabled)
-        .opacity(enabled ? 1 : 0.38)
+        .opacity(enabled || !dimWhenDisabled ? 1 : 0.38)
     }
 }
 
@@ -175,13 +180,14 @@ struct KeyRow: View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text(label)
                 .font(.vsMono(10, weight: .medium))
-                .tracking(1.4)
+                .tracking(1.2)
                 .foregroundStyle(VColor.muted)
-                .frame(width: 66, alignment: .leading)
+                .frame(minWidth: 84, alignment: .leading)
+                .fixedSize(horizontal: true, vertical: false)
             Text(value)
                 .font(.vsMono(12, weight: .medium))
                 .foregroundStyle(tint)
-                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
             Spacer(minLength: 0)
         }

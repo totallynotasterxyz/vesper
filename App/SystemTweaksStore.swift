@@ -404,6 +404,17 @@ enum WatchPairingOps {
         return vals
     }
 
+    /// Resolve the compatibility index next to nanoregistryd's latestAssetURL.
+    static func compatibilityIndexPath() -> String? {
+        guard let dRead = PlistEdit.read(daemonPlistPath), dRead.exists,
+              let urlString = dRead.dict["latestAssetURL"] as? String, !urlString.isEmpty else {
+            return nil
+        }
+        var assetPath = urlString
+        if let url = URL(string: urlString), url.isFileURL { assetPath = url.path }
+        return assetPath.hasSuffix("/") ? assetPath + assetName : assetPath + "/" + assetName
+    }
+
     static func state() -> State {
         var st = State()
         st.backup = TweakBackup.hasBackup(folder: folder, target: plistPath)

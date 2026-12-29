@@ -26,20 +26,11 @@ public func lara_swift_ed25519_verify(_ pub: UnsafePointer<UInt8>,
 enum RemoteProfileCore {
     static let primaryBase = "https://lara-f2-profiles.pages.dev/v1"
     static let fallbackBase = "https://lara-f2.pages.dev/v1"
-    private static let cacheMetaVersion = 2
 
     struct CachePaths {
         let profile: URL
         let etag: URL
         let source: URL
-        let meta: URL
-    }
-
-    struct CacheMeta {
-        let appTag: String
-        let fetchedAt: TimeInterval
-        let ttl: TimeInterval
-        let version: Int
     }
 
     struct FetchResult {
@@ -88,8 +79,7 @@ enum RemoteProfileCore {
         return CachePaths(
             profile: profile,
             etag: dir.appendingPathComponent("\(machine)-\(build).etag"),
-            source: dir.appendingPathComponent("\(machine)-\(build).source"),
-            meta: dir.appendingPathComponent("\(machine)-\(build).meta")
+            source: dir.appendingPathComponent("\(machine)-\(build).source")
         )
     }
 
@@ -101,17 +91,6 @@ enum RemoteProfileCore {
     static func cString(_ pointer: UnsafePointer<CChar>?) -> String {
         guard let pointer else { return "" }
         return String(cString: pointer)
-    }
-
-    private static func writeMeta(_ meta: CacheMeta, to url: URL) {
-        let text = String(format: "v=%d\napp=%@\nfetched=%.0f\nttl=%.0f\n",
-                          meta.version, meta.appTag, meta.fetchedAt, meta.ttl)
-        try? text.write(to: url, atomically: true, encoding: .utf8)
-    }
-
-    private static func profileTTL() -> TimeInterval {
-        // 48h +/- 12h, matching lara's profile refresh cadence.
-        return TimeInterval(Int.random(in: 36...60) * 3600)
     }
 
     private static func verifyCandidateSigned(_ data: Data, machine: String, build: String) -> (Bool, String) {
@@ -224,20 +203,17 @@ enum RemoteProfileCore {
         var only404 = true
 
         for url in urls {
-            var etag = cachedEtag
+            let etag = cachedEtag
             var result = fetchOnce(urlString: url, etag: etag, timeout: timeout, appTag: appTag)
             if result.status == 304 {
                 let cached = verifyCached(machine: machine, build: build)
                 if cached.0 {
-                    writeMeta(CacheMeta(appTag: appTag,
-                                        fetchedAt: Date().timeIntervalSince1970,
-                                        ttl: profileTTL(),
-                                        version: cacheMetaVersion), to: paths.meta)
                     return UpdateResult(ok: true, status: "etag-hit")
                 }
-                // Stale ETag: drop it and unconditionally refetch once.
+                // Stale ETag: drop it and unconditionally refetch once. Also
+                // clear the snapshot so a fallback URL never replays it.
                 try? fm.removeItem(at: paths.etag)
-                etag = ""
+                cachedEtag = ""
                 result = fetchOnce(urlString: url, etag: nil, timeout: timeout, appTag: appTag)
                 if result.status == 304 {
                     lastErr = "304-after-unconditional"
@@ -273,10 +249,6 @@ enum RemoteProfileCore {
                 try body.write(to: paths.profile, options: .atomic)
                 try (result.etag ?? "").write(to: paths.etag, atomically: true, encoding: .utf8)
                 try url.write(to: paths.source, atomically: true, encoding: .utf8)
-                writeMeta(CacheMeta(appTag: appTag,
-                                    fetchedAt: Date().timeIntervalSince1970,
-                                    ttl: profileTTL(),
-                                    version: cacheMetaVersion), to: paths.meta)
             } catch {
                 lastErr = "cache-write-failed"
                 only404 = false

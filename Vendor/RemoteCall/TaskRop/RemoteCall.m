@@ -1005,6 +1005,10 @@ static uint64_t rc_term_session_call(rc_term_session_t *s, const char *fnName, u
     // The fake LR address is our own return-trap marker; the exception type
     // can vary with the CPU/OS fault path, so validate the marker itself.
     if (pc != RC_TERM_FAKE_LR) {
+        // The target returned to the wrong PC: the requested function did not
+        // complete normally, so do not treat the call as delivered for
+        // one-way respring classification.
+        s->lastCallDelivered = 0;
         printf("(rc.term) call: unexpected return fault fn=%s pc=0x%llx lr=0x%llx type=%u fnAddr=0x%llx x0=0x%llx\n",
                label, (unsigned long long)pc, (unsigned long long)lr,
                exc2.exception, (unsigned long long)fn, (unsigned long long)ret);
@@ -1769,6 +1773,7 @@ static uint64_t rc_term_find_spilled_tro(uint64_t kstack, uint64_t dummyTro) {
            exc2.threadState.__flags);
     fflush(stdout);
     if (returnPC == pcAddr) {
+        _lastCallDelivered = NO;
         printf("(rc) Remote call faulted at function entry: name=%s pc=0x%llx code=[0x%llx 0x%llx]; parking thread before restore\n",
                name, exc2.threadState.__pc, exc2.codeFirst, exc2.codeSecond);
         fflush(stdout);
@@ -1807,6 +1812,7 @@ static uint64_t rc_term_find_spilled_tro(uint64_t kstack, uint64_t dummyTro) {
         unexpectedReturnTrap = YES;
     }
     if (unexpectedReturnTrap) {
+        _lastCallDelivered = NO;
         printf("(rc) Process might have crashed! Unexpected trap: pc=0x%llx lr=0x%llx expected=0x%llx\n",
                exc2.threadState.__pc, exc2.threadState.__lr, lrMarker);
         if (rc_is_ios16()) {

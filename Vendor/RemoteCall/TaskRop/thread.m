@@ -37,7 +37,8 @@ bool thread_propagate_guard_ast(uint64_t thread) {
     uint64_t cpu = ds_kread64(thread + THREAD_MACHINE_CPUDATAP_OFF);
     if (!ds_isvalid(cpu)) return false;
     uint64_t active = ds_kread64(cpu + CPU_ACTIVE_THREAD_OFF);
-    if (active != thread) return false;
+    if (!active || lara_profile_normalize_ptr(active) != lara_profile_normalize_ptr(thread))
+        return false;
     uint32_t pending = ds_kread32(cpu + CPU_PENDING_AST_OFF);
     pending |= AST_GUARD;
     ds_kwrite32(cpu + CPU_PENDING_AST_OFF, pending);
@@ -47,7 +48,9 @@ bool thread_propagate_guard_ast(uint64_t thread) {
 static void thread_clear_guard_ast_from_cpu(uint64_t thread) {
     uint64_t cpu = ds_kread64(thread + THREAD_MACHINE_CPUDATAP_OFF);
     if (!ds_isvalid(cpu)) return;
-    if (ds_kread64(cpu + CPU_ACTIVE_THREAD_OFF) != thread) return;
+    uint64_t active = ds_kread64(cpu + CPU_ACTIVE_THREAD_OFF);
+    if (!active || lara_profile_normalize_ptr(active) != lara_profile_normalize_ptr(thread))
+        return;
     uint32_t pending = ds_kread32(cpu + CPU_PENDING_AST_OFF);
     if (pending & AST_GUARD) {
         ds_kwrite32(cpu + CPU_PENDING_AST_OFF, pending & ~((uint32_t)AST_GUARD));

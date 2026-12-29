@@ -135,7 +135,7 @@ FOUNDATION_EXPORT int vesper_krw_write32_exact(uint64_t address,
 /// reject it while any RemoteCall lease is held, so applied offset globals
 /// cannot change underneath a live RemoteCall session. Returns true only when
 /// the full signed-profile validation succeeded and the profile is applied.
-FOUNDATION_EXPORT bool vesper_kernel_apply_remote_profile(char *err,
+FOUNDATION_EXPORT bool vesper_kernel_apply_remote_profile(char * _Nullable err,
                                                            size_t errsz);
 FOUNDATION_EXPORT void vesper_kernel_clear_remote_profile_state(void);
 
@@ -143,9 +143,10 @@ FOUNDATION_EXPORT void vesper_kernel_clear_remote_profile_state(void);
 /// disturbing the applied profile state, serialized under the kernel lock so
 /// temporary validation state is never observed by kernel operations.
 FOUNDATION_EXPORT bool vesper_kernel_verify_signed_profile_structural(
-    const uint8_t *bytes, size_t len, const char *machine, const char *build,
-    char *err, size_t errsz);
+    const uint8_t * _Nullable bytes, size_t len, const char *machine,
+    const char *build, char * _Nullable err, size_t errsz);
 FOUNDATION_EXPORT bool vesper_kernel_load_cached_signed_profile_structural(
-    const char *machine, const char *build, char *err, size_t errsz);
+    const char *machine, const char *build, char * _Nullable err,
+    size_t errsz);
 
 NS_ASSUME_NONNULL_END

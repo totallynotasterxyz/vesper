@@ -215,6 +215,12 @@ final class RemoteCallController: ObservableObject {
                 }
                 return
             }
+            // probe isTargetAlive/broken on the connect queue: isTargetAlive
+            // performs kernel reads and process lookups, so never run it on
+            // the main actor.
+            let broken = rc.isBroken
+            let alive = rc.isTargetAlive
+            let pid = rc.pid
             DispatchQueue.main.async {
                 guard let self else {
                     // Controller is gone: tear the unpublished session down
@@ -225,7 +231,8 @@ final class RemoteCallController: ObservableObject {
                     }
                     return
                 }
-                self.finishConnectInit(gen: gen, rc: rc)
+                self.finishConnectInit(gen: gen, rc: rc, broken: broken,
+                                       alive: alive, pid: pid)
             }
         }
     }
@@ -246,18 +253,14 @@ final class RemoteCallController: ObservableObject {
         }
     }
 
-    private func finishConnectInit(gen: UInt64, rc: VSRCTransport) {
+    private func finishConnectInit(gen: UInt64, rc: VSRCTransport,
+                                   broken: Bool, alive: Bool, pid: pid_t) {
         guard gen == generation, isConnecting, !isDisconnecting, !isRespawning else {
             discardStaleTransport(rc)
             return
         }
 
         connectToken = nil
-        // Mirror lara's discipline: probe broken/target-alive on the main
-        // thread only after the background init has completed.
-        let broken = rc.isBroken
-        let alive = rc.isTargetAlive
-        let pid = rc.pid
         if broken || !alive || pid <= 0 {
             let raw = rc.lastErrorDetail ?? (broken
                 ? "RemoteCall session is broken after init."

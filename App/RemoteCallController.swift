@@ -49,6 +49,24 @@ final class RCOperationGate {
     }
 }
 
+/// Thread-safe cancellation flag readable from the background connect queue.
+final class RCCancelToken {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+}
+
 private let remoteCallOptInKey = "vesper.remoteCall.experimentalOptIn"
 
 /// Experimental, opt-in RemoteCall session controller.
@@ -103,6 +121,7 @@ final class RemoteCallController: ObservableObject {
 
     private let gate = RCOperationGate()
     private var transport: VSRCTransport?
+    private var connectToken: RCCancelToken?
     private var generation: UInt64 = 0
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var backgroundAssertionExpired = false
@@ -117,7 +136,7 @@ final class RemoteCallController: ObservableObject {
     /// starting session. Manual profile Refresh is disabled while this holds.
     var blocksProfileRefresh: Bool {
         isConnected || isConnecting || isDisconnecting || isRespawning ||
-            transport != nil || respringSent
+            transport != nil
     }
 
     var canRespring: Bool {
@@ -157,16 +176,33 @@ final class RemoteCallController: ObservableObject {
         statusLine = "Preparing kernel lease and RemoteCall session for SpringBoard…"
         append("connect: acquiring kernel-session lease")
         isConnecting = true
+        let token = RCCancelToken()
+        connectToken = token
         generation &+= 1
         let gen = generation
         gate.resume()
 
         Self.connectQueue.async { [weak self] in
+            if token.isCancelled || self == nil {
+                DispatchQueue.main.async {
+                    self?.finishConnectStartFailure(gen: gen, message: "RemoteCall connect was cancelled.")
+                }
+                return
+            }
             let leaseStatus = vesper_kernel_lease_acquire()
             if leaseStatus != 0 {
                 let message = "Kernel lease failed (\(leaseStatus)). Prepare Access first, then retry."
                 DispatchQueue.main.async {
                     self?.finishConnectStartFailure(gen: gen, message: message)
+                }
+                return
+            }
+            // Cancel may arrive while the lease or init is still pending. Do
+            // not start a new remote session just to throw it away.
+            if token.isCancelled || self == nil {
+                vesper_kernel_lease_release()
+                DispatchQueue.main.async {
+                    self?.finishConnectStartFailure(gen: gen, message: "RemoteCall connect was cancelled.")
                 }
                 return
             }
@@ -180,13 +216,23 @@ final class RemoteCallController: ObservableObject {
                 return
             }
             DispatchQueue.main.async {
-                self?.finishConnectInit(gen: gen, rc: rc)
+                guard let self else {
+                    // Controller is gone: tear the unpublished session down
+                    // off-main and do not leak the kernel lease.
+                    Self.cleanupQueue.async {
+                        _ = rc.destroySession()
+                        vesper_kernel_lease_release()
+                    }
+                    return
+                }
+                self.finishConnectInit(gen: gen, rc: rc)
             }
         }
     }
 
     private func finishConnectStartFailure(gen: UInt64, message: String) {
         let stale = gen != generation
+        if gen == generation { connectToken = nil }
         isConnecting = false
         if isDisconnecting { isDisconnecting = false }
         gate.resume()
@@ -206,6 +252,7 @@ final class RemoteCallController: ObservableObject {
             return
         }
 
+        connectToken = nil
         // Mirror lara's discipline: probe broken/target-alive on the main
         // thread only after the background init has completed.
         let broken = rc.isBroken
@@ -301,6 +348,7 @@ final class RemoteCallController: ObservableObject {
             return
         }
 
+        connectToken = nil
         if ok && !broken && alive {
             isConnecting = false
             isConnected = true
@@ -358,6 +406,7 @@ final class RemoteCallController: ObservableObject {
         leaseHeld = false
         targetPID = 0
         targetTaskAddr = 0
+        connectToken = nil
         let gate = self.gate
         gate.beginDrain()
         Self.cleanupQueue.async { [weak self] in
@@ -388,6 +437,7 @@ final class RemoteCallController: ObservableObject {
         }
 
         generation &+= 1
+        connectToken?.cancel()
         gate.beginDrain()
 
         if let rc = transport {

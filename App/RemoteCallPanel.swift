@@ -31,12 +31,14 @@ struct RemoteCallPanel: View {
         if remoteCall.isDisconnecting { return "Tearing down" }
         if remoteCall.isConnecting { return "Connecting" }
         if remoteCall.isConnected { return "Connected" }
+        if remoteCall.respringSent { return "Relaunch required" }
         return remoteCall.optIn ? "Opted in" : "Off"
     }
 
     private var statusTagTint: Color {
         if remoteCall.isConnected { return VColor.signal }
         if remoteCall.lastError != nil { return VColor.danger }
+        if remoteCall.respringSent { return VColor.info }
         if remoteCall.isBusy { return VColor.info }
         return VColor.copper
     }
@@ -114,7 +116,7 @@ struct RemoteCallPanel: View {
         .padding(.vertical, 10)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.inset))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
-        .accessibilityLabel("Enable experimental RemoteCall")
+        .accessibilityHint("Off by default. Keeps a kernel-session lease only while a session is live.")
     }
 
     private var profileRows: some View {
@@ -157,6 +159,12 @@ struct RemoteCallPanel: View {
             InsetNote(icon: "lock.fill",
                       tint: VColor.copper,
                       text: "Prepare Access first. RemoteCall acquires a persistent kernel-session lease and needs Terminus live.")
+        }
+        if remoteCall.blocksProfileRefresh && !remoteProfile.isBusy {
+            Text("Disconnect RemoteCall before refreshing offsets.")
+                .font(.system(size: 12))
+                .foregroundStyle(VColor.muted)
+                .fixedSize(horizontal: false, vertical: true)
         }
         if let error = remoteProfile.lastError, !error.isEmpty {
             InsetNote(icon: "exclamationmark.triangle.fill",
@@ -234,7 +242,9 @@ struct RemoteCallPanel: View {
                 .buttonStyle(PressStyle())
                 .disabled(!remoteCall.isConnecting)
                 .opacity(remoteCall.isConnecting ? 1 : 0.38)
-                .accessibilityLabel("Cancel RemoteCall connect")
+                .accessibilityLabel(remoteCall.isConnecting
+                                    ? "Cancel RemoteCall connect"
+                                    : "RemoteCall teardown in progress")
             }
         }
     }
@@ -251,7 +261,7 @@ struct RemoteCallPanel: View {
                         .font(.vsMono(11, weight: .medium))
                 }
                 .foregroundStyle(VColor.muted)
-                .padding(.vertical, 6)
+                .frame(minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

@@ -78,7 +78,8 @@ static char kVSExitName[] = "exit";
     }
     uint64_t args[1] = {0};
     _rc.lastError = nil;
-    uint64_t ret = (uint64_t)[_rc doRemoteCallStableWithTimeout:5
+    // RemoteCall enforces a 10s minimum timeout (milliseconds).
+    uint64_t ret = (uint64_t)[_rc doRemoteCallStableWithTimeout:10000
                                                    functionName:kVSGetPidName
                                                 functionPointer:fn
                                                            args:args
@@ -118,7 +119,8 @@ static char kVSExitName[] = "exit";
     _rc.lastError = nil;
     // exit(0) never returns when it runs in SpringBoard; the exception wait
     // times out because the target dies. This is strictly one-way.
-    (void)[_rc doRemoteCallStableWithTimeout:100
+    // RemoteCall enforces a 10s minimum timeout (milliseconds).
+    (void)[_rc doRemoteCallStableWithTimeout:10000
                                  functionName:kVSExitName
                               functionPointer:fn
                                          args:args

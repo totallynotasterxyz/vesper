@@ -1651,16 +1651,18 @@ void vesper_kernel_lease_release(void) {
     NSRecursiveLock *windowLock = VSWindowOperationLock();
     [windowLock lock];
     [VSKernelLock() lock];
-    if (gKernelLeaseCount > 0) gKernelLeaseCount--;
-    if (gKernelLeaseCount == 0 && krw_is_ready()) {
-        if (gWindowOpenNow || gWindowDepth > 0) {
-            gWindowKernelHeld = YES;
-            VSNote(@"RemoteCall lease ended; keeping kernel session for open path window");
-        } else {
-            gWindowKernelHeld = NO;
-            int closed = krw_deinit();
-            VSNote([NSString stringWithFormat:
-                @"RemoteCall lease ended; krw_deinit=%d", closed]);
+    if (gKernelLeaseCount > 0) {
+        gKernelLeaseCount--;
+        if (gKernelLeaseCount == 0 && krw_is_ready()) {
+            if (gWindowOpenNow || gWindowDepth > 0) {
+                gWindowKernelHeld = YES;
+                VSNote(@"RemoteCall lease ended; keeping kernel session for open path window");
+            } else {
+                gWindowKernelHeld = NO;
+                int closed = krw_deinit();
+                VSNote([NSString stringWithFormat:
+                    @"RemoteCall lease ended; krw_deinit=%d", closed]);
+            }
         }
     }
     [VSKernelLock() unlock];

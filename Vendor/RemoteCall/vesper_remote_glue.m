@@ -126,15 +126,15 @@ static char kVSExitName[] = "exit";
                                          args:args
                                      argCount:1];
     NSString *detail = _rc.lastError;
-    _lastError = detail ?: @"exit(0) call returned without a reply.";
-    if (detail.length &&
-        ([detail containsString:@"statereply failed"] ||
-         [detail containsString:@"cannot clear TH_IN_MACH_EXCEPTION"] ||
-         [detail containsString:@"no pending exception"])) {
-        // The Terminus session failed before replying to the target, so
-        // exit(0) was never delivered; let the caller tear the session down.
+    if (!_rc.lastCallDelivered) {
+        // The target was never resumed with exit(0); let the caller tear the
+        // session down (quarantining it if the failure marked it broken).
+        _lastError = detail ?: @"exit(0) was not delivered to SpringBoard.";
         return NO;
     }
+    // Delivered: a missing reply is expected because exit(0) should terminate
+    // SpringBoard. Never tear the session down against that target.
+    _lastError = detail ?: @"exit(0) dispatched to SpringBoard; no reply expected.";
     return YES;
 }
 

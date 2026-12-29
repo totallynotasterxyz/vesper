@@ -1676,6 +1676,67 @@ NSInteger vesper_kernel_lease_count(void) {
     return count;
 }
 
+bool vesper_kernel_apply_remote_profile(char *err, size_t errsz) {
+    [VSKernelLock() lock];
+    bool ok = false;
+    if (gKernelLeaseCount > 0) {
+        if (err && errsz) {
+            snprintf(err, errsz, "%s",
+                     "RemoteCall kernel lease is active; disconnect first");
+        }
+        VSNote(@"RemoteCall profile apply blocked while kernel lease is held");
+    } else {
+        ok = vesper_remote_profile_apply(err, errsz);
+    }
+    [VSKernelLock() unlock];
+    return ok;
+}
+
+void vesper_kernel_clear_remote_profile_state(void) {
+    [VSKernelLock() lock];
+    if (gKernelLeaseCount == 0) {
+        vesper_remote_clear_profile_state();
+    } else {
+        VSNote(@"RemoteCall profile clear blocked while kernel lease is held");
+    }
+    [VSKernelLock() unlock];
+}
+
+bool vesper_kernel_verify_signed_profile_structural(const uint8_t *bytes, size_t len,
+                                                     const char *machine, const char *build,
+                                                     char *err, size_t errsz) {
+    [VSKernelLock() lock];
+    bool ok = false;
+    if (gKernelLeaseCount > 0) {
+        if (err && errsz) {
+            snprintf(err, errsz, "%s",
+                     "RemoteCall kernel lease is active; disconnect first");
+        }
+    } else {
+        ok = lara_profile_verify_signed_bytes_structural(bytes, len, machine, build,
+                                                         err, errsz);
+    }
+    [VSKernelLock() unlock];
+    return ok;
+}
+
+bool vesper_kernel_load_cached_signed_profile_structural(const char *machine,
+                                                         const char *build,
+                                                         char *err, size_t errsz) {
+    [VSKernelLock() lock];
+    bool ok = false;
+    if (gKernelLeaseCount > 0) {
+        if (err && errsz) {
+            snprintf(err, errsz, "%s",
+                     "RemoteCall kernel lease is active; disconnect first");
+        }
+    } else {
+        ok = lara_profile_load_cached_signed_structural(machine, build, err, errsz);
+    }
+    [VSKernelLock() unlock];
+    return ok;
+}
+
 bool vesper_kernel_ready(void) {
     [VSKernelLock() lock];
     bool ready = krw_is_ready();

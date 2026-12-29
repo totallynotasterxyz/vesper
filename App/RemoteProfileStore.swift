@@ -33,7 +33,6 @@ enum RemoteProfileCore {
         let etag: URL
         let source: URL
         let meta: URL
-        let negative: URL
     }
 
     struct CacheMeta {
@@ -41,10 +40,6 @@ enum RemoteProfileCore {
         let fetchedAt: TimeInterval
         let ttl: TimeInterval
         let version: Int
-
-        func expired(now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
-            now >= fetchedAt + ttl
-        }
     }
 
     struct FetchResult {
@@ -69,24 +64,17 @@ enum RemoteProfileCore {
     static func applyCached() -> (applied: Bool, error: String) {
         var err = [CChar](repeating: 0, count: 256)
         let ok = err.withUnsafeMutableBufferPointer { buffer in
-            vesper_remote_profile_apply(buffer.baseAddress, buffer.count)
+            vesper_kernel_apply_remote_profile(buffer.baseAddress, buffer.count)
         }
         return (ok, cString(err))
     }
 
     static func refresh(machine: String, build: String, cachePath: String, appTag: String) -> RefreshOutcome {
         let paths = cachePaths(profilePath: cachePath, machine: machine, build: build)
-        let fm = FileManager.default
-        // Manual refresh always clears a negative-cache marker first.
-        try? fm.removeItem(at: paths.negative)
+        // Manual refresh always fetches; startup is cached-only. A failed
+        // fetch leaves the existing verified cache untouched.
         let result = runUpdate(machine: machine, build: build, paths: paths, appTag: appTag,
                                timeout: 8, forceUnconditional: false)
-        if !result.ok, result.status.hasPrefix("not-found") {
-            writeMeta(CacheMeta(appTag: appTag,
-                                fetchedAt: Date().timeIntervalSince1970,
-                                ttl: 900,
-                                version: cacheMetaVersion), to: paths.negative)
-        }
         let applied = applyCached()
         return RefreshOutcome(networkOK: result.ok,
                               status: result.status,
@@ -101,8 +89,7 @@ enum RemoteProfileCore {
             profile: profile,
             etag: dir.appendingPathComponent("\(machine)-\(build).etag"),
             source: dir.appendingPathComponent("\(machine)-\(build).source"),
-            meta: dir.appendingPathComponent("\(machine)-\(build).meta"),
-            negative: dir.appendingPathComponent("\(machine)-\(build).negative")
+            meta: dir.appendingPathComponent("\(machine)-\(build).meta")
         )
     }
 
@@ -116,21 +103,6 @@ enum RemoteProfileCore {
         return String(cString: pointer)
     }
 
-    private static func readMeta(_ url: URL) -> CacheMeta? {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-        var values: [String: String] = [:]
-        for line in text.split(separator: "\n") {
-            let parts = line.split(separator: "=", maxSplits: 1).map(String.init)
-            if parts.count == 2 { values[parts[0]] = parts[1] }
-        }
-        guard let app = values["app"],
-              let fetched = Double(values["fetched"] ?? ""),
-              let ttl = Double(values["ttl"] ?? ""),
-              fetched > 0, ttl > 0 else { return nil }
-        let version = Int(values["v"] ?? "") ?? 0
-        return CacheMeta(appTag: app, fetchedAt: fetched, ttl: ttl, version: version)
-    }
-
     private static func writeMeta(_ meta: CacheMeta, to url: URL) {
         let text = String(format: "v=%d\napp=%@\nfetched=%.0f\nttl=%.0f\n",
                           meta.version, meta.appTag, meta.fetchedAt, meta.ttl)
@@ -142,15 +114,16 @@ enum RemoteProfileCore {
         return TimeInterval(Int.random(in: 36...60) * 3600)
     }
 
-    private static func verifySigned(_ data: Data, machine: String, build: String, apply: Bool) -> (Bool, String) {
+    private static func verifyCandidateSigned(_ data: Data, machine: String, build: String) -> (Bool, String) {
         var err = [CChar](repeating: 0, count: 256)
         let ok: Bool = data.withUnsafeBytes { raw in
             let ptr = raw.bindMemory(to: UInt8.self).baseAddress
             return err.withUnsafeMutableBufferPointer { buffer in
                 machine.withCString { m in
                     build.withCString { b in
-                        lara_profile_verify_signed_bytes(ptr, raw.count, m, b, apply,
-                                                         buffer.baseAddress, buffer.count)
+                        vesper_kernel_verify_signed_profile_structural(ptr, raw.count, m, b,
+                                                                       buffer.baseAddress,
+                                                                       buffer.count)
                     }
                 }
             }
@@ -163,7 +136,9 @@ enum RemoteProfileCore {
         let ok: Bool = err.withUnsafeMutableBufferPointer { buffer in
             machine.withCString { m in
                 build.withCString { b in
-                    lara_profile_load_cached_signed(m, b, false, buffer.baseAddress, buffer.count)
+                    vesper_kernel_load_cached_signed_profile_structural(m, b,
+                                                                        buffer.baseAddress,
+                                                                        buffer.count)
                 }
             }
         }
@@ -258,7 +233,6 @@ enum RemoteProfileCore {
                                         fetchedAt: Date().timeIntervalSince1970,
                                         ttl: profileTTL(),
                                         version: cacheMetaVersion), to: paths.meta)
-                    try? fm.removeItem(at: paths.negative)
                     return UpdateResult(ok: true, status: "etag-hit")
                 }
                 // Stale ETag: drop it and unconditionally refetch once.
@@ -287,7 +261,7 @@ enum RemoteProfileCore {
                 only404 = false
                 continue
             }
-            let verified = verifySigned(body, machine: machine, build: build, apply: false)
+            let verified = verifyCandidateSigned(body, machine: machine, build: build)
             if !verified.0 {
                 lastErr = "reject:\(verified.1)"
                 only404 = false
@@ -303,7 +277,6 @@ enum RemoteProfileCore {
                                     fetchedAt: Date().timeIntervalSince1970,
                                     ttl: profileTTL(),
                                     version: cacheMetaVersion), to: paths.meta)
-                try? fm.removeItem(at: paths.negative)
             } catch {
                 lastErr = "cache-write-failed"
                 only404 = false
@@ -419,9 +392,9 @@ final class RemoteProfileStore: ObservableObject {
 
     /// Manual Refresh: fetches the signed profile, verifies it before touching
     /// the cache, then re-applies it. Never allowed while RemoteCall is active.
-    func refresh(blockedBy controller: RemoteCallController? = nil) {
+    func refresh(blockedBy controller: RemoteCallController) {
         guard !isBusy else { return }
-        if let controller, controller.blocksProfileRefresh {
+        if controller.blocksProfileRefresh {
             statusLine = "Disconnect RemoteCall before refreshing offsets."
             return
         }

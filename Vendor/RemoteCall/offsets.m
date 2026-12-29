@@ -202,65 +202,12 @@ bool vesper_remote_profile_apply(char *err, size_t errsz) {
         reset_offsets_globals();
         return false;
     }
-    if (!lara_profile_ready() || !gProfileExtra.remote_call_valid) {
-        if (err && errsz) snprintf(err, errsz, "profile has no RemoteCall block");
+    if (!lara_profile_ready()) {
+        if (err && errsz) snprintf(err, errsz, "signed profile not ready");
         goto fail;
     }
-    if (!gProfileExtra.va_layout_valid || gProfileExtra.va_kernel_range_count == 0 ||
-        !gProfileExtra.va_mask || !gProfileExtra.va_sign_bit ||
-        !gProfileExtra.va_sign_extend_mask) {
-        if (err && errsz) snprintf(err, errsz, "profile VA layout is incomplete");
-        goto fail;
-    }
-    for (uint32_t i = 0; i < gProfileExtra.va_kernel_range_count; i++) {
-        if (!gProfileExtra.va_kernel_lo[i] ||
-            gProfileExtra.va_kernel_lo[i] >= gProfileExtra.va_kernel_hi[i]) {
-            if (err && errsz) snprintf(err, errsz, "profile VA ranges are invalid");
-            goto fail;
-        }
-    }
-    // Structural invariants already require every remote_call field to be
-    // nonzero, but re-check the fields TaskRop and the process walk consume.
-    // On iPhone18,3/24A446 four lara_offsets are legitimately zero:
-    // off_ipc_entry_ie_object, off_proc_p_list_le_next, off_vm_map_hdr and
-    // off_vm_map_header_links_next. They are kept out of the nonzero gate.
-    if (!gProfileExtra.rc_thread_machine_flags || !gProfileExtra.rc_thread_options ||
-        !gProfileExtra.rc_thread_machine_CpuDatap ||
-        !gProfileExtra.rc_task_exc_guard || !gProfileExtra.rc_task_itk_space ||
-        !gProfileExtra.rc_task_map || !gProfileExtra.rc_task_proc_ro ||
-        !gProfileExtra.rc_cpu_pending_ast ||
-        !off_arm_kernel_saved_state_sp ||
-        !off_ipc_port_ip_kobject || !off_ipc_space_is_table ||
-        !off_proc_p_name || !off_proc_p_pid ||
-        !off_proc_p_proc_ro || !off_proc_ro_pr_task ||
-        !off_task_itk_space || !off_task_map || !off_task_task_exc_guard ||
-        !off_task_threads_next || !off_thread_ast || !off_thread_ctid ||
-        !off_thread_guard_exc_info_code || !off_thread_mach_exc_info_code ||
-        !off_thread_mach_exc_info_exception_type ||
-        !off_thread_mach_exc_info_os_reason ||
-        !off_thread_machine_contextdata || !off_thread_machine_jop_pid ||
-        !off_thread_machine_kstackptr || !off_thread_machine_rop_pid ||
-        !off_thread_machine_upcb || !off_thread_mutex_lck_mtx_data ||
-        !off_thread_options || !off_thread_ro_tro_proc ||
-        !off_thread_ro_tro_task || !off_thread_t_tro ||
-        !off_thread_task_threads_next || !off_vm_map_entry_links_next ||
-        !off_vm_map_entry_vme_alias || !off_vm_map_entry_vme_object_or_delta ||
-        !off_vm_map_header_nentries || !off_vm_object_ref_count ||
-        !off_vm_object_vo_un1_vou_size || !sizeof_ipc_entry ||
-        !gProfileExtra.allproc || !gProfileExtra.kernproc) {
-        if (err && errsz) snprintf(err, errsz, "profile RemoteCall offsets are incomplete");
-        goto fail;
-    }
+    if (!lara_profile_validate_remote_call(err, errsz)) goto fail;
     uint32_t bits = lara_profile_va_bits();
-    if (bits != 42 && bits != 39) {
-        if (err && errsz) snprintf(err, errsz, "unsupported kernel VA width %u", bits);
-        goto fail;
-    }
-    if (gProfileExtra.va_mask != ((1ULL << bits) - 1ULL) ||
-        gProfileExtra.va_sign_bit != (1ULL << (bits - 1))) {
-        if (err && errsz) snprintf(err, errsz, "profile VA layout mismatch");
-        goto fail;
-    }
     smr_base = 2;
     t1sz_boot = 64 - bits;
     if (bits == 42) {

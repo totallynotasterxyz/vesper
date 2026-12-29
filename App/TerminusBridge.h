@@ -131,4 +131,21 @@ FOUNDATION_EXPORT int vesper_krw_write64_exact(uint64_t address,
 FOUNDATION_EXPORT int vesper_krw_write32_exact(uint64_t address,
                                                uint32_t value);
 
+/// Serialize signed-profile application with Terminus kernel operations and
+/// reject it while any RemoteCall lease is held, so applied offset globals
+/// cannot change underneath a live RemoteCall session. Returns true only when
+/// the full signed-profile validation succeeded and the profile is applied.
+FOUNDATION_EXPORT bool vesper_kernel_apply_remote_profile(char *err,
+                                                           size_t errsz);
+FOUNDATION_EXPORT void vesper_kernel_clear_remote_profile_state(void);
+
+/// Verify a candidate signed profile or the cached profile completely without
+/// disturbing the applied profile state, serialized under the kernel lock so
+/// temporary validation state is never observed by kernel operations.
+FOUNDATION_EXPORT bool vesper_kernel_verify_signed_profile_structural(
+    const uint8_t *bytes, size_t len, const char *machine, const char *build,
+    char *err, size_t errsz);
+FOUNDATION_EXPORT bool vesper_kernel_load_cached_signed_profile_structural(
+    const char *machine, const char *build, char *err, size_t errsz);
+
 NS_ASSUME_NONNULL_END

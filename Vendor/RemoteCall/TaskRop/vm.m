@@ -160,7 +160,9 @@ struct vmobj vmgetptr(uint64_t map, uint64_t address) {
         fflush(stdout);
         return result;
     }
-    uint64_t obj = lara_profile_preserve_ptr(raw & ~3ULL);  // direct vm_object*, already 4-byte aligned
+    uint64_t objRaw = raw & ~3ULL;
+    lara_profile_note_raw_ptr(objRaw);
+    uint64_t obj = lara_profile_preserve_ptr(objRaw);  // direct vm_object*, already 4-byte aligned
     if (!obj || !lara_profile_is_kptr(obj)) {
         printf("(vm) invalid object addr=0x%llx start=0x%llx end=0x%llx raw=0x%llx alias=0x%llx flags=0x%x\n",
                (unsigned long long)entryaddr, (unsigned long long)entry.vme_start,
@@ -201,7 +203,9 @@ struct vmshmem vmcreateshmemwithobj(struct vmobj *object) {
     struct vmmapentry entry = {0};
     ds_kreadbuf(nextaddr, &entry, sizeof(entry));
     uint64_t raw = entry.vme_object_value;
-    uint64_t rawobj = lara_profile_preserve_ptr(raw & ~3ULL);
+    uint64_t rawobjInput = raw & ~3ULL;
+    lara_profile_note_raw_ptr(rawobjInput);
+    uint64_t rawobj = lara_profile_preserve_ptr(rawobjInput);
     if (raw == 0 || (raw & 3ULL) != 0 || !lara_profile_is_kptr(rawobj)) {
         printf("(vm) copy entry is not a normal vm_object raw=0x%llx\n", (unsigned long long)raw);
         mach_vm_deallocate(mach_task_self_, localaddr, roundedsize);

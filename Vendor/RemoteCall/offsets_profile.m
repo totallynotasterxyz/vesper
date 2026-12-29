@@ -22,7 +22,10 @@
 lara_carrier_offsets_t gCarrierOffsets;
 lara_profile_extra_t gProfileExtra;
 static bool gProfileReady = false;
+static int gWidePtrTagMode = 0;      // 0 unknown, 1 tags active, 2 no-tag kernel
+static int gWidePlainTagFCount = 0;
 static void lara_profile_reset_ptr_tag_mode(void);
+static bool lara_profile_validate_structural_invariants(void);
 
 // Implemented in RemoteProfileUpdater.swift via @_cdecl.
 extern bool lara_swift_ed25519_verify(const uint8_t *pub, const uint8_t *msg, size_t msgLen,
@@ -1080,19 +1083,19 @@ static bool lara_sha256_hex_matches(NSData *data, NSString *expected) {
     return strncasecmp(hex, expected.UTF8String, 64) == 0;
 }
 
-bool lara_profile_verify_signed_bytes(const uint8_t *bytes, size_t len,
-                                      const char *machine, const char *build,
-                                      bool apply, char *err, size_t errsz) {
+static NSData *lara_profile_extract_signed_payload(const uint8_t *bytes, size_t len,
+                                                   const char *machine, const char *build,
+                                                   char *err, size_t errsz) {
     if (!bytes || !len || !machine || !build) {
         lara_err(err, errsz, "empty-envelope");
-        return false;
+        return nil;
     }
     NSData *data = [NSData dataWithBytes:bytes length:len];
     NSError *e = nil;
     id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&e];
     if (![obj isKindOfClass:[NSDictionary class]]) {
         lara_err(err, errsz, "envelope-not-json");
-        return false;
+        return nil;
     }
     NSDictionary *env = obj;
     // Envelope identity must match the requested machine+build.
@@ -1101,17 +1104,17 @@ bool lara_profile_verify_signed_bytes(const uint8_t *bytes, size_t len,
     if (em && (![em isKindOfClass:[NSString class]] ||
                ![em isEqualToString:[NSString stringWithUTF8String:machine]])) {
         lara_err(err, errsz, "envelope-machine-mismatch");
-        return false;
+        return nil;
     }
     if (eb && (![eb isKindOfClass:[NSString class]] ||
                ![eb isEqualToString:[NSString stringWithUTF8String:build]])) {
         lara_err(err, errsz, "envelope-build-mismatch");
-        return false;
+        return nil;
     }
     id envSchema = env[@"schema"];
     if (envSchema && (![envSchema isKindOfClass:[NSNumber class]] || [envSchema intValue] != 1)) {
         lara_err(err, errsz, "envelope-schema-mismatch");
-        return false;
+        return nil;
     }
 
     NSData *payload = nil;
@@ -1121,22 +1124,22 @@ bool lara_profile_verify_signed_bytes(const uint8_t *bytes, size_t len,
         NSMutableData *canon = [NSMutableData data];
         if (!lara_json_canonical(env[@"profile"], canon)) {
             lara_err(err, errsz, "canonical-failed");
-            return false;
+            return nil;
         }
         if (!lara_sha256_hex_matches(canon, env[@"sha256"])) {
             lara_err(err, errsz, "sha256-mismatch");
-            return false;
+            return nil;
         }
         NSString *sigStr = env[@"signature_ed25519"];
         if (![sigStr isKindOfClass:[NSString class]]) sigStr = env[@"signature"];
         NSData *sig = lara_decode_signature(sigStr);
         if (!sig) {
             lara_err(err, errsz, "bad-signature-encoding");
-            return false;
+            return nil;
         }
         if (!lara_verify_ed25519(canon, sig)) {
             lara_err(err, errsz, "bad-signature");
-            return false;
+            return nil;
         }
         payload = canon;
     } else {
@@ -1144,28 +1147,28 @@ bool lara_profile_verify_signed_bytes(const uint8_t *bytes, size_t len,
         NSData *sig = lara_decode_signature(sigStr);
         if (!sig) {
             lara_err(err, errsz, "bad-signature-encoding");
-            return false;
+            return nil;
         }
         NSString *payloadB64 = env[@"payload_b64"];
         if ([payloadB64 isKindOfClass:[NSString class]]) {
             payload = [[NSData alloc] initWithBase64EncodedString:payloadB64 options:0];
             if (!payload.length) {
                 lara_err(err, errsz, "bad-payload-b64");
-                return false;
+                return nil;
             }
             if (!lara_verify_ed25519(payload, sig)) {
                 lara_err(err, errsz, "bad-signature");
-                return false;
+                return nil;
             }
         } else if ([env[@"payload"] isKindOfClass:[NSDictionary class]]) {
             NSMutableData *canon = [NSMutableData data];
             if (!lara_json_canonical(env[@"payload"], canon)) {
                 lara_err(err, errsz, "canonical-failed");
-                return false;
+                return nil;
             }
             if (!lara_verify_ed25519(canon, sig)) {
                 lara_err(err, errsz, "bad-signature");
-                return false;
+                return nil;
             }
             payload = canon;
         } else {
@@ -1174,11 +1177,11 @@ bool lara_profile_verify_signed_bytes(const uint8_t *bytes, size_t len,
             NSMutableData *canon = [NSMutableData data];
             if (!lara_json_canonical(flat, canon)) {
                 lara_err(err, errsz, "canonical-failed");
-                return false;
+                return nil;
             }
             if (!lara_verify_ed25519(canon, sig)) {
                 lara_err(err, errsz, "bad-signature");
-                return false;
+                return nil;
             }
             payload = canon;
         }
@@ -1188,7 +1191,7 @@ bool lara_profile_verify_signed_bytes(const uint8_t *bytes, size_t len,
     NSString *eku = env[@"kernel_uuid"];
     if (eku && ![eku isKindOfClass:[NSString class]]) {
         lara_err(err, errsz, "bad-envelope-kernel-uuid");
-        return false;
+        return nil;
     }
     id profObj = env[@"profile"];
     if ([profObj isKindOfClass:[NSDictionary class]]) {
@@ -1196,15 +1199,157 @@ bool lara_profile_verify_signed_bytes(const uint8_t *bytes, size_t len,
         if (eku && eku.length && [pku isKindOfClass:[NSString class]] && pku.length &&
             [eku caseInsensitiveCompare:pku] != NSOrderedSame) {
             lara_err(err, errsz, "kernel-uuid-mismatch");
-            return false;
+            return nil;
         }
     }
     if (eku && eku.length && !lara_kernel_uuid_matches(eku)) {
         lara_err(err, errsz, "kernel-uuid-mismatch");
+        return nil;
+    }
+    return payload;
+}
+
+
+bool lara_profile_validate_remote_call(char *err, size_t errsz) {
+    if (!gProfileExtra.remote_call_valid) {
+        lara_err(err, errsz, "profile has no RemoteCall block");
         return false;
     }
+    if (!gProfileExtra.va_layout_valid || gProfileExtra.va_kernel_range_count == 0 ||
+        !gProfileExtra.va_mask || !gProfileExtra.va_sign_bit ||
+        !gProfileExtra.va_sign_extend_mask) {
+        lara_err(err, errsz, "profile VA layout is incomplete");
+        return false;
+    }
+    for (uint32_t i = 0; i < gProfileExtra.va_kernel_range_count; i++) {
+        if (!gProfileExtra.va_kernel_lo[i] ||
+            gProfileExtra.va_kernel_lo[i] >= gProfileExtra.va_kernel_hi[i]) {
+            lara_err(err, errsz, "profile VA ranges are invalid");
+            return false;
+        }
+    }
+    // Structural invariants already require every remote_call field to be
+    // nonzero, but re-check the fields TaskRop and the process walk consume.
+    // On iPhone18,3/24A446 four lara_offsets are legitimately zero:
+    // off_ipc_entry_ie_object, off_proc_p_list_le_next, off_vm_map_hdr and
+    // off_vm_map_header_links_next. They are kept out of the nonzero gate.
+    if (!gProfileExtra.rc_thread_machine_flags || !gProfileExtra.rc_thread_options ||
+        !gProfileExtra.rc_thread_machine_CpuDatap ||
+        !gProfileExtra.rc_task_exc_guard || !gProfileExtra.rc_task_itk_space ||
+        !gProfileExtra.rc_task_map || !gProfileExtra.rc_task_proc_ro ||
+        !gProfileExtra.rc_cpu_pending_ast ||
+        !off_arm_kernel_saved_state_sp ||
+        !off_ipc_port_ip_kobject || !off_ipc_space_is_table ||
+        !off_proc_p_name || !off_proc_p_pid ||
+        !off_proc_p_proc_ro || !off_proc_ro_pr_task ||
+        !off_task_itk_space || !off_task_map || !off_task_task_exc_guard ||
+        !off_task_threads_next || !off_thread_ast || !off_thread_ctid ||
+        !off_thread_guard_exc_info_code || !off_thread_mach_exc_info_code ||
+        !off_thread_mach_exc_info_exception_type ||
+        !off_thread_mach_exc_info_os_reason ||
+        !off_thread_machine_contextdata || !off_thread_machine_jop_pid ||
+        !off_thread_machine_kstackptr || !off_thread_machine_rop_pid ||
+        !off_thread_machine_upcb || !off_thread_mutex_lck_mtx_data ||
+        !off_thread_options || !off_thread_ro_tro_proc ||
+        !off_thread_ro_tro_task || !off_thread_t_tro ||
+        !off_thread_task_threads_next || !off_vm_map_entry_links_next ||
+        !off_vm_map_entry_vme_alias || !off_vm_map_entry_vme_object_or_delta ||
+        !off_vm_map_header_nentries || !off_vm_object_ref_count ||
+        !off_vm_object_vo_un1_vou_size || !sizeof_ipc_entry ||
+        !gProfileExtra.allproc || !gProfileExtra.kernproc) {
+        lara_err(err, errsz, "profile RemoteCall offsets are incomplete");
+        return false;
+    }
+    uint32_t bits = lara_profile_va_bits();
+    if (bits != 42 && bits != 39) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "unsupported kernel VA width %u", bits);
+        lara_err(err, errsz, msg);
+        return false;
+    }
+    if (gProfileExtra.va_mask != ((1ULL << bits) - 1ULL) ||
+        gProfileExtra.va_sign_bit != (1ULL << (bits - 1))) {
+        lara_err(err, errsz, "profile VA layout mismatch");
+        return false;
+    }
+    return true;
+}
+
+bool lara_profile_verify_signed_bytes(const uint8_t *bytes, size_t len,
+                                      const char *machine, const char *build,
+                                      bool apply, char *err, size_t errsz) {
+    NSData *payload = lara_profile_extract_signed_payload(bytes, len, machine, build,
+                                                           err, errsz);
+    if (!payload) return false;
     return lara_profile_validate_payload_bytes((const uint8_t *)payload.bytes, payload.length,
                                                machine, build, apply, err, errsz);
+}
+
+// Validate a signed profile completely (signature, schema, structural and
+// RemoteCall invariants) without disturbing the currently applied globals.
+// Used before replacing the cache so a rejected candidate never overwrites a
+// working profile.
+bool lara_profile_verify_signed_bytes_structural(const uint8_t *bytes, size_t len,
+                                                 const char *machine, const char *build,
+                                                 char *err, size_t errsz) {
+    NSData *payload = lara_profile_extract_signed_payload(bytes, len, machine, build,
+                                                           err, errsz);
+    if (!payload) return false;
+
+    lara_profile_extra_t savedExtra = gProfileExtra;
+    lara_carrier_offsets_t savedCarrier = gCarrierOffsets;
+    uint32_t savedOffsets[sizeof(gLaraOffsets) / sizeof(gLaraOffsets[0])];
+    for (size_t i = 0; i < sizeof(gLaraOffsets) / sizeof(gLaraOffsets[0]); i++) {
+        savedOffsets[i] = *gLaraOffsets[i].ptr;
+    }
+    char savedMachine[sizeof(gSelMachine)];
+    char savedBuild[sizeof(gSelBuild)];
+    char savedSource[sizeof(gSelSource)];
+    memcpy(savedMachine, gSelMachine, sizeof(savedMachine));
+    memcpy(savedBuild, gSelBuild, sizeof(savedBuild));
+    memcpy(savedSource, gSelSource, sizeof(savedSource));
+    int savedTagMode = gWidePtrTagMode;
+    int savedPlainTagFCount = gWidePlainTagFCount;
+    bool savedReady = gProfileReady;
+
+    bool ok = false;
+    char localErr[128] = {0};
+    // Match lara_profile_init(), which clears carrier globals before apply.
+    memset(&gCarrierOffsets, 0, sizeof(gCarrierOffsets));
+    if (lara_profile_validate_payload_bytes((const uint8_t *)payload.bytes, payload.length,
+                                            machine, build, true,
+                                            localErr, sizeof(localErr))) {
+        memset(gSelMachine, 0, sizeof(gSelMachine));
+        memset(gSelBuild, 0, sizeof(gSelBuild));
+        snprintf(gSelMachine, sizeof(gSelMachine), "%s", machine);
+        snprintf(gSelBuild, sizeof(gSelBuild), "%s", build);
+        if (!lara_profile_validate_structural_invariants()) {
+            snprintf(localErr, sizeof(localErr), "%s",
+                     gProfileExtra.invariants_error[0]
+                        ? gProfileExtra.invariants_error : "invariant-failed");
+        } else if (!lara_profile_validate_remote_call(localErr, sizeof(localErr))) {
+            if (!localErr[0]) snprintf(localErr, sizeof(localErr), "remote-call-invalid");
+        } else {
+            ok = true;
+        }
+    }
+
+    gProfileExtra = savedExtra;
+    gCarrierOffsets = savedCarrier;
+    for (size_t i = 0; i < sizeof(gLaraOffsets) / sizeof(gLaraOffsets[0]); i++) {
+        *gLaraOffsets[i].ptr = savedOffsets[i];
+    }
+    memcpy(gSelMachine, savedMachine, sizeof(gSelMachine));
+    memcpy(gSelBuild, savedBuild, sizeof(gSelBuild));
+    memcpy(gSelSource, savedSource, sizeof(gSelSource));
+    gWidePtrTagMode = savedTagMode;
+    gWidePlainTagFCount = savedPlainTagFCount;
+    gProfileReady = savedReady;
+
+    if (!ok && err && errsz) {
+        snprintf(err, errsz, "%s", localErr[0] ? localErr : "invalid-profile");
+    }
+    return ok;
 }
 
 bool lara_profile_load_cached_signed(const char *machine, const char *build,
@@ -1217,6 +1362,19 @@ bool lara_profile_load_cached_signed(const char *machine, const char *build,
     }
     return lara_profile_verify_signed_bytes((const uint8_t *)data.bytes, data.length,
                                             machine, build, apply, err, errsz);
+}
+
+bool lara_profile_load_cached_signed_structural(const char *machine, const char *build,
+                                                char *err, size_t errsz) {
+    const char *path = lara_profile_cached_path(machine, build);
+    NSData *data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:path]];
+    if (!data.length) {
+        lara_err(err, errsz, "no-cache");
+        return false;
+    }
+    return lara_profile_verify_signed_bytes_structural((const uint8_t *)data.bytes,
+                                                       data.length, machine, build,
+                                                       err, errsz);
 }
 
 bool lara_profile_supported(const char *machine, const char *build) {
@@ -1264,9 +1422,6 @@ static bool lara_profile_is_canonical_kernel(uint64_t c) {
            (c & 0xffff000000000000ULL) == 0xffff000000000000ULL &&
            c != 0xffffffffffffffffULL;
 }
-
-static int gWidePtrTagMode = 0;      // 0 unknown, 1 tags active, 2 no-tag kernel
-static int gWidePlainTagFCount = 0;
 
 static void lara_profile_reset_ptr_tag_mode(void) {
     gWidePtrTagMode = 0;
@@ -1440,6 +1595,10 @@ static bool lara_profile_validate_structural_invariants(void) {
         if (gProfileExtra.rc_cpu_pending_ast != 0x4c) INV_FAIL("cpu-pending-ast");
         if (gProfileExtra.rc_thread_machine_flags != gProfileExtra.thread_jop_flags) INV_FAIL("thread-machine-flags-mismatch");
         if (off_thread_options && gProfileExtra.rc_thread_options != off_thread_options) INV_FAIL("thread-options-mismatch");
+        if (!gProfileExtra.thread_machine_cpudatap ||
+            gProfileExtra.thread_machine_cpudatap != gProfileExtra.rc_thread_machine_CpuDatap) {
+            INV_FAIL("thread-cpudatap-mismatch");
+        }
     }
     if (gProfileExtra.scratch_size && gProfileExtra.scratch_size != 0x3000) INV_FAIL("scratch-size");
     if (gProfileExtra.trace_ring_base && gProfileExtra.trace_ring_counter &&

@@ -92,6 +92,7 @@ int disable_excguard_kill(uint64_t task);
     // Terminus-style exception-reply session (iOS 27 path; over libkrw F2)
     void *_termSession;
     NSString *_processName;
+    BOOL _lastCallDelivered;
 }
 
 @property(nonatomic) NSString *lastError;
@@ -103,6 +104,9 @@ int disable_excguard_kill(uint64_t task);
 @property(nonatomic, readonly) uint64_t taskAddr;
 @property(nonatomic, readonly) BOOL isBroken;
 @property(nonatomic, readonly) BOOL isTargetAlive;
+// YES when the most recent remote call was actually dispatched to the target
+// (statereply succeeded), even if the target then exited without replying.
+@property(nonatomic, readonly) BOOL lastCallDelivered;
 @property(nonatomic, readonly, copy, nullable) NSString *processName;
 @property(nonatomic) uint64_t callThreadAddr;
 @property(nonatomic) uint64_t trojanThreadAddr;

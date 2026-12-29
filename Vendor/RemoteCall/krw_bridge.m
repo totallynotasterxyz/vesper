@@ -125,8 +125,10 @@ static uint64_t __attribute((naked)) vs_xpaci_instruction(uint64_t a) {
 static uint64_t ds_xpaci(uint64_t a) {
     if (!ds_is_arm64e()) return a;
     if (lara_profile_is_wide_va()) {
-        // Wide VA: canonicalize the high nibble and preserve the real MTE tag
-        // nibble in bits 59:56. Never run XPACI on an already tagged pointer.
+        // Wide VA: learn tag mode from the raw pointer, canonicalize the high
+        // nibble and preserve the real MTE tag nibble in bits 59:56. Never
+        // run XPACI on an already tagged pointer.
+        lara_profile_note_raw_ptr(a);
         return lara_profile_preserve_ptr(a);
     }
     if ((a & 0xFFFFFF0000000000ULL) == 0xFFFFFF0000000000ULL) {
@@ -161,8 +163,12 @@ bool ds_isvalid(uint64_t value) {
 }
 
 bool ds_is_mapped(uint64_t address) {
-    uint64_t value = 0;
-    return ds_kread64_checked(address, &value);
+    if (!address) return false;
+    uint8_t probe = 0;
+    // A single validated byte read answers mapping without the retry delay of
+    // ds_kread64_checked(); no current TaskRop caller depends on the old
+    // conservative double-read behavior.
+    return vesper_krw_read_bytes(address, &probe, 1) == 0;
 }
 
 uint64_t ds_get_kernel_base(void) {

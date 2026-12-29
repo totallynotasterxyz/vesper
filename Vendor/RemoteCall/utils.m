@@ -82,6 +82,7 @@ static bool is_kptr(uint64_t p) {
 // Match lara/libkrw wide-VA pointer handling: preserve the low-nibble MTE tag
 // and never run XPACI on an already tagged pointer.
 static inline uint64_t retag_ptr(uint64_t raw) {
+    lara_profile_note_raw_ptr(raw);
     return lara_profile_preserve_ptr(raw);
 }
 

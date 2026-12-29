@@ -70,6 +70,9 @@ static void rc_ios16_log_return_path_thread(uint64_t thread, const char *stage);
 // 0x1b0 on 24A446/A14). The CPU active-thread pointer lives there; hardcoding
 // it made every target thread look idle on A14/24A446.
 static inline uint32_t rc_thread_cpu_offset(void) {
+    if (gProfileExtra.remote_call_valid && gProfileExtra.rc_thread_machine_CpuDatap) {
+        return gProfileExtra.rc_thread_machine_CpuDatap;
+    }
     uint32_t off = gProfileExtra.thread_machine_cpudatap;
     return off ? off : 0x1b8U;
 }
@@ -510,6 +513,7 @@ typedef struct {
     // be executing the call, so every later call fails fast instead of
     // parking the UI for another full timeout per selector.
     int broken;
+    int lastCallDelivered;
     const char *lastFn;
     char brokenReason[256];
 } rc_term_session_t;
@@ -930,7 +934,9 @@ static uint64_t rc_term_session_call(rc_term_session_t *s, const char *fnName, u
                                      const uint64_t *args, int nargs,
                                      const uint64_t *data19, int ndata,
                                      int timeoutMs) {
-    if (!s || !s->active || s->broken) return 0;
+    if (!s) return 0;
+    s->lastCallDelivered = 0;
+    if (!s->active || s->broken) return 0;
     const char *label = (fnName && fnName[0]) ? fnName : (s->lastFn ?: "?");
     s->lastFn = label;
     if (timeoutMs < 1000) timeoutMs = 1000;
@@ -966,6 +972,9 @@ static uint64_t rc_term_session_call(rc_term_session_t *s, const char *fnName, u
         fflush(stdout);
         return 0;
     }
+    // The target thread has now been resumed with the requested PC/args. A
+    // later timeout or lost reply does not mean the call was never delivered.
+    s->lastCallDelivered = 1;
     excmsg exc2;
     memset(&exc2, 0, sizeof(exc2));
     if (!waitexc(s->exPort, &exc2, timeoutMs, false)) {
@@ -1120,6 +1129,7 @@ static int rc_term_session_resume(rc_term_session_t *s, uint64_t guardCode) {
 
 static uint64_t rc_unpac39_ptr(uint64_t v) {
     if (!v) return 0;
+    lara_profile_note_raw_ptr(v);
     return lara_profile_preserve_ptr(v);
 }
 
@@ -1174,6 +1184,10 @@ static uint64_t rc_term_find_spilled_tro(uint64_t kstack, uint64_t dummyTro) {
 - (BOOL)isBroken {
     if (!_termSession) return NO;
     return ((rc_term_session_t *)_termSession)->broken != 0;
+}
+
+- (BOOL)lastCallDelivered {
+    return _lastCallDelivered;
 }
 
 - (BOOL)isTargetAlive {
@@ -1556,6 +1570,7 @@ static uint64_t rc_term_find_spilled_tro(uint64_t kstack, uint64_t dummyTro) {
 - (NSUInteger)doRemoteCallTempWithTimeout:(int)timeout functionName:(char *)name functionPointer:(void*)ptr
                                      args:(uint64_t *)args argCount:(NSUInteger)argCount
 {
+    _lastCallDelivered = NO;
     if (_termSession) {
         rc_term_session_t *s = (rc_term_session_t *)_termSession;
         if (s->broken) {
@@ -1564,6 +1579,7 @@ static uint64_t rc_term_find_spilled_tro(uint64_t kstack, uint64_t dummyTro) {
         }
         int t = (timeout > 10000) ? timeout : 10000;
         uint64_t ret = rc_term_session_call(s, name, (uint64_t)(uintptr_t)ptr, args, (int)argCount, NULL, 0, t);
+        _lastCallDelivered = s->lastCallDelivered ? YES : NO;
         if (s->broken)
             self.lastError = rc_term_broken_error_string(s, name);
         return (NSUInteger)ret;
@@ -1581,6 +1597,7 @@ static uint64_t rc_term_find_spilled_tro(uint64_t kstack, uint64_t dummyTro) {
                                           args:(uint64_t *)args
                                       argCount:(NSUInteger)argCount
 {
+    _lastCallDelivered = NO;
     int newTimeout = (10000 > timeout) ? 10000 : timeout;
     uint64_t pcAddr = nativestrip((uint64_t)ptr);
 
@@ -1603,6 +1620,7 @@ static uint64_t rc_term_find_spilled_tro(uint64_t kstack, uint64_t dummyTro) {
     if (!statereply(exc, &exc->threadState)) {
         return 0;
     }
+    _lastCallDelivered = YES;
 
     if (timeout < 0) {
         return 0;
@@ -1634,6 +1652,7 @@ static uint64_t rc_term_find_spilled_tro(uint64_t kstack, uint64_t dummyTro) {
                             args:(uint64_t *)args argCount:(NSUInteger)argCount
 {
     __sync_fetch_and_add(&gRcInflight, 1);
+    _lastCallDelivered = NO;
     NSUInteger ret = 0;
     if (_termSession) {
         rc_term_session_t *s = (rc_term_session_t *)_termSession;
@@ -1642,6 +1661,7 @@ static uint64_t rc_term_find_spilled_tro(uint64_t kstack, uint64_t dummyTro) {
         } else {
             int t = (timeout > 10000) ? timeout : 10000;
             ret = (NSUInteger)rc_term_session_call(s, name, (uint64_t)(uintptr_t)pcAddr, args, (int)argCount, NULL, 0, t);
+            _lastCallDelivered = s->lastCallDelivered ? YES : NO;
             if (s->broken)
                 self.lastError = rc_term_broken_error_string(s, name);
         }
@@ -1663,6 +1683,7 @@ static uint64_t rc_term_find_spilled_tro(uint64_t kstack, uint64_t dummyTro) {
                              functionName:(char *)name functionPointer:(void*)ptr
                                      args:(uint64_t *)args argCount:(NSUInteger)argCount
 {
+    _lastCallDelivered = NO;
     int newTimeout = (10000 > timeout) ? 10000 : timeout;
     uint64_t pcAddr = nativestrip((uint64_t)ptr);
     printf("(rc) pcAddr for %s: 0x%llx\n", name, pcAddr);
@@ -1715,6 +1736,7 @@ static uint64_t rc_term_find_spilled_tro(uint64_t kstack, uint64_t dummyTro) {
         }
         return 0;
     }
+    _lastCallDelivered = YES;
 
     if (timeout < 0) {
         if (ptr == pthread_exit) {

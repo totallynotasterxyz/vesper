@@ -243,6 +243,16 @@ int lara_profile_selftest(void);
 bool lara_profile_verify_signed_bytes(const uint8_t *bytes, size_t len,
                                       const char *machine, const char *build,
                                       bool apply, char *err, size_t errsz);
+// Fully validate signed bytes (signature, schema, structural invariants and
+// RemoteCall completeness) without mutating the applied profile globals.
+bool lara_profile_verify_signed_bytes_structural(const uint8_t *bytes, size_t len,
+                                                 const char *machine, const char *build,
+                                                 char *err, size_t errsz);
+bool lara_profile_load_cached_signed_structural(const char *machine, const char *build,
+                                                char *err, size_t errsz);
+// Check the currently populated gProfileExtra/off_* globals for RemoteCall
+// completeness and VA-layout consistency.
+bool lara_profile_validate_remote_call(char *err, size_t errsz);
 // Verify the cached signed envelope for machine+build (optionally applying it).
 bool lara_profile_load_cached_signed(const char *machine, const char *build,
                                      bool apply, char *err, size_t errsz);

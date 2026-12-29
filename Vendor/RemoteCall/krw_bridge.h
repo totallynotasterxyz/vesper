@@ -1,0 +1,72 @@
+//
+//  krw_bridge.h
+//  Vesper RemoteCall compatibility bridge
+//
+//  Minimal ds_* surface over Vesper's vendored Terminus kernel R/W. Semantics
+//  match lara-f2's krw_bridge (AGPL-3.0) as consumed by the ported TaskRop
+//  RemoteCall implementation.
+//
+
+#ifndef vesper_ds_h
+#define vesper_ds_h
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef void (*ds_log_callback_t)(const char *message);
+typedef void (*ds_progress_callback_t)(double progress);
+typedef void (*ds_status_callback_t)(const char *status);
+
+void ds_set_log_callback(ds_log_callback_t callback);
+void ds_set_progress_callback(ds_progress_callback_t callback);
+void ds_set_status_callback(ds_status_callback_t callback);
+
+bool ds_is_ready(void);
+bool ds_isvalid(uint64_t addr);
+bool ds_is_mapped(uint64_t address);
+bool ds_supports_kcall(void);
+
+uint64_t ds_kread64(uint64_t address);
+bool ds_kread64_checked(uint64_t address, uint64_t *out);
+uint32_t ds_kread32(uint64_t address);
+uint16_t ds_kread16(uint64_t addr);
+uint8_t ds_kread8(uint64_t addr);
+void ds_kwrite64(uint64_t address, uint64_t value);
+bool ds_kwrite64_checked(uint64_t address, uint64_t value);
+bool ds_kwrite64_exact(uint64_t address, uint64_t value);
+void ds_kwrite32_exact(uint64_t address, uint32_t value);
+void ds_kwrite32(uint64_t address, uint32_t value);
+void ds_kwrite16(uint64_t addr, uint16_t val);
+void ds_kwrite8(uint64_t what, uint8_t val);
+void ds_kread(uint64_t address, void *buffer, uint64_t size);
+void ds_kwrite(uint64_t address, void *buffer, uint64_t size);
+void ds_kwritezoneelement(uint64_t dst, const void *src, uint64_t len);
+void ds_kreadbuf(uint64_t addr, void *buf, uint64_t len);
+void ds_kwritebuf(uint64_t addr, const void *buf, uint64_t len);
+uint64_t ds_kreadptr(uint64_t va);
+uint64_t ds_kreadsmrptr(uint64_t va);
+uint64_t ds_kallocarrdec(uint64_t ptr);
+
+uint64_t ds_get_kernel_base(void);
+uint64_t ds_get_kernel_slide(void);
+uint64_t ds_get_pcbinfo(void);
+uint64_t ds_get_rw_socket_pcb(void);
+uint64_t ds_get_our_proc(void);
+uint64_t ds_get_our_task(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#if defined(__OBJC__)
+#import <UIKit/UIKit.h>
+#define SYSTEM_VERSION_GREATER_THAN_OR_EQUAL_TO(v) \
+    ([[[UIDevice currentDevice] systemVersion] compare:v options:NSNumericSearch] != NSOrderedAscending)
+#endif
+
+#endif /* vesper_ds_h */

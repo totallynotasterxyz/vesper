@@ -3,6 +3,8 @@
 
 #import <Foundation/Foundation.h>
 #import <stdbool.h>
+#import <stddef.h>
+#import <stdint.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -98,5 +100,35 @@ FOUNDATION_EXPORT bool vesper_ownership_guard_tripped(void);
 
 /// Clears the ownership panic marker and last error.
 FOUNDATION_EXPORT void vesper_reset_ownership_guard(void);
+
+// MARK: - Experimental RemoteCall kernel lease and locked R/W bridge
+
+/// Acquire one reference to the live Terminus kernel session. The caller
+/// must hold it across a RemoteCall session so path-window/ownership cleanup
+/// cannot tear the kernel transport down mid-operation. Returns 0 on success
+/// (the session is ready), or a negative error/status code. Requires a
+/// verified signed offsets profile. Pair every successful acquire with
+/// vesper_kernel_lease_release().
+FOUNDATION_EXPORT int vesper_kernel_lease_acquire(void);
+FOUNDATION_EXPORT void vesper_kernel_lease_release(void);
+FOUNDATION_EXPORT NSInteger vesper_kernel_lease_count(void);
+
+/// Live state probes safe to call from any thread.
+FOUNDATION_EXPORT bool vesper_kernel_ready(void);
+FOUNDATION_EXPORT uint64_t vesper_kernel_slide(void);
+FOUNDATION_EXPORT uint64_t vesper_kernel_base(void);
+
+/// Serialized, profile-validated kernel R/W used only by the experimental
+/// RemoteCall compatibility layer. Addresses are validated against the
+/// signed profile's wide-VA rules before reaching Terminus. All return 0 on
+/// success and a negative value on failure.
+FOUNDATION_EXPORT int vesper_krw_read_bytes(uint64_t address, void *out,
+                                            size_t size);
+FOUNDATION_EXPORT int vesper_krw_write_bytes(uint64_t address,
+                                             const void *in, size_t size);
+FOUNDATION_EXPORT int vesper_krw_write64_exact(uint64_t address,
+                                               uint64_t value);
+FOUNDATION_EXPORT int vesper_krw_write32_exact(uint64_t address,
+                                               uint32_t value);
 
 NS_ASSUME_NONNULL_END

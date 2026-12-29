@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct VesperApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var access = AccessModel()
     @StateObject private var blacklist = BlacklistStore()
     @StateObject private var misdb = MisDBStore()
@@ -21,6 +22,8 @@ struct VesperApp: App {
     @StateObject private var ringtoneManager = RingtoneManagerStore()
     @StateObject private var modPresets = ModPresetsStore()
     @StateObject private var pendingReboot = PendingRebootStore()
+    @StateObject private var remoteProfile = RemoteProfileStore()
+    @StateObject private var remoteCall = RemoteCallController()
 
     var body: some Scene {
         WindowGroup {
@@ -44,6 +47,19 @@ struct VesperApp: App {
                 .environmentObject(ringtoneManager)
                 .environmentObject(modPresets)
                 .environmentObject(pendingReboot)
+                .environmentObject(remoteProfile)
+                .environmentObject(remoteCall)
+                .onAppear {
+                    remoteProfile.reloadCachedProfile()
+                }
+                .onChange(of: scenePhase) { _, phase in
+                    // App-switcher force-quit can go inactive -> SIGKILL without
+                    // a background callback; tear RemoteCall down as soon as we
+                    // lose active state so SpringBoard/lease state cannot wedge.
+                    if phase == .inactive || phase == .background {
+                        remoteCall.suspendForBackground()
+                    }
+                }
         }
     }
 }

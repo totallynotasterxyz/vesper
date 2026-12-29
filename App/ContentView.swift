@@ -29,6 +29,7 @@ struct ContentView: View {
                     accessPanel
                     PendingRebootBanner()
                     offsetsPanel
+                    RemoteCallPanel()
                     modsPanel
                     blacklistPanel
                     footer

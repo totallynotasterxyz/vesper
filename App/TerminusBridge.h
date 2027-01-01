@@ -79,6 +79,17 @@ FOUNDATION_EXPORT NSString *vesper_misdb_window_error(void);
 FOUNDATION_EXPORT int vesper_misdb_window_enter(void);
 FOUNDATION_EXPORT void vesper_misdb_window_leave(void);
 
+/// Wrap a trustd mutation. Trustd lives under /private/var/protected, which
+/// can stay sandbox-blocked (EPERM) even while the cached root tokens are
+/// live. Returns 1 when a path window is open (must pair with
+/// vesper_trustd_window_leave), 0 when direct writes work without one, -1
+/// when the window could not open. Calls may nest.
+FOUNDATION_EXPORT int vesper_trustd_window_enter(void);
+FOUNDATION_EXPORT void vesper_trustd_window_leave(void);
+
+/// Last trustd path-window error, or an empty string.
+FOUNDATION_EXPORT NSString *vesper_trustd_window_error(void);
+
 /// Clears panic/failure counters so the user can retry after a reboot.
 FOUNDATION_EXPORT void vesper_reset_attempts(void);
 

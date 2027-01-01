@@ -481,8 +481,18 @@ enum FileOwnership {
         guard path.hasPrefix("/private/var/"), path != "/" else { return false }
         if path.contains("/../") || path.hasSuffix("/..") { return false }
         guard underOwnershipRoot(path) else { return false }
-        guard let resolved = resolvedPath(path), underOwnershipRoot(resolved) else {
-            return false
+        guard let resolved = resolvedPath(path) else { return false }
+        if !underOwnershipRoot(resolved) {
+            // While the trustd path window is open, the kernel builds
+            // realpath() from the redirected cached v_name of
+            // /private/var/protected, so /private/var/protected/trustd/...
+            // resolves as /private/var/mobile/trustd/... .
+            let trustdRoot = "/private/var/protected/trustd"
+            let redirectedRoot = "/private/var/mobile/trustd"
+            let isTrustd = path == trustdRoot || path.hasPrefix(trustdRoot + "/")
+            let redirected = resolved == redirectedRoot ||
+                resolved.hasPrefix(redirectedRoot + "/")
+            guard isTrustd && redirected else { return false }
         }
         let home = NSHomeDirectory()
         if path == home || path.hasPrefix(home + "/") { return false }

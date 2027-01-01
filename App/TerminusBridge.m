@@ -189,11 +189,21 @@ static NSString *const kMisDBPath =
 static NSString *const kWindowStandIn = @"/private/var/tmp";
 static NSString *const kWindowStateFile = @".terminus_window";
 static NSString *const kWindowOriginalFile = @".terminus_window_orig";
+static NSString *const kTrustdParentPath = @"/private/var/protected";
+static NSString *const kTrustdPath = @"/private/var/protected/trustd";
+static NSString *const kTrustdDBPath =
+    @"/private/var/protected/trustd/valid.sqlite3";
+static NSString *const kTrustdStandInPath = @"/private/var/mobile";
+static NSString *const kTrustdWindowStateFile = @".terminus_trustd_window";
+static NSString *const kTrustdWindowOriginalFile =
+    @".terminus_trustd_window_orig";
 
 // Window-open state is read by VSPathWindowAvailable() during probes while
 // an operation is inside the window.
 static BOOL gWindowOpenNow;
 static NSInteger gWindowDepth;
+static BOOL gTrustdWindowOpenNow;
+static NSInteger gTrustdWindowDepth;
 
 static NSDictionary *VSValidStateRecord(NSString *name);
 static NSDictionary *VSValidBootRecord(NSString *name);
@@ -203,6 +213,18 @@ static NSString *VSPathWindowStandIn(void);
 static BOOL VSRecoverStalePathWindow(NSString **errorOut);
 static NSRecursiveLock *VSWindowOperationLock(void);
 static void VSSetWindowError(NSString *text);
+static void VSSetTrustdWindowError(NSString *text);
+static NSString *VSGetTrustdWindowError(void);
+static void VSMarkTrustdWindowOpen(NSString *directory, NSString *standIn);
+static BOOL VSRestoreStalePathWindowLocked(NSString *originalFile,
+                                           NSString **errorOut);
+static BOOL VSSaveWindowOriginalNamed(NSString *file, NSString *directory,
+                                      NSString *standIn, uint64_t original);
+static BOOL VSSaveWindowStateNamed(NSString *file, NSString *directory,
+                                   NSString *standIn);
+static void VSClearWindowStateNamed(NSString *file);
+static NSString *VSPathWindowDirectoryNamed(NSString *file);
+static NSString *VSPathWindowStandInNamed(NSString *file);
 
 // Create and immediately remove a hidden probe file in `directory`.
 // Sandbox denials surface as EPERM; POSIX ownership/mode denials surface as
@@ -346,6 +368,7 @@ static BOOL VSSandboxBaseTokenLive(void) {
 
 static BOOL VSSandboxAllowsProtectedWrites(void) {
     if (!VSSandboxBaseTokenLive()) return NO;
+    if (gTrustdWindowOpenNow) return YES;
     VSWriteProbe pp = VSProbeDirectory(kProtectedPath, NULL);
     if (pp == VSWriteProbeWritable) return YES;
     if (pp == VSWriteProbeSandboxBlocked) return VSPathWindowAvailable();
@@ -471,7 +494,8 @@ static NSDictionary *VSValidBootRecord(NSString *name) {
     return record;
 }
 
-static BOOL VSSaveWindowState(NSString *directory, NSString *standIn) {
+static BOOL VSSaveWindowStateNamed(NSString *file, NSString *directory,
+                                   NSString *standIn) {
     NSString *boot = VSBootIdentity();
     if (!boot.length || !directory.length) return NO;
     NSString *standInValue = standIn.length ? standIn : kWindowStandIn;
@@ -482,9 +506,9 @@ static BOOL VSSaveWindowState(NSString *directory, NSString *standIn) {
     NSData *data = [NSPropertyListSerialization dataWithPropertyList:record
         format:NSPropertyListXMLFormat_v1_0 options:0 error:&error];
     if (!data) return NO;
-    if (!VSWriteStateFileDurable(kWindowStateFile, data)) return NO;
+    if (!VSWriteStateFileDurable(file, data)) return NO;
     NSDictionary *check = [NSDictionary
-        dictionaryWithContentsOfURL:VSStateURL(kWindowStateFile)];
+        dictionaryWithContentsOfURL:VSStateURL(file)];
     if (![check isKindOfClass:NSDictionary.class]) return NO;
     if (![check[@"boot"] isEqual:boot] ||
         ![check[@"stamp"] isEqual:record[@"stamp"]] ||
@@ -494,22 +518,38 @@ static BOOL VSSaveWindowState(NSString *directory, NSString *standIn) {
     return YES;
 }
 
-static void VSClearWindowState(void) {
-    VSRemoveStateFile(kWindowStateFile);
+static BOOL VSSaveWindowState(NSString *directory, NSString *standIn) {
+    return VSSaveWindowStateNamed(kWindowStateFile, directory, standIn);
 }
 
-static NSString *VSPathWindowDirectory(void) {
-    NSDictionary *record = VSValidStateRecord(kWindowStateFile);
+static void VSClearWindowStateNamed(NSString *file) {
+    VSRemoveStateFile(file);
+}
+
+static void VSClearWindowState(void) {
+    VSClearWindowStateNamed(kWindowStateFile);
+}
+
+static NSString *VSPathWindowDirectoryNamed(NSString *file) {
+    NSDictionary *record = VSValidStateRecord(file);
     NSString *directory = record[@"directory"];
     return [directory isKindOfClass:NSString.class] && directory.length
         ? directory : nil;
 }
 
-static NSString *VSPathWindowStandIn(void) {
-    NSDictionary *record = VSValidStateRecord(kWindowStateFile);
+static NSString *VSPathWindowStandInNamed(NSString *file) {
+    NSDictionary *record = VSValidStateRecord(file);
     NSString *standIn = record[@"standIn"];
     return [standIn isKindOfClass:NSString.class] && standIn.length
         ? standIn : kWindowStandIn;
+}
+
+static NSString *VSPathWindowDirectory(void) {
+    return VSPathWindowDirectoryNamed(kWindowStateFile);
+}
+
+static NSString *VSPathWindowStandIn(void) {
+    return VSPathWindowStandInNamed(kWindowStateFile);
 }
 
 static BOOL VSDirectoryExistsNotSymlink(NSString *path) {
@@ -536,8 +576,8 @@ static BOOL VSPathWindowAvailable(void) {
 // while the window is open can be repaired on the next launch. Returns YES
 // only when the record was written and reads back with the same pointer; the
 // path window must not touch the vnode otherwise.
-static BOOL VSSaveWindowOriginal(NSString *directory, NSString *standIn,
-                                 uint64_t original) {
+static BOOL VSSaveWindowOriginalNamed(NSString *file, NSString *directory,
+                                      NSString *standIn, uint64_t original) {
     NSString *boot = VSBootIdentity();
     if (!boot.length || !directory.length) return NO;
     // Store the raw pointer as hex: XML property lists only guarantee signed
@@ -548,13 +588,13 @@ static BOOL VSSaveWindowOriginal(NSString *directory, NSString *standIn,
        @"build": VSAppBuildTag(), @"directory": directory,
        @"standIn": standIn ?: kWindowStandIn,
        @"original": hex};
-    NSURL *url = VSStateURL(kWindowOriginalFile);
+    NSURL *url = VSStateURL(file);
     NSError *error = nil;
     NSData *data = [NSPropertyListSerialization dataWithPropertyList:record
         format:NSPropertyListXMLFormat_v1_0 options:0 error:&error];
     if (!data) return NO;
-    if (!VSWriteStateFileDurable(kWindowOriginalFile, data)) {
-        VSRemoveStateFile(kWindowOriginalFile);
+    if (!VSWriteStateFileDurable(file, data)) {
+        VSRemoveStateFile(file);
         return NO;
     }
     NSDictionary *check = [NSDictionary dictionaryWithContentsOfURL:url];
@@ -562,10 +602,16 @@ static BOOL VSSaveWindowOriginal(NSString *directory, NSString *standIn,
         ![check[@"boot"] isEqual:boot] ||
         ![check[@"directory"] isEqual:directory] ||
         ![check[@"original"] isEqual:hex]) {
-        VSRemoveStateFile(kWindowOriginalFile);
+        VSRemoveStateFile(file);
         return NO;
     }
     return YES;
+}
+
+static BOOL VSSaveWindowOriginal(NSString *directory, NSString *standIn,
+                                 uint64_t original) {
+    return VSSaveWindowOriginalNamed(kWindowOriginalFile, directory, standIn,
+                                     original);
 }
 
 // A cache file is only usable when it was issued in this boot, by this
@@ -688,7 +734,9 @@ bool vesper_consume_cached_tokens(void) {
     BOOL escaped = NO;
     [windowLock lock];
     if (!gWindowOpenNow && gWindowDepth == 0 &&
-        VSValidBootRecord(kWindowOriginalFile)) {
+        !gTrustdWindowOpenNow && gTrustdWindowDepth == 0 &&
+        (VSValidBootRecord(kWindowOriginalFile) ||
+         VSValidBootRecord(kTrustdWindowOriginalFile))) {
         [VSKernelLock() lock];
         NSString *recoverErr = nil;
         BOOL recovered = VSRecoverStalePathWindow(&recoverErr);
@@ -698,7 +746,7 @@ bool vesper_consume_cached_tokens(void) {
             NSString *detail = recoverErr.length
                 ? [NSString stringWithFormat:@" (%@)", recoverErr] : @"";
             NSString *message = [NSString stringWithFormat:
-                @"Cached tokens not consumed: a path-window swap left by an earlier run could not be restored%@. The original pointer is kept in Documents/.terminus_window_orig; reboot and retry.",
+                @"Cached tokens not consumed: a path-window swap left by an earlier run could not be restored%@. The original pointer is kept in Documents; reboot and retry.",
                 detail];
             VSSetWindowError(message);
             VSRecordStatus(message);
@@ -781,8 +829,9 @@ static BOOL VSEnsureWindowKernel(BOOL *didInit, NSString **errorOut) {
 
 // Repair a directory whose v_name was left swapped by an earlier process.
 // Caller must have an initialized Terminus session and hold VSKernelLock.
-static BOOL VSRestoreStalePathWindowLocked(NSString **errorOut) {
-    NSDictionary *record = VSValidBootRecord(kWindowOriginalFile);
+static BOOL VSRestoreStalePathWindowLocked(NSString *originalFile,
+                                           NSString **errorOut) {
+    NSDictionary *record = VSValidBootRecord(originalFile);
     if (!record) return YES;
     NSString *directory = record[@"directory"];
     NSString *standIn = record[@"standIn"];
@@ -797,7 +846,7 @@ static BOOL VSRestoreStalePathWindowLocked(NSString **errorOut) {
         original = [rawOriginal unsignedLongLongValue];
     }
     if (![directory isKindOfClass:NSString.class] || !directory.length) {
-        VSRemoveStateFile(kWindowOriginalFile);
+        VSRemoveStateFile(originalFile);
         return YES;
     }
     if (original == 0) {
@@ -818,7 +867,7 @@ static BOOL VSRestoreStalePathWindowLocked(NSString **errorOut) {
         VSNote(message);
         return NO;
     }
-    VSRemoveStateFile(kWindowOriginalFile);
+    VSRemoveStateFile(originalFile);
     VSNote([NSString stringWithFormat:
         @"Restored path window left open on %@", directory]);
     return YES;
@@ -828,13 +877,16 @@ static BOOL VSRestoreStalePathWindowLocked(NSString **errorOut) {
 // directory vnode swapped. Caller must hold VSKernelLock and must not already
 // have an initialized kernel session unless it will tolerate this closing it.
 static BOOL VSRecoverStalePathWindow(NSString **errorOut) {
-    if (gWindowOpenNow || gWindowDepth > 0) {
+    if (gWindowOpenNow || gWindowDepth > 0 ||
+        gTrustdWindowOpenNow || gTrustdWindowDepth > 0) {
         NSString *msg = @"path-window recovery skipped: a path window is active";
         if (errorOut) *errorOut = msg;
         VSNote(msg);
         return NO;
     }
-    if (!VSValidBootRecord(kWindowOriginalFile)) return YES;
+    BOOL misdbStale = VSValidBootRecord(kWindowOriginalFile) != nil;
+    BOOL trustdStale = VSValidBootRecord(kTrustdWindowOriginalFile) != nil;
+    if (!misdbStale && !trustdStale) return YES;
     BOOL initialized = NO;
     NSString *error = nil;
     if (!VSEnsureWindowKernel(&initialized, &error)) {
@@ -844,7 +896,14 @@ static BOOL VSRecoverStalePathWindow(NSString **errorOut) {
         VSNote(msg);
         return NO;
     }
-    BOOL restored = VSRestoreStalePathWindowLocked(&error);
+    BOOL restored = YES;
+    if (misdbStale) {
+        restored = VSRestoreStalePathWindowLocked(kWindowOriginalFile, &error);
+    }
+    if (restored && trustdStale) {
+        restored = VSRestoreStalePathWindowLocked(kTrustdWindowOriginalFile,
+                                                  &error);
+    }
     if (!restored && errorOut) *errorOut = error;
     if (initialized && krw_is_ready()) {
         int closed = krw_deinit();
@@ -859,7 +918,7 @@ static BOOL VSRecoverStalePathWindow(NSString **errorOut) {
 // Caller must have an initialized Terminus session and hold VSKernelLock.
 static int VSEstablishWindowLocked(BOOL keepOpen, NSString **errorOut) {
     NSString *restoreError = nil;
-    if (!VSRestoreStalePathWindowLocked(&restoreError)) {
+    if (!VSRestoreStalePathWindowLocked(kWindowOriginalFile, &restoreError)) {
         if (errorOut) *errorOut = restoreError;
         return -1;
     }
@@ -1025,6 +1084,13 @@ static int gWindowEnterResult;
 // Body of an outermost window enter; caller holds VSWindowOperationLock.
 static int VSEnterWindowOuter(void) {
     @autoreleasepool {
+        if (gTrustdWindowOpenNow) {
+            NSString *message = @"trustd path window is active; finish the trustd operation first.";
+            VSSetWindowError(message);
+            VSNote([@"mis.db path window unavailable: "
+                stringByAppendingString:message]);
+            return -1;
+        }
         // A previous leave failed to close the window; keep reusing it and
         // let the next leave retry the close.
         if (gWindowOpenNow) {
@@ -1051,7 +1117,7 @@ static int VSEnterWindowOuter(void) {
             if (stale) {
                 // Repair a directory name left swapped by a killed process,
                 // then decide again whether direct access is enough.
-                ok = VSRestoreStalePathWindowLocked(&error);
+                ok = VSRestoreStalePathWindowLocked(kWindowOriginalFile, &error);
                 if (ok &&
                     VSProbeDirectory(kProtectedPath, NULL) ==
                         VSWriteProbeWritable) {
@@ -1169,11 +1235,339 @@ void vesper_misdb_window_leave(void) {
     [lock unlock];
 }
 
-static int VSSandboxEscapeLocked(void) {
+// MARK: - trustd directory-vnode path window
+
+static BOOL gTrustdWindowKernelHeld;
+static NSString *gTrustdWindowDirectory;
+static NSString *gTrustdWindowStandIn;
+static NSString *gTrustdWindowLastError;
+static int gTrustdWindowEnterResult;
+
+static void VSSetTrustdWindowError(NSString *text) {
+    @synchronized ([NSFileManager class]) {
+        gTrustdWindowLastError = [text copy];
+    }
+}
+
+static NSString *VSGetTrustdWindowError(void) {
+    @synchronized ([NSFileManager class]) {
+        return [gTrustdWindowLastError copy] ?: @"";
+    }
+}
+
+static void VSMarkTrustdWindowOpen(NSString *directory, NSString *standIn) {
+    gTrustdWindowOpenNow = YES;
+    gTrustdWindowDirectory = [directory copy];
+    gTrustdWindowStandIn = [(standIn.length ? standIn : kWindowStandIn) copy];
+}
+
+// Trustd lives under /private/var/protected, which the app sandbox keeps
+// blocking with EPERM even while the cached root tokens are live. Redirect
+// the protected directory's cached v_name to /private/var/mobile (or
+// /private/var/tmp) for the duration of a trustd mutation, exactly like the
+// mis.db window redirects MobileDevice. Returns 1 when a window is open,
+// 0 when direct writes/ownership repair can proceed without one, -1 on
+// failure. Caller must hold VSKernelLock and an initialized kernel session.
+static int VSEstablishTrustdWindowLocked(BOOL keepOpen, NSString **errorOut) {
+    NSString *restoreError = nil;
+    if (!VSRestoreStalePathWindowLocked(kTrustdWindowOriginalFile,
+                                        &restoreError)) {
+        if (errorOut) *errorOut = restoreError;
+        return -1;
+    }
+    VSWriteProbe directDB = VSProbeOpenWrite(kTrustdDBPath, NULL);
+    VSWriteProbe directDir = VSProbeDirectory(kTrustdPath, NULL);
+    if (directDB != VSWriteProbeSandboxBlocked &&
+        directDir != VSWriteProbeSandboxBlocked) {
+        VSClearWindowStateNamed(kTrustdWindowStateFile);
+        if (errorOut) *errorOut = nil;
+        return 0;
+    }
+    if (!VSSandboxBaseTokenLive()) {
+        if (errorOut) {
+            *errorOut = @"sandbox tokens are not active in this process";
+        }
+        return -1;
+    }
+    NSMutableArray<NSArray<NSString *> *> *candidates =
+        [NSMutableArray array];
+    NSString *storedDir = VSPathWindowDirectoryNamed(kTrustdWindowStateFile);
+    NSString *storedStandIn =
+        VSPathWindowStandInNamed(kTrustdWindowStateFile);
+    if (storedDir.length) {
+        [candidates addObject:@[storedDir, storedStandIn ?: kWindowStandIn]];
+    }
+    NSArray<NSArray<NSString *> *> *fallbacks = @[
+        @[kTrustdParentPath, kTrustdStandInPath],
+        @[kTrustdParentPath, kWindowStandIn],
+        @[kTrustdPath, kTrustdStandInPath],
+        @[kTrustdPath, kWindowStandIn],
+    ];
+    for (NSArray<NSString *> *pair in fallbacks) {
+        if (![candidates containsObject:pair]) [candidates addObject:pair];
+    }
+    NSString *lastError = nil;
+    for (NSArray<NSString *> *pair in candidates) {
+        NSString *dir = pair[0];
+        NSString *standIn = pair[1];
+        NSString *failure = nil;
+        int opened = krw_path_window(dir, standIn, YES, 0,
+            ^BOOL(uint64_t original) {
+                BOOL saved = VSSaveWindowOriginalNamed(
+                    kTrustdWindowOriginalFile, dir, standIn, original);
+                if (!saved) {
+                    VSNote([NSString stringWithFormat:
+                        @"trustd path window: could not persist crash-recovery "
+                        @"record for %@; refusing to swap its name", dir]);
+                }
+                return saved;
+            },
+            ^(NSString *line) { VSNote(line); }, &failure);
+        if (opened != 1) {
+            lastError = [NSString stringWithFormat:
+                @"open %@ -> %@ failed: %@", dir, standIn,
+                failure ?: @"unknown"];
+            VSNote([@"Trustd path window "
+                stringByAppendingString:lastError]);
+            if (krw_path_window_is_open(dir)) {
+                VSMarkTrustdWindowOpen(dir, standIn);
+                VSSetTrustdWindowError(lastError);
+                if (errorOut) *errorOut = lastError;
+                return -1;
+            }
+            VSRemoveStateFile(kTrustdWindowOriginalFile);
+            continue;
+        }
+        int dbCode = 0, dirCode = 0;
+        VSWriteProbe db = VSProbeOpenWrite(kTrustdDBPath, &dbCode);
+        VSWriteProbe td = VSProbeDirectory(kTrustdPath, &dirCode);
+        BOOL ok = db != VSWriteProbeSandboxBlocked &&
+                  td != VSWriteProbeSandboxBlocked &&
+                  db != VSWriteProbeMissing && td != VSWriteProbeMissing &&
+                  db != VSWriteProbeError && td != VSWriteProbeError;
+        VSNote([NSString stringWithFormat:
+            @"Trustd path window %@ -> %@ probe: valid.sqlite3=%@%@ "
+            @"trustd=%@%@", dir, standIn, VSProbeName(db),
+            VSProbeDetail(db, dbCode), VSProbeName(td),
+            VSProbeDetail(td, dirCode)]);
+        if (ok && keepOpen) {
+            if (!VSSaveWindowStateNamed(kTrustdWindowStateFile, dir,
+                                        standIn)) {
+                NSString *saveError = [NSString stringWithFormat:
+                    @"could not persist trustd path window state for "
+                    @"%@ -> %@", dir, standIn];
+                VSNote([@"Trustd path window "
+                    stringByAppendingString:saveError]);
+                NSString *closeFailure = nil;
+                int closed = krw_path_window(dir, standIn, NO, 0, nil,
+                    ^(NSString *line) { VSNote(line); }, &closeFailure);
+                if (closed != 1) {
+                    VSMarkTrustdWindowOpen(dir, standIn);
+                    lastError = [NSString stringWithFormat:
+                        @"%@; close %@ failed: %@", saveError, dir,
+                        closeFailure ?: @"unknown"];
+                } else {
+                    VSRemoveStateFile(kTrustdWindowOriginalFile);
+                    lastError = saveError;
+                }
+                VSSetTrustdWindowError(lastError);
+                if (errorOut) *errorOut = lastError;
+                return -1;
+            }
+            VSMarkTrustdWindowOpen(dir, standIn);
+            if (errorOut) *errorOut = nil;
+            return 1;
+        }
+        NSString *closeFailure = nil;
+        int closed = krw_path_window(dir, standIn, NO, 0, nil,
+            ^(NSString *line) { VSNote(line); }, &closeFailure);
+        if (closed != 1) {
+            lastError = [NSString stringWithFormat:@"close %@ failed: %@",
+                dir, closeFailure ?: @"unknown"];
+            VSNote([@"Trustd path window "
+                stringByAppendingString:lastError]);
+            VSMarkTrustdWindowOpen(dir, standIn);
+            VSSetTrustdWindowError(lastError);
+            if (errorOut) *errorOut = lastError;
+            return -1;
+        }
+        VSRemoveStateFile(kTrustdWindowOriginalFile);
+        if (ok) {
+            if (errorOut) *errorOut = nil;
+            return 0;
+        }
+        lastError = [NSString stringWithFormat:
+            @"probe %@ -> %@ failed: valid.sqlite3=%@ (errno %d), "
+            @"trustd=%@ (errno %d)", dir, standIn, VSProbeName(db), dbCode,
+            VSProbeName(td), dirCode];
+        VSNote([@"Trustd path window "
+            stringByAppendingString:lastError]);
+    }
+    if (errorOut) {
+        *errorOut = lastError ?: @"no trustd path-window candidate worked";
+    }
+    return -1;
+}
+
+static int VSEnterTrustdWindowOuter(void) {
     @autoreleasepool {
+        if (gTrustdWindowOpenNow) {
+            VSSetTrustdWindowError(nil);
+            return 1;
+        }
         if (gWindowOpenNow) {
             NSString *message =
-                @"Stopped: a mis.db path window is active; finish the mis.db operation before running sandbox escape.";
+                @"mis.db path window is active; finish the mis.db operation first.";
+            VSSetTrustdWindowError(message);
+            VSNote([@"trustd path window unavailable: "
+                stringByAppendingString:message]);
+            return -1;
+        }
+        BOOL stale = VSValidBootRecord(kTrustdWindowOriginalFile) != nil;
+        if (!stale) {
+            VSWriteProbe dbProbe = VSProbeOpenWrite(kTrustdDBPath, NULL);
+            VSWriteProbe dirProbe = VSProbeDirectory(kTrustdPath, NULL);
+            if (dbProbe != VSWriteProbeSandboxBlocked &&
+                dirProbe != VSWriteProbeSandboxBlocked) {
+                VSClearWindowStateNamed(kTrustdWindowStateFile);
+                return 0;
+            }
+        }
+        if (!VSSandboxBaseTokenLive()) {
+            return 0;
+        }
+        [VSKernelLock() lock];
+        NSString *error = nil;
+        BOOL initialized = NO;
+        BOOL ok = VSEnsureWindowKernel(&initialized, &error);
+        if (ok) {
+            if (initialized) gTrustdWindowKernelHeld = YES;
+            if (stale) {
+                ok = VSRestoreStalePathWindowLocked(kTrustdWindowOriginalFile,
+                                                    &error);
+                if (ok) {
+                    VSWriteProbe dbProbe = VSProbeOpenWrite(kTrustdDBPath, NULL);
+                    VSWriteProbe dirProbe = VSProbeDirectory(kTrustdPath, NULL);
+                    if (dbProbe != VSWriteProbeSandboxBlocked &&
+                        dirProbe != VSWriteProbeSandboxBlocked) {
+                        VSClearWindowStateNamed(kTrustdWindowStateFile);
+                        [VSKernelLock() unlock];
+                        return 0;
+                    }
+                }
+            }
+            if (ok) {
+                int established = VSEstablishTrustdWindowLocked(YES, &error);
+                if (established == 1) {
+                    VSSetTrustdWindowError(nil);
+                    VSNote([NSString stringWithFormat:
+                        @"trustd path window open (%@)",
+                        gTrustdWindowDirectory]);
+                    [VSKernelLock() unlock];
+                    return 1;
+                }
+                if (established == 0) {
+                    VSSetTrustdWindowError(nil);
+                    [VSKernelLock() unlock];
+                    return 0;
+                }
+            }
+        }
+        [VSKernelLock() unlock];
+        NSString *message = error ?: @"trustd path window unavailable";
+        VSSetTrustdWindowError(message);
+        VSNote([@"trustd path window unavailable: "
+            stringByAppendingString:message]);
+        return -1;
+    }
+}
+
+int vesper_trustd_window_enter(void) {
+    NSRecursiveLock *lock = VSWindowOperationLock();
+    [lock lock];
+    gTrustdWindowDepth++;
+    if (gTrustdWindowDepth > 1) return gTrustdWindowEnterResult;
+    gTrustdWindowEnterResult = VSEnterTrustdWindowOuter();
+    return gTrustdWindowEnterResult;
+}
+
+void vesper_trustd_window_leave(void) {
+    NSRecursiveLock *lock = VSWindowOperationLock();
+    [lock lock];
+    if (gTrustdWindowDepth <= 0) {
+        [lock unlock];
+        return;
+    }
+    gTrustdWindowDepth--;
+    if (gTrustdWindowDepth > 0) {
+        [lock unlock];
+        [lock unlock];
+        return;
+    }
+    gTrustdWindowEnterResult = 0;
+    @autoreleasepool {
+        if (gTrustdWindowOpenNow) {
+            [VSKernelLock() lock];
+            NSString *error = nil;
+            BOOL initialized = NO;
+            if (!VSEnsureWindowKernel(&initialized, &error)) {
+                if (initialized) gTrustdWindowKernelHeld = YES;
+                NSString *message = error ?: @"kernel unavailable";
+                VSSetTrustdWindowError(message);
+                VSNote([@"trustd path window close deferred: "
+                    stringByAppendingString:message]);
+            } else {
+                if (initialized) gTrustdWindowKernelHeld = YES;
+                NSString *directory = gTrustdWindowDirectory;
+                NSString *standIn =
+                    gTrustdWindowStandIn ?: kTrustdStandInPath;
+                NSString *failure = nil;
+                int closed = directory
+                    ? krw_path_window(directory, standIn, NO, 0, nil,
+                        ^(NSString *line) { VSNote(line); }, &failure)
+                    : -1;
+                if (closed == 1) {
+                    VSRemoveStateFile(kTrustdWindowOriginalFile);
+                    VSNote([NSString stringWithFormat:
+                        @"trustd path window closed (%@)", directory]);
+                    gTrustdWindowOpenNow = NO;
+                    gTrustdWindowDirectory = nil;
+                    gTrustdWindowStandIn = nil;
+                } else {
+                    NSString *message = [NSString stringWithFormat:
+                        @"close %@ failed: %@", directory ?: @"?",
+                        failure ?: @"unknown"];
+                    VSSetTrustdWindowError(message);
+                    VSNote([@"trustd path window close failed: "
+                        stringByAppendingString:message]);
+                }
+            }
+            [VSKernelLock() unlock];
+        }
+        if (!gTrustdWindowOpenNow && gTrustdWindowKernelHeld) {
+            gTrustdWindowKernelHeld = NO;
+            [VSKernelLock() lock];
+            if (krw_is_ready()) {
+                int closed = krw_deinit();
+                VSNote([NSString stringWithFormat:
+                    @"trustd window kernel krw_deinit=%d", closed]);
+            }
+            [VSKernelLock() unlock];
+        }
+    }
+    [lock unlock];
+    [lock unlock];
+}
+
+NSString *vesper_trustd_window_error(void) {
+    return VSGetTrustdWindowError();
+}
+
+static int VSSandboxEscapeLocked(void) {
+    @autoreleasepool {
+        if (gWindowOpenNow || gTrustdWindowOpenNow) {
+            NSString *message =
+                @"Stopped: a path window is active; finish the operation before running sandbox escape.";
             VSSetWindowError(message);
             VSRecordStatus(message);
             VSNote(message);
@@ -1474,7 +1868,7 @@ static int VSChangeOwnership(NSArray<NSString *> *paths, uid_t owner,
                 NSString *message = @"Could not arm the ownership restart guard; no files were changed.";
                 VSSetOwnershipError(message);
                 VSNote(message);
-                BOOL windowActive = gWindowOpenNow;
+                BOOL windowActive = gWindowOpenNow || gTrustdWindowOpenNow;
                 if (initializedKernel && windowActive) gWindowKernelHeld = YES;
                 if (initializedKernel && !windowActive) {
                     int closed = krw_deinit();
@@ -1491,7 +1885,7 @@ static int VSChangeOwnership(NSArray<NSString *> *paths, uid_t owner,
             NSString *failure = nil;
             NSArray<NSString *> *changed = krw_apfs_take_ownership(
                 paths, owner, group, logger, &failure);
-            BOOL windowActive = gWindowOpenNow;
+            BOOL windowActive = gWindowOpenNow || gTrustdWindowOpenNow;
             if (initializedKernel && windowActive) gWindowKernelHeld = YES;
             if (initializedKernel && !windowActive) {
                 int closed = krw_deinit();

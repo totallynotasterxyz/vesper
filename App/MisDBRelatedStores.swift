@@ -63,7 +63,7 @@ enum MisDBRelatedStores {
 
     private static let trustdFiles: [(path: String, label: String, note: String)] = [
         ("/private/var/protected/trustd/valid.sqlite3", "trustd CRLite database",
-         "Certificate revocation (CRLite) cache; protected vault, read-only status."),
+         "Certificate revocation (CRLite) cache; clear it from the trustd cache screen."),
         ("/private/var/protected/trustd/private/ocspcache.sqlite3", "trustd OCSP cache",
          "Certificate OCSP response cache; trustd-entitlement protected, status only."),
         ("/private/var/protected/trustd/private/TrustStore.sqlite3", "trustd trust store",

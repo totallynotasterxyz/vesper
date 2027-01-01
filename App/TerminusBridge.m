@@ -17,8 +17,6 @@
 #import "krw.h"
 #import "sandbox_token.h"
 #import "target_profile.h"
-#import "offsets.h"
-#import "offsets_profile.h"
 
 extern int64_t sandbox_extension_consume(const char *token);
 
@@ -39,9 +37,6 @@ static const double kRetryCooldownSeconds = 45;
 static NSString *gLastStatus;
 static NSString *gOwnershipError;
 static void (^gLogHandler)(NSString *line);
-// Count of active RemoteCall kernel-session leases. Protected by VSKernelLock.
-// While nonzero no path-window/ownership/sandbox cleanup may deinit KRW.
-static NSInteger gKernelLeaseCount;
 
 // Terminus keeps one kernel context per process; sandbox bring-up and
 // ownership changes must never overlap.
@@ -851,12 +846,10 @@ static BOOL VSRecoverStalePathWindow(NSString **errorOut) {
     }
     BOOL restored = VSRestoreStalePathWindowLocked(&error);
     if (!restored && errorOut) *errorOut = error;
-    if (initialized && krw_is_ready() && gKernelLeaseCount == 0) {
+    if (initialized && krw_is_ready()) {
         int closed = krw_deinit();
         VSNote([NSString stringWithFormat:
             @"path-window recovery krw_deinit=%d", closed]);
-    } else if (initialized && gKernelLeaseCount > 0) {
-        VSNote(@"path-window recovery: kernel session held by RemoteCall lease");
     }
     return restored;
 }
@@ -1165,13 +1158,9 @@ void vesper_misdb_window_leave(void) {
             gWindowKernelHeld = NO;
             [VSKernelLock() lock];
             if (krw_is_ready()) {
-                if (gKernelLeaseCount == 0) {
-                    int closed = krw_deinit();
-                    VSNote([NSString stringWithFormat:
-                        @"window kernel krw_deinit=%d", closed]);
-                } else {
-                    VSNote(@"window kernel kept alive by RemoteCall lease");
-                }
+                int closed = krw_deinit();
+                VSNote([NSString stringWithFormat:
+                    @"window kernel krw_deinit=%d", closed]);
             }
             [VSKernelLock() unlock];
         }
@@ -1293,12 +1282,7 @@ static int VSSandboxEscapeLocked(void) {
         if (VSValidBootRecord(kWindowOriginalFile)) {
             NSString *recoverErr = nil;
             if (!VSRecoverStalePathWindow(&recoverErr)) {
-                int closed = -1;
-                if (gKernelLeaseCount == 0) {
-                    closed = krw_deinit();
-                } else {
-                    VSNote(@"sandbox escape recovery: kernel held by RemoteCall lease");
-                }
+                int closed = krw_deinit();
                 VSRemoveStateFile(kAttemptsFile);
                 NSString *detail = recoverErr.length
                     ? [NSString stringWithFormat:@" (%@)", recoverErr] : @"";
@@ -1325,13 +1309,8 @@ static int VSSandboxEscapeLocked(void) {
             @[@"/", @"/private/var", kProtectedPath], logger, &failure);
         VSRemoveStateFile(kAttemptsFile);
         if (!tokens) {
-            int closed = -1;
-            if (gKernelLeaseCount == 0) {
-                closed = krw_deinit();
-                VSNote([NSString stringWithFormat:@"krw_deinit=%d", closed]);
-            } else {
-                VSNote(@"sandbox escape failure: kernel held by RemoteCall lease");
-            }
+            int closed = krw_deinit();
+            VSNote([NSString stringWithFormat:@"krw_deinit=%d", closed]);
             NSInteger failures = VSNoteFailure(YES);
             NSString *hint = failures >= 2
                 ? @" Reboot, wait about two minutes after unlocking, then retry."
@@ -1379,8 +1358,6 @@ static int VSSandboxEscapeLocked(void) {
         if (gWindowOpenNow || gWindowDepth > 0) {
             gWindowKernelHeld = YES;
             VSNote(@"sandbox escape: keeping kernel session active for open path window");
-        } else if (gKernelLeaseCount > 0) {
-            VSNote(@"sandbox escape: keeping kernel session active for RemoteCall lease");
         } else {
             closed = krw_deinit();
             VSNote([NSString stringWithFormat:@"krw_deinit=%d", closed]);
@@ -1444,7 +1421,8 @@ void vesper_reset_ownership_guard(void) {
 // Ownership changes write to kernel heap objects. If the device goes down
 // during one, the marker survives into the next boot and ownership changes
 // stay off until the user resets attempts (or deletes the marker file).
-int vesper_take_ownership(NSArray<NSString *> *paths) {
+static int VSChangeOwnership(NSArray<NSString *> *paths, uid_t owner,
+                             gid_t group) {
     if (![paths isKindOfClass:NSArray.class] || !paths.count) return 0;
     if (!vesper_build_supported()) {
         NSString *message =
@@ -1498,11 +1476,9 @@ int vesper_take_ownership(NSArray<NSString *> *paths) {
                 VSNote(message);
                 BOOL windowActive = gWindowOpenNow;
                 if (initializedKernel && windowActive) gWindowKernelHeld = YES;
-                if (initializedKernel && !windowActive && gKernelLeaseCount == 0) {
+                if (initializedKernel && !windowActive) {
                     int closed = krw_deinit();
                     VSNote([NSString stringWithFormat:@"krw_deinit=%d", closed]);
-                } else if (initializedKernel && !windowActive && gKernelLeaseCount > 0) {
-                    VSNote(@"ownership: keeping kernel session active for RemoteCall lease");
                 } else if (windowActive) {
                     VSNote(@"ownership: keeping window kernel session active");
                 } else {
@@ -1514,10 +1490,10 @@ int vesper_take_ownership(NSArray<NSString *> *paths) {
             }
             NSString *failure = nil;
             NSArray<NSString *> *changed = krw_apfs_take_ownership(
-                paths, getuid(), (gid_t)-1, logger, &failure);
+                paths, owner, group, logger, &failure);
             BOOL windowActive = gWindowOpenNow;
             if (initializedKernel && windowActive) gWindowKernelHeld = YES;
-            if (initializedKernel && !windowActive && gKernelLeaseCount == 0) {
+            if (initializedKernel && !windowActive) {
                 int closed = krw_deinit();
                 VSNote([NSString stringWithFormat:
                     @"ownership: %lu of %lu path(s) changed, krw_deinit=%d%@",
@@ -1588,6 +1564,15 @@ int vesper_take_ownership(NSArray<NSString *> *paths) {
     return result;
 }
 
+int vesper_take_ownership(NSArray<NSString *> *paths) {
+    return VSChangeOwnership(paths, getuid(), (gid_t)-1);
+}
+
+int vesper_restore_ownership(NSArray<NSString *> *paths, uid_t owner,
+                             gid_t group) {
+    return VSChangeOwnership(paths, owner, group);
+}
+
 NSString *vesper_last_status(void) {
     @synchronized ([NSFileManager class]) {
         return gLastStatus.length ? gLastStatus : @"Access not prepared.";
@@ -1619,224 +1604,4 @@ void vesper_reset_attempts(void) {
     VSRecordStatus(@"Attempt counters reset");
     [VSKernelLock() unlock];
     [windowLock unlock];
-}
-
-// MARK: - Experimental RemoteCall lease and locked R/W
-
-int vesper_kernel_lease_acquire(void) {
-    if (!vesper_remote_profile_is_applied()) return -1;
-    [VSKernelLock() lock];
-    if (!krw_is_ready()) {
-        krw_log_block_t logger = ^(NSString *line) {
-            VSNote(line);
-        };
-        int status = krw_init(logger);
-        if (status == KRWStatusSlideStaged) status = krw_init(logger);
-        if (status != KRWStatusOK) {
-            NSString *message = [NSString stringWithFormat:
-                @"RemoteCall kernel bring-up failed (%d): %@", status,
-                krw_last_error() ?: @"unknown error"];
-            VSNote(message);
-            [VSKernelLock() unlock];
-            return status ? status : -1;
-        }
-    }
-    gKernelLeaseCount++;
-    [VSKernelLock() unlock];
-    return 0;
-}
-
-void vesper_kernel_lease_release(void) {
-    // Lock order everywhere is window lock, then kernel lock.
-    NSRecursiveLock *windowLock = VSWindowOperationLock();
-    [windowLock lock];
-    [VSKernelLock() lock];
-    if (gKernelLeaseCount > 0) {
-        gKernelLeaseCount--;
-        if (gKernelLeaseCount == 0 && krw_is_ready()) {
-            if (gWindowOpenNow || gWindowDepth > 0) {
-                gWindowKernelHeld = YES;
-                VSNote(@"RemoteCall lease ended; keeping kernel session for open path window");
-            } else {
-                gWindowKernelHeld = NO;
-                int closed = krw_deinit();
-                VSNote([NSString stringWithFormat:
-                    @"RemoteCall lease ended; krw_deinit=%d", closed]);
-            }
-        }
-    }
-    [VSKernelLock() unlock];
-    [windowLock unlock];
-}
-
-NSInteger vesper_kernel_lease_count(void) {
-    [VSKernelLock() lock];
-    NSInteger count = gKernelLeaseCount;
-    [VSKernelLock() unlock];
-    return count;
-}
-
-bool vesper_kernel_apply_remote_profile(char *err, size_t errsz) {
-    [VSKernelLock() lock];
-    bool ok = false;
-    if (gKernelLeaseCount > 0) {
-        if (err && errsz) {
-            snprintf(err, errsz, "%s",
-                     "RemoteCall kernel lease is active; disconnect first");
-        }
-        VSNote(@"RemoteCall profile apply blocked while kernel lease is held");
-    } else {
-        ok = vesper_remote_profile_apply(err, errsz);
-    }
-    [VSKernelLock() unlock];
-    return ok;
-}
-
-void vesper_kernel_clear_remote_profile_state(void) {
-    [VSKernelLock() lock];
-    if (gKernelLeaseCount == 0) {
-        vesper_remote_clear_profile_state();
-    } else {
-        VSNote(@"RemoteCall profile clear blocked while kernel lease is held");
-    }
-    [VSKernelLock() unlock];
-}
-
-bool vesper_kernel_verify_signed_profile_structural(const uint8_t *bytes, size_t len,
-                                                     const char *machine, const char *build,
-                                                     char *err, size_t errsz) {
-    [VSKernelLock() lock];
-    bool ok = false;
-    if (gKernelLeaseCount > 0) {
-        if (err && errsz) {
-            snprintf(err, errsz, "%s",
-                     "RemoteCall kernel lease is active; disconnect first");
-        }
-    } else {
-        ok = lara_profile_verify_signed_bytes_structural(bytes, len, machine, build,
-                                                         err, errsz);
-    }
-    [VSKernelLock() unlock];
-    return ok;
-}
-
-bool vesper_kernel_load_cached_signed_profile_structural(const char *machine,
-                                                         const char *build,
-                                                         char *err, size_t errsz) {
-    [VSKernelLock() lock];
-    bool ok = false;
-    if (gKernelLeaseCount > 0) {
-        if (err && errsz) {
-            snprintf(err, errsz, "%s",
-                     "RemoteCall kernel lease is active; disconnect first");
-        }
-    } else {
-        ok = lara_profile_load_cached_signed_structural(machine, build, err, errsz);
-    }
-    [VSKernelLock() unlock];
-    return ok;
-}
-
-bool vesper_kernel_ready(void) {
-    [VSKernelLock() lock];
-    bool ready = krw_is_ready();
-    [VSKernelLock() unlock];
-    return ready;
-}
-
-uint64_t vesper_kernel_slide(void) {
-    [VSKernelLock() lock];
-    KRWInfo info = krw_info();
-    [VSKernelLock() unlock];
-    return info.kernelSlide;
-}
-
-uint64_t vesper_kernel_base(void) {
-    [VSKernelLock() lock];
-    KRWInfo info = krw_info();
-    [VSKernelLock() unlock];
-    return info.kernelBase;
-}
-
-static int VSValidateKRWAddressLocked(uint64_t address, uint64_t *out) {
-    if (!vesper_remote_profile_is_applied()) return KRWStatusNotReady;
-    uint64_t normalized = address;
-    if (lara_profile_is_wide_va()) {
-        normalized = lara_profile_preserve_ptr(address);
-        if (!lara_profile_is_logical_kptr(normalized)) {
-            return KRWStatusInvalidArgument;
-        }
-    }
-    if (!lara_profile_is_kernel_va(normalized)) {
-        return KRWStatusOutOfRange;
-    }
-    if (out) *out = normalized;
-    return KRWStatusOK;
-}
-
-static int VSKRWReadLocked(uint64_t address, void *out, size_t size) {
-    if (!krw_is_ready()) return KRWStatusNotReady;
-    if (size == 0) return KRWStatusOK;
-    if (!out) return KRWStatusInvalidArgument;
-    uint64_t addr = 0;
-    int status = VSValidateKRWAddressLocked(address, &addr);
-    if (status != KRWStatusOK) return status;
-    status = krw_kreadbuf(addr, out, size);
-    return status == KRWStatusOK ? 0 : KRWStatusPrimitiveFailed;
-}
-
-static int VSKRWWriteLocked(uint64_t address, const void *in, size_t size) {
-    if (!krw_is_ready()) return KRWStatusNotReady;
-    if (size == 0) return KRWStatusOK;
-    if (!in) return KRWStatusInvalidArgument;
-    uint64_t addr = 0;
-    int status = VSValidateKRWAddressLocked(address, &addr);
-    if (status != KRWStatusOK) return status;
-    status = krw_kwritebuf(addr, in, size);
-    return status == KRWStatusOK ? 0 : KRWStatusPrimitiveFailed;
-}
-
-static int VSKRWWrite64ExactLocked(uint64_t address, uint64_t value) {
-    if (!krw_is_ready()) return KRWStatusNotReady;
-    uint64_t addr = 0;
-    int status = VSValidateKRWAddressLocked(address, &addr);
-    if (status != KRWStatusOK) return status;
-    status = krw_kwrite64_exact(addr, value);
-    return status == KRWStatusOK ? 0 : KRWStatusPrimitiveFailed;
-}
-
-int vesper_krw_read_bytes(uint64_t address, void *out, size_t size) {
-    [VSKernelLock() lock];
-    int status = VSKRWReadLocked(address, out, size);
-    [VSKernelLock() unlock];
-    return status;
-}
-
-int vesper_krw_write_bytes(uint64_t address, const void *in, size_t size) {
-    [VSKernelLock() lock];
-    int status = VSKRWWriteLocked(address, in, size);
-    [VSKernelLock() unlock];
-    return status;
-}
-
-int vesper_krw_write64_exact(uint64_t address, uint64_t value) {
-    [VSKernelLock() lock];
-    int status = VSKRWWrite64ExactLocked(address, value);
-    [VSKernelLock() unlock];
-    return status;
-}
-
-int vesper_krw_write32_exact(uint64_t address, uint32_t value) {
-    [VSKernelLock() lock];
-    uint64_t base = address & ~7ULL;
-    uint64_t word = 0;
-    int status = VSKRWReadLocked(base, &word, sizeof(word));
-    if (status == 0) {
-        size_t shift = (size_t)((address & 7ULL) * 8ULL);
-        uint64_t mask = 0xffffffffULL << shift;
-        word = (word & ~mask) | (((uint64_t)value) << shift);
-        status = VSKRWWrite64ExactLocked(base, word);
-    }
-    [VSKernelLock() unlock];
-    return status;
 }

@@ -5,6 +5,7 @@ import SwiftUI
 struct ModsSheet: View {
     @EnvironmentObject private var access: AccessModel
     @EnvironmentObject private var misdb: MisDBStore
+    @EnvironmentObject private var trustd: TrustdStore
     @EnvironmentObject private var prefs: PrefsStore
     @EnvironmentObject private var launchd: LaunchdStore
     @EnvironmentObject private var appLimit: AppLimitStore
@@ -145,6 +146,7 @@ struct ModsSheet: View {
             // Refresh lightweight hub badge stores only; heavy filesystem/image
             // tools scan lazily when opened to avoid an 11-store launch storm.
             misdb.refresh()
+            trustd.refresh()
             prefs.refresh()
             launchd.refresh()
             backupBrowser.refresh()
@@ -152,6 +154,7 @@ struct ModsSheet: View {
         .onChange(of: access.isReady) { _, ready in
             if ready { MisDBLocations.invalidateDiscoveryCache() }
             misdb.refresh()
+            trustd.refresh()
             prefs.refresh()
             launchd.refresh()
             backupBrowser.refresh()
@@ -168,6 +171,17 @@ struct ModsSheet: View {
                        title: "Mis.db bypass",
                        detail: "Revoke and expiry triggers in mis.db (MissedRevoke for iOS 26+).",
                        badge: misBadgeText, badgeTint: misBadgeTint,
+                       locked: !access.isReady)
+            }
+            .buttonStyle(.plain)
+
+            NavigationLink {
+                TrustdView()
+            } label: {
+                ModRow(icon: "checkmark.seal",
+                       title: "trustd cache",
+                       detail: "Clear the CRLite certificate revocation database (valid.sqlite3) with verified backup and tombstone.",
+                       badge: trustdBadgeText, badgeTint: trustdBadgeTint,
                        locked: !access.isReady)
             }
             .buttonStyle(.plain)
@@ -372,6 +386,7 @@ struct ModsSheet: View {
         let matchingPrefFiles = PrefFiles.all.filter { matches($0.title, $0.subtitle, $0.path) }
 
         let showMis = matches("Mis.db bypass", "revoke", "expiry", "sqlite", "triggers")
+        let showTrustd = matches("trustd cache", "trustd", "crlite", "certificate revocation", "valid.sqlite3", "ocsp")
         let showLimit = matches("App install limit", "3-app", "sideload", "xattr")
         let showApps = matches("Apps & Profiles", "provisioning", "certificate", "entitlements", "bundle", "inspector")
         let showDevice = matches("Device Info", "hardware", "battery", "storage", "thermal")
@@ -387,7 +402,7 @@ struct ModsSheet: View {
         let showVarClean = matches("VarClean", "residue", "leftovers", "var")
         let showBackups = matches("Backup Browser", "modbackups", "restore", "export")
 
-        let hasAnyMod = showMis || showLimit || showApps || showDevice || showPasscode || showCard
+        let hasAnyMod = showMis || showTrustd || showLimit || showApps || showDevice || showPasscode || showCard
             || showRingtones || showLaunchd || showSysTweaks || showDaemons || showPlist
             || showPresets || showCache || showVarClean || showBackups || !matchingPrefFiles.isEmpty
 
@@ -398,6 +413,13 @@ struct ModsSheet: View {
                         ModRow(icon: "externaldrive.badge.checkmark", title: "Mis.db bypass",
                                detail: "Revoke and expiry triggers in mis.db.",
                                badge: misBadgeText, badgeTint: misBadgeTint, locked: !access.isReady)
+                    }.buttonStyle(.plain)
+                }
+                if showTrustd {
+                    NavigationLink { TrustdView() } label: {
+                        ModRow(icon: "checkmark.seal", title: "trustd cache",
+                               detail: "Clear the CRLite certificate revocation database with verified backup and tombstone.",
+                               badge: trustdBadgeText, badgeTint: trustdBadgeTint, locked: !access.isReady)
                     }.buttonStyle(.plain)
                 }
                 if showLimit {
@@ -699,6 +721,22 @@ struct ModsSheet: View {
         if state.loadError != nil { return "Error" }
         let active = state.values.values.filter { $0 }.count
         return active > 0 ? "\(active) on" : "Default"
+    }
+
+    private var trustdBadgeText: String {
+        if !access.isReady { return "Locked" }
+        if !trustd.status.checked { return "Scan" }
+        if !trustd.status.exists { return "Absent" }
+        if let error = trustd.status.error, !error.isEmpty { return "Error" }
+        if trustd.status.sanitized { return "Cleared" }
+        return trustd.status.rowCount > 0 ? "\(trustd.status.rowCount) rows" : "Ready"
+    }
+
+    private var trustdBadgeTint: Color {
+        if !access.isReady { return VColor.muted }
+        if let error = trustd.status.error, !error.isEmpty { return VColor.danger }
+        if trustd.status.sanitized { return VColor.signal }
+        return trustd.status.exists ? VColor.copper : VColor.muted
     }
 
     private func prefBadgeTint(for file: PrefFileDef) -> Color {
@@ -1231,7 +1269,7 @@ struct MisDBView: View {
     private var relatedStoresCard: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Text("RELATED REVOCATION STORES · READ-ONLY")
+                Text("RELATED REVOCATION STORES · STATUS")
                     .font(.vsMono(9.5, weight: .semibold))
                     .tracking(1.4)
                     .foregroundStyle(VColor.muted)
@@ -1240,7 +1278,7 @@ struct MisDBView: View {
                     .font(.vsMono(9.5, weight: .semibold))
                     .foregroundStyle(VColor.muted)
             }
-            ModHeaderText(text: "Vesper only inspects these locations. They are entitlement-protected, binary MobileAsset data, or migrated at startup, so they are never modified here.")
+            ModHeaderText(text: "Vesper only inspects these locations. trustd valid.sqlite3 is managed from the trustd cache screen; the remaining stores are entitlement-protected, binary MobileAsset data, or migrated at startup, so they are never modified here.")
             if legacyProfileCount > 0 {
                 KeyRow(label: "LEGACY PROFILES",
                        value: "\(legacyProfileCount) 36-char file(s) in ProvisioningProfiles — imported into mis.db at next start",

@@ -10,6 +10,7 @@ struct ContentView: View {
     @EnvironmentObject private var launchd: LaunchdStore
     @State private var showClearConfirm = false
     @State private var showMods = false
+    @State private var showTrustd = false
     @State private var showSpringBoard = false
     @State private var showDeleteBackupsConfirm = false
     @State private var pendingBlacklistRestore: BlacklistBackup?
@@ -29,7 +30,6 @@ struct ContentView: View {
                     accessPanel
                     PendingRebootBanner()
                     offsetsPanel
-                    RemoteCallPanel()
                     modsPanel
                     blacklistPanel
                     footer
@@ -116,6 +116,10 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showMods, onDismiss: refreshModStates) {
             ModsSheet()
+        }
+        .sheet(isPresented: $showTrustd) {
+            NavigationStack { TrustdView() }
+                .preferredColorScheme(.dark)
         }
         .sheet(isPresented: $showSpringBoard, onDismiss: refreshModStates) {
             SpringBoardQuickSheet()
@@ -551,7 +555,16 @@ struct ContentView: View {
                     : "Restore or delete \(blacklist.backups.count) blacklist backups")
             }
 
-            Text("Backups live in Documents/BlacklistBackups. File sharing is on, so they are visible in Files → On My iPhone → Vesper.")
+            Button {
+                showTrustd = true
+            } label: {
+                SecondaryLabel(icon: "checkmark.seal", title: "trustd revocation cache…")
+            }
+            .buttonStyle(PressStyle())
+            .disabled(!access.isReady)
+            .opacity(access.isReady ? 1 : 0.38)
+
+            Text("Backups live in Documents/BlacklistBackups. File sharing is on, so they are visible in Files → On My iPhone → Vesper. trustd's CRLite database (valid.sqlite3) backs up to Documents/ModBackups/Trustd instead.")
                 .font(.system(size: 12))
                 .foregroundStyle(VColor.muted.opacity(0.85))
                 .fixedSize(horizontal: false, vertical: true)

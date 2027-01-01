@@ -465,6 +465,7 @@ enum FileOwnership {
         "/private/var/mobile/Library/CallServices",
         "/private/var/mobile/Library/FrontBoard",
         "/private/var/mobile/Media/Tones",
+        "/private/var/protected/trustd",
         "/private/var/mobile/Media/iTunes_Control/Ringtones",
         "/private/var/mobile/Media/iTunes_Control/iTunes/Ringtones.plist"
     ]

@@ -16,11 +16,7 @@ Vesper is licensed under the **GNU Affero General Public License v3.0** (`LICENS
 
 ### lara-f2 and lara (AGPL-3.0)
 
-lara-f2 (by rooootdev and contributors) and lara provide the Remove Blacklist workflow, preference keys and file formats for Liquid Glass, MobileGestalt, hidden icons, 3-app bypass, OTA, Screen Time and related tweaks, and the source material for Passcode Theme, Card Overwrite, Supervision, Watch Pairing Override, Call Recording Sound, Lock Screen Duration, Show Hidden Icons, the Daemon Manager catalog (ported from Cyanide's `daemon_catalog.m`, based on Nugget's daemon list), the Cache Cleaner targets and the VarClean ruleset. Vesper reimplements the file/plist-only operations in its own code with backups, verification and restore.
-
-### RemoteCall and signed offsets profile (`Vendor/RemoteCall`)
-
-Vesper's opt-in experimental RemoteCall layer adapts lara-f2's `TaskRop` RemoteCall implementation (`RemoteCall.m`, `thread.m`, `vm.m`, `exc.m`, `pac.m`, headers; original RemoteCall helper by seo, with Terminus exception-reply session work and other upstream credits from lara-f2), its signed remote offsets profile parser/verifier (`offsets_profile.m`, `offsets_pubkey.h`; profile data from the lara-f2 signed profile service) and lara's compatibility `ds_*` kernel-helper semantics, rewritten onto Vesper's vendored Terminus engine. All of `Vendor/RemoteCall/` is distributed under AGPL-3.0 as part of Vesper and carries its upstream attribution in the source headers. The Swift profile fetch/cache flow in `App/RemoteProfileStore.swift` is adapted from lara-f2's `RemoteProfileUpdater.swift`. Other kernel/VFS-only lara features, `/System`-sealed writes and JIT/decrypt features remain omitted.
+lara-f2 (by rooootdev and contributors) and lara provide the Remove Blacklist workflow, preference keys and file formats for Liquid Glass, MobileGestalt, hidden icons, 3-app bypass, OTA, Screen Time and related tweaks, and the source material for Passcode Theme, Card Overwrite, Supervision, Watch Pairing Override, Call Recording Sound, Lock Screen Duration, Show Hidden Icons, the Daemon Manager catalog (ported from Cyanide's `daemon_catalog.m`, based on Nugget's daemon list), the Cache Cleaner targets and the VarClean ruleset. Vesper reimplements the file/plist-only operations in its own code with backups, verification and restore, and omits kernel/VFS-only, RemoteCall, `/System`-sealed and JIT/decrypt features.
 
 ### VarClean rules (`App/VarCleanRules.json`)
 
@@ -33,6 +29,10 @@ khanhduytran0 — `mis.db` SQL trigger approach for the iOS 26+ revoke/expiry by
 ### LiveSimBooter
 
 khanhduytran0 — guarded `online_auth` delete trigger that avoids the foreign-key failure on profile replacement.
+
+### blacklist-terminus
+
+Sibling project `revokewipe` — reference for tombstoning trustd's CRLite database with a sanitized empty WAL-mode SQLite file (original schema, zero rows, mode `0444`, sidecars removed). Vesper reimplements the workflow with verified backups, ownership restore and rollback.
 
 ### Full license texts
 

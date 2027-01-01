@@ -19,7 +19,7 @@ settings:
     CLANG_ENABLE_MODULES: YES
     CLANG_ENABLE_OBJC_ARC: YES
     OTHER_LDFLAGS: '$(inherited) -lcompression -lz -lsqlite3'
-    HEADER_SEARCH_PATHS: '$(inherited) $(SRCROOT)/App $(SRCROOT)/Vendor/RemoteCall $(SRCROOT)/Vendor/RemoteCall/TaskRop $(SRCROOT)/Vendor/Terminus/krw $(SRCROOT)/Vendor/Terminus/kaslr $(SRCROOT)/Vendor/Terminus/kpf $(SRCROOT)/Vendor/Terminus/libgrabkernel2/include $(SRCROOT)/Vendor/Terminus/partial/include'
+    HEADER_SEARCH_PATHS: '$(inherited) $(SRCROOT)/App $(SRCROOT)/Vendor/Terminus/krw $(SRCROOT)/Vendor/Terminus/kaslr $(SRCROOT)/Vendor/Terminus/kpf $(SRCROOT)/Vendor/Terminus/libgrabkernel2/include $(SRCROOT)/Vendor/Terminus/partial/include'
 
 targets:
   Vesper:
@@ -41,7 +41,6 @@ targets:
       - path: Vendor/Terminus/libgrabkernel2/src
       - path: Vendor/Terminus/partial/src
       - path: Vendor/Terminus/resources
-      - path: Vendor/RemoteCall
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.totallynotasterxyz.vesper

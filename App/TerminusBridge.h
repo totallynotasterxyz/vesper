@@ -3,8 +3,7 @@
 
 #import <Foundation/Foundation.h>
 #import <stdbool.h>
-#import <stddef.h>
-#import <stdint.h>
+#import <sys/types.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -92,6 +91,12 @@ FOUNDATION_EXPORT void vesper_reset_attempts(void);
 /// that disables further ownership changes until vesper_reset_ownership_guard.
 FOUNDATION_EXPORT int vesper_take_ownership(NSArray<NSString *> *paths);
 
+/// Hand each APFS file or directory in `paths` back to a recorded owner and
+/// group (for example trustd's parent directory after a temporary ownership
+/// change). Same restart guard and journal as vesper_take_ownership.
+FOUNDATION_EXPORT int vesper_restore_ownership(NSArray<NSString *> *paths,
+                                                uid_t owner, gid_t group);
+
 /// Last ownership error, or an empty string.
 FOUNDATION_EXPORT NSString *vesper_ownership_error(void);
 
@@ -100,53 +105,5 @@ FOUNDATION_EXPORT bool vesper_ownership_guard_tripped(void);
 
 /// Clears the ownership panic marker and last error.
 FOUNDATION_EXPORT void vesper_reset_ownership_guard(void);
-
-// MARK: - Experimental RemoteCall kernel lease and locked R/W bridge
-
-/// Acquire one reference to the live Terminus kernel session. The caller
-/// must hold it across a RemoteCall session so path-window/ownership cleanup
-/// cannot tear the kernel transport down mid-operation. Returns 0 on success
-/// (the session is ready), or a negative error/status code. Requires a
-/// verified signed offsets profile. Pair every successful acquire with
-/// vesper_kernel_lease_release().
-FOUNDATION_EXPORT int vesper_kernel_lease_acquire(void);
-FOUNDATION_EXPORT void vesper_kernel_lease_release(void);
-FOUNDATION_EXPORT NSInteger vesper_kernel_lease_count(void);
-
-/// Live state probes safe to call from any thread.
-FOUNDATION_EXPORT bool vesper_kernel_ready(void);
-FOUNDATION_EXPORT uint64_t vesper_kernel_slide(void);
-FOUNDATION_EXPORT uint64_t vesper_kernel_base(void);
-
-/// Serialized, profile-validated kernel R/W used only by the experimental
-/// RemoteCall compatibility layer. Addresses are validated against the
-/// signed profile's wide-VA rules before reaching Terminus. All return 0 on
-/// success and a negative value on failure.
-FOUNDATION_EXPORT int vesper_krw_read_bytes(uint64_t address, void *out,
-                                            size_t size);
-FOUNDATION_EXPORT int vesper_krw_write_bytes(uint64_t address,
-                                             const void *in, size_t size);
-FOUNDATION_EXPORT int vesper_krw_write64_exact(uint64_t address,
-                                               uint64_t value);
-FOUNDATION_EXPORT int vesper_krw_write32_exact(uint64_t address,
-                                               uint32_t value);
-
-/// Serialize signed-profile application with Terminus kernel operations and
-/// reject it while any RemoteCall lease is held, so applied offset globals
-/// cannot change underneath a live RemoteCall session. Returns true only when
-/// the full signed-profile validation succeeded and the profile is applied.
-FOUNDATION_EXPORT bool vesper_kernel_apply_remote_profile(char * _Nullable err,
-                                                           size_t errsz);
-FOUNDATION_EXPORT void vesper_kernel_clear_remote_profile_state(void);
-
-/// Verify a candidate signed profile or the cached profile completely without
-/// disturbing the applied profile state, serialized under the kernel lock so
-/// temporary validation state is never observed by kernel operations.
-FOUNDATION_EXPORT bool vesper_kernel_verify_signed_profile_structural(
-    const uint8_t * _Nullable bytes, size_t len, const char *machine,
-    const char *build, char * _Nullable err, size_t errsz);
-FOUNDATION_EXPORT bool vesper_kernel_load_cached_signed_profile_structural(
-    const char *machine, const char *build, char * _Nullable err,
-    size_t errsz);
 
 NS_ASSUME_NONNULL_END

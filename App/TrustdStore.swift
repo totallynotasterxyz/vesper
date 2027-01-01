@@ -471,9 +471,8 @@ enum TrustdEngine {
                     var verified = false
                     if let manifest = readManifest(in: dir),
                        let entry = manifest.entries.first(where: { $0.path == TrustdPaths.main }),
-                       let expected = entry.sha256,
                        let data = try? FileTools.readRegularNoFollow(main.path, maxBytes: maxBytes) {
-                        verified = sha256Hex(data) == expected
+                        verified = sha256Hex(data) == entry.sha256
                     }
                     return TrustdBackup(url: main, byteCount: Int64(st.st_size), verified: verified)
                 }

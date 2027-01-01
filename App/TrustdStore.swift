@@ -860,15 +860,6 @@ enum TrustdEngine {
     static func restore(from backupURL: URL) -> (ok: Bool, message: String) {
         serialized {
             _ = ensureSandboxAccess()
-            let window = vesper_trustd_window_enter()
-            defer { vesper_trustd_window_leave() }
-            if window < 0 {
-                let detail = vesper_trustd_window_error()
-                let message = detail.isEmpty
-                    ? "Could not open the trustd path window; nothing was changed."
-                    : "Could not open the trustd path window (\(detail)); nothing was changed."
-                return (false, message)
-            }
             let fm = FileManager.default
             let root = TrustdPaths.canonical(FileTools.backupFolder(for: "Trustd").path)
             guard let rootPtr = root.withCString({ realpath($0, nil) }) else {

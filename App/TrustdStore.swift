@@ -597,40 +597,62 @@ enum TrustdEngine {
         guard wal.error == nil, wal.value?.lowercased() == "wal" else {
             return (nil, "could not set WAL mode: \(wal.error ?? "unexpected mode \(wal.value ?? "nil")")")
         }
-        _ = MisDBSQL.exec(db, "PRAGMA wal_checkpoint(TRUNCATE);")
-        sqlite3_close(db)
-        closed = true
+        var logFrames: Int32 = 0
+        var ckptFrames: Int32 = 0
+        let ckptRC = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, &logFrames, &ckptFrames)
+        guard ckptRC == SQLITE_OK else {
+            return (nil, "WAL checkpoint failed: \(MisDBSQL.lastError(db)) (\(ckptRC))")
+        }
+        let closeRC = sqlite3_close(db)
+        closed = closeRC == SQLITE_OK
+        guard closeRC == SQLITE_OK else {
+            return (nil, "could not close sanitized copy (SQLite \(closeRC))")
+        }
         for suffix in TrustdPaths.sidecarSuffixes {
-            try? fm.removeItem(atPath: tmp + suffix)
-        }
-        // Verify the finished copy opens cleanly and has no rows.
-        let checkOpened = MisDBSQL.openChecked(tmp, readonly: true, busyMS: 1200)
-        guard let verifyDB = checkOpened.0 else {
-            return (nil, "sanitized copy did not reopen: \(checkOpened.1 ?? "unknown error")")
-        }
-        let verifyCheck = MisDBSQL.queryStrings(verifyDB, "PRAGMA quick_check")
-        let verifyTables = MisDBSQL.queryStrings(
-            verifyDB, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
-        var verifyRows = 0
-        if verifyCheck.error == nil, verifyCheck.values == ["ok"], verifyTables.error == nil {
-            for table in verifyTables.values {
-                let escaped = table.replacingOccurrences(of: "\"", with: "\"\"")
-                if let value = MisDBSQL.scalar(verifyDB, "SELECT COUNT(*) FROM \"\(escaped)\"") {
-                    verifyRows += value
-                } else {
-                    verifyRows = -1
-                    break
+            let side = tmp + suffix
+            if fm.fileExists(atPath: side) {
+                do {
+                    try fm.removeItem(atPath: side)
+                } catch {
+                    return (nil, "could not remove temporary \(suffix): \(error.localizedDescription)")
                 }
             }
-        } else {
-            verifyRows = -1
         }
-        sqlite3_close(verifyDB)
-        for suffix in TrustdPaths.sidecarSuffixes {
-            try? fm.removeItem(atPath: tmp + suffix)
+        // Verify the standalone main file (no sidecars) opens cleanly and has
+        // no rows. immutable=1 makes the read independent of WAL sidecars and
+        // directory write permission, matching trustd's read-only open of the
+        // installed 0444 tombstone.
+        let verifyURI = "file:" + tmp + "?immutable=1"
+        var verifyHandle: OpaquePointer?
+        let openRC = sqlite3_open_v2(verifyURI, &verifyHandle,
+                                     SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_FULLMUTEX, nil)
+        guard openRC == SQLITE_OK, let verifyDB = verifyHandle else {
+            let msg = MisDBSQL.lastError(verifyHandle)
+            if let verifyHandle { sqlite3_close(verifyHandle) }
+            return (nil, "sanitized copy did not reopen: \(msg)")
         }
-        guard verifyRows == 0 else {
-            return (nil, "sanitized copy verification failed")
+        defer { sqlite3_close(verifyDB) }
+        let verifyCheck = MisDBSQL.queryStrings(verifyDB, "PRAGMA integrity_check")
+        guard verifyCheck.error == nil, verifyCheck.values == ["ok"] else {
+            return (nil, "sanitized copy integrity check failed: \(verifyCheck.error ?? verifyCheck.values.joined(separator: "; "))")
+        }
+        let verifyTables = MisDBSQL.queryStrings(
+            verifyDB, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        guard verifyTables.error == nil else {
+            return (nil, "sanitized copy schema read failed: \(verifyTables.error ?? "unknown error")")
+        }
+        for table in verifyTables.values {
+            let escaped = table.replacingOccurrences(of: "\"", with: "\"\"")
+            let count = MisDBSQL.queryInt(verifyDB, "SELECT COUNT(*) FROM \"\(escaped)\"")
+            if let err = count.error {
+                return (nil, "sanitized copy count failed for \(table): \(err)")
+            }
+            if let rows = count.value, rows != 0 {
+                return (nil, "sanitized copy still has \(rows) row(s) in \(table)")
+            }
+            if count.value == nil {
+                return (nil, "sanitized copy count returned no row for \(table)")
+            }
         }
         guard let data = try? FileTools.readRegularNoFollow(tmp, maxBytes: maxBytes),
               hasSQLiteHeader(data) else {

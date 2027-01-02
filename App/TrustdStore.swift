@@ -812,6 +812,17 @@ enum TrustdEngine {
                     needRelocate = true
                     break
                 }
+            } else {
+                let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                if fd >= 0 {
+                    close(fd)
+                } else {
+                    let code = errno
+                    if code == EPERM || code == EACCES {
+                        needRelocate = true
+                        break
+                    }
+                }
             }
         }
         // The path window changes vnode names, but a sandbox rule or a

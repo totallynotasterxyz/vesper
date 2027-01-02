@@ -534,6 +534,11 @@ static const uint64_t kFileglobDataOffset = 0x38;  // fg_data (vnode)
 static const uint64_t kVnodeDataOffset = 0xe0;     // v_data (apfs fsnode)
 static const uint64_t kFsnodeInoOffset = 0x08;
 static const uint64_t kFsnodeFlagsOffset = 0x70;   // bsd_flags (u32) + gen_flags
+static uint64_t gFsnodeFlagsOffset = 0;            // calibrated on this kernel
+
+static uint64_t FsnodeFlagsOffset(void) {
+    return gFsnodeFlagsOffset ? gFsnodeFlagsOffset : kFsnodeFlagsOffset;
+}
 static const uint64_t kFsnodeOwnerOffset = 0x80;   // uid, gid, mode16
 
 // Name cache (for items that cannot be opened): the parent's vnode lists its
@@ -677,7 +682,7 @@ static BOOL ReadFsnodeSummary(SandboxWalk *walk, uint64_t fsnode,
     if (!Read(walk, fsnode, head, sizeof head, "fsnode head") ||
         !Read(walk, fsnode + kFsnodeOwnerOffset, owner, sizeof owner,
               "fsnode owner") ||
-        !Read(walk, fsnode + kFsnodeFlagsOffset, &flags, sizeof flags,
+        !Read(walk, fsnode + FsnodeFlagsOffset(), &flags, sizeof flags,
               "fsnode flags")) return NO;
     summary->ino = head[kFsnodeInoOffset / 8];
     summary->uid = (uint32_t)owner[0];
@@ -886,6 +891,86 @@ static BOOL ValidateFsnodeLayout(SandboxWalk *walk, uint64_t proc) {
                     summary.flags, (uint64_t)st.st_ino, st.st_uid, st.st_gid,
                     (uint16_t)st.st_mode, (uint32_t)st.st_flags);
     }
+    // Calibrate the bsd_flags offset against a container file whose flags
+    // we can change with lchflags. The root directory usually has flags 0,
+    // so this is the only way to prove the flags offset on this kernel.
+    NSString *cal = [NSTemporaryDirectory()
+        stringByAppendingPathComponent:
+            [NSString stringWithFormat:@".vesper_fsnode_cal_%d", getpid()]];
+    const char *calPath = cal.fileSystemRepresentation;
+    unlink(calPath);
+    int cfd = open(calPath, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (cfd >= 0) {
+        close(cfd);
+        uint32_t values[2] = {0x8000, 0x0001};
+        uint64_t candidates[16] = {0};
+        unsigned candidateCount = 0;
+        uint32_t firstValue = 0;
+        for (unsigned v = 0; v < 2 && !candidateCount; ++v) {
+            if (lchflags(calPath, values[v]) != 0) continue;
+            struct stat calStat;
+            if (lstat(calPath, &calStat) != 0 ||
+                (uint32_t)calStat.st_flags != values[v]) continue;
+            int ffd = open(calPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (ffd < 0) continue;
+            uint64_t cvnode = 0, cfsnode = 0;
+            if (VnodeForDescriptor(walk, proc, ffd, &cvnode) &&
+                ReadPointer(walk, cvnode + kVnodeDataOffset, &cfsnode,
+                            "cal v_data")) {
+                for (uint64_t off = 0x30; off < 0x80 &&
+                     candidateCount < 16; off += 4) {
+                    uint32_t seen = 0;
+                    if (Peek(walk, cfsnode + off, &seen, sizeof seen) &&
+                        seen == values[v]) {
+                        candidates[candidateCount++] = off;
+                    }
+                }
+                if (candidateCount) firstValue = values[v];
+            }
+            close(ffd);
+        }
+        if (candidateCount > 1) {
+            // A second distinct flag value narrows duplicate 32-bit matches.
+            uint32_t secondValue = firstValue == 0x8000 ? 0x0001 : 0x8000;
+            if (lchflags(calPath, secondValue) == 0) {
+                struct stat calStat;
+                if (lstat(calPath, &calStat) == 0 &&
+                    (uint32_t)calStat.st_flags == secondValue) {
+                    int ffd = open(calPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                    if (ffd >= 0) {
+                        uint64_t cvnode = 0, cfsnode = 0;
+                        if (VnodeForDescriptor(walk, proc, ffd, &cvnode) &&
+                            ReadPointer(walk, cvnode + kVnodeDataOffset,
+                                        &cfsnode, "cal v_data")) {
+                            unsigned kept = 0;
+                            for (unsigned c = 0; c < candidateCount; ++c) {
+                                uint32_t seen = 0;
+                                if (Peek(walk, cfsnode + candidates[c], &seen,
+                                         sizeof seen) &&
+                                    seen == secondValue) {
+                                    candidates[kept++] = candidates[c];
+                                }
+                            }
+                            candidateCount = kept;
+                        }
+                        close(ffd);
+                    }
+                }
+            }
+        }
+        if (candidateCount == 1) {
+            gFsnodeFlagsOffset = candidates[0];
+        }
+        lchflags(calPath, 0);
+        unlink(calPath);
+        if (candidateCount == 1) {
+            Log(walk, @"flags: calibrated fsnode bsd_flags offset 0x%llx",
+                gFsnodeFlagsOffset);
+        } else {
+            Log(walk, @"flags: calibration inconclusive (candidates %u); "
+                @"assuming 0x%llx", candidateCount, kFsnodeFlagsOffset);
+        }
+    }
     return YES;
 }
 
@@ -905,7 +990,7 @@ static BOOL StartFlagSession(SandboxWalk *walk, uint64_t *procOut,
 
 static BOOL WriteFlagWordVerified(SandboxWalk *walk, uint64_t fsnode,
                                   uint64_t word, NSString **why) {
-    int status = krw_kwritebuf(fsnode + kFsnodeFlagsOffset, &word,
+    int status = krw_kwritebuf(fsnode + FsnodeFlagsOffset(), &word,
                                sizeof word);
     if (status != KRWStatusOK) {
         if (why) *why = [NSString stringWithFormat:
@@ -913,7 +998,7 @@ static BOOL WriteFlagWordVerified(SandboxWalk *walk, uint64_t fsnode,
         return NO;
     }
     uint64_t checkWord = 0;
-    if (!Peek(walk, fsnode + kFsnodeFlagsOffset, &checkWord,
+    if (!Peek(walk, fsnode + FsnodeFlagsOffset(), &checkWord,
               sizeof checkWord)) {
         if (why) *why = @"readback failed";
         return NO;
@@ -959,16 +1044,19 @@ krw_apfs_clear_blocking_flags(NSArray<NSString *> *paths,
             int pin = -1;
             if (!FsnodeForPath(walk, proc, path, statRC == 0 ? &st : NULL,
                                &fsnode, &pin)) {
-                if (!walk->failure) {
-                    Fail(walk, @"flags: no verified fsnode for %@ (lstat %d)",
-                         path, statRC == 0 ? 0 : statErrno);
-                }
                 if (pin >= 0) close(pin);
-                break;
+                if (walk->failure) break;
+                // A missing namecache entry or unverified fsnode must not
+                // discard flag clears already applied to other paths. Leave
+                // this path untouched and let the caller's staging/sandbox
+                // fallback handle it.
+                Log(walk, @"flags: no verified fsnode for %@ (lstat %d); "
+                    @"skipping", path, statRC == 0 ? 0 : statErrno);
+                continue;
             }
             uint64_t flagWord = 0;
             FsnodeSummary summary = {0};
-            if (!Read(walk, fsnode + kFsnodeFlagsOffset, &flagWord,
+            if (!Read(walk, fsnode + FsnodeFlagsOffset(), &flagWord,
                       sizeof flagWord, "fsnode flags") ||
                 !ReadFsnodeSummary(walk, fsnode, &summary)) {
                 close(pin);
@@ -989,18 +1077,20 @@ krw_apfs_clear_blocking_flags(NSArray<NSString *> *paths,
                 }
             } else if (oldFlags == 0) {
                 // No data-vault/restricted flag is set, so the EPERM did not
-                // come from this layout. Refuse to write blindly.
-                Fail(walk, @"flags: %@ lstat %d but fsnode flags are 0; "
-                     @"protected denial is not a file flag", path, statErrno);
+                // come from this layout. Refuse to write blindly and let the
+                // caller continue with its staging fallback.
+                Log(walk, @"flags: %@ lstat %d but fsnode flags are 0; "
+                    @"protected denial is not a file flag (skipping)",
+                    path, statErrno);
                 close(pin);
-                break;
+                continue;
             }
             if ((oldFlags & kBlockingFsFlags) == 0) {
                 close(pin);
                 if (statRC != 0) {
-                    Fail(walk, @"flags: %@ lstat %d and fsnode flags 0x%x "
-                         @"have no blocking bit", path, statErrno, oldFlags);
-                    break;
+                    Log(walk, @"flags: %@ lstat %d and fsnode flags 0x%x "
+                        @"have no blocking bit (skipping)", path, statErrno,
+                        oldFlags);
                 }
                 continue;
             }
@@ -1134,7 +1224,7 @@ BOOL krw_apfs_set_flags(NSString *path, uint32_t flags, BOOL *changed,
                               &fsnode, &pin)) {
                 uint64_t flagWord = 0;
                 FsnodeSummary summary = {0};
-                if (Read(walk, fsnode + kFsnodeFlagsOffset, &flagWord,
+                if (Read(walk, fsnode + FsnodeFlagsOffset(), &flagWord,
                          sizeof flagWord, "fsnode flags") &&
                     ReadFsnodeSummary(walk, fsnode, &summary)) {
                     const uint32_t oldFlags = (uint32_t)flagWord;

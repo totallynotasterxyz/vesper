@@ -208,7 +208,6 @@ static BOOL gWindowOpenNow;
 static NSInteger gWindowDepth;
 static BOOL gTrustdWindowOpenNow;
 static NSInteger gTrustdWindowDepth;
-
 static NSDictionary *VSValidStateRecord(NSString *name);
 static NSDictionary *VSValidBootRecord(NSString *name);
 static BOOL VSPathWindowAvailable(void);

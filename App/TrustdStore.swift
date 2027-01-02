@@ -654,6 +654,12 @@ enum TrustdEngine {
                 ? "Could not open the trustd path window."
                 : "Could not open the trustd path window (\(detail)).")
         }
+        // Keep a process-lifetime zero-length read-write extension active.
+        // Per-path tokens for trustd/private and ocspcache.sqlite3 are
+        // refused, and a filename/storage-class rule can deny lstat even
+        // after the BSD flags are cleared. The widened extension bypasses
+        // those path rules; DAC and file flags still apply normally.
+        _ = vesper_widen_sandbox_access()
         let fm = FileManager.default
         let main = TrustdPaths.main
         if let problem = regularFileProblem(main,

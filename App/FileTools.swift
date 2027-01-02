@@ -736,6 +736,9 @@ enum FileOwnership {
             if faccessat(AT_FDCWD, path, R_OK, AT_EACCESS) != 0 && errno == EACCES {
                 candidates.insert(path)
             }
+            if (st.st_flags & blockingFlags) != 0 {
+                candidates.insert(path)
+            }
             addAncestors(of: path, to: &candidates)
         }
         return resolve(candidates: candidates, wantWrite: false)

@@ -1439,8 +1439,9 @@ static BOOL VSTrustdWindowPathsAccessible(NSString *directory,
     if (detailOut && blocked.count) {
         // lstat on a protected OCSP inode can stay EPERM even while the
         // directory redirect is valid. Keep the window open for the store;
-        // the Swift bridge stages that file inside the app container for
-        // reading/replacement instead of rejecting every stand-in.
+        // the Swift bridge stages that file beside itself in the same
+        // directory for reading/replacement instead of rejecting every
+        // stand-in.
         *detailOut = [NSString stringWithFormat:@"blocked=%@",
             [blocked componentsJoinedByString:@","]];
     }
@@ -1615,7 +1616,12 @@ static int VSEnterTrustdWindowOuter(void) {
             return 0;
         }
         if (!VSSandboxBaseTokenLive()) {
-            return 0;
+            NSString *message =
+                @"sandbox tokens are not active in this process; refresh Prepare Access and retry";
+            VSSetTrustdWindowError(message);
+            VSNote([@"trustd path window unavailable: "
+                stringByAppendingString:message]);
+            return -1;
         }
         [VSKernelLock() lock];
         NSString *error = nil;

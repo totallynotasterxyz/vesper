@@ -594,17 +594,12 @@ enum TrustdEngine {
 
     // MARK: - Snapshot / status
 
-    static func makeStagingDirectory() -> (dir: String?, error: String?) {
-        let dir = (NSTemporaryDirectory() as NSString)
-            .appendingPathComponent("vesper-trustd-\(UUID().uuidString)")
-        do {
-            try FileManager.default.createDirectory(
-                atPath: dir, withIntermediateDirectories: false,
-                attributes: [.posixPermissions: 0o700])
-            return (dir, nil)
-        } catch {
-            return (nil, error.localizedDescription)
-        }
+    static func sameDirectoryStagePath(_ path: String) -> String {
+        let parent = (path as NSString).deletingLastPathComponent
+        // Do not include the protected basename here: a filename-specific
+        // sandbox rule should not match the temporary sibling.
+        return (parent as NSString).appendingPathComponent(
+            ".vesper_stage_\(UUID().uuidString)")
     }
 
     static func snapshotLive(requireCanonicalPath: Bool = true) -> (snapshot: TrustdSnapshot?, error: String?) {
@@ -647,8 +642,7 @@ enum TrustdEngine {
                 return (nil, "\(TrustdPaths.privateDirectory) is not a directory.")
             }
         }
-        var relocated: [(original: String, staged: String)] = []
-        var stagingDir: String?
+        var relocated: [(original: String, staged: String, moved: Bool)] = []
         func failedRead(_ message: String) -> (snapshot: TrustdSnapshot?, error: String?) {
             // readRegularData can fall back to FileTools.readFile, which takes
             // temporary ownership. Put every captured metadata record (and the
@@ -663,24 +657,25 @@ enum TrustdEngine {
             }
             return (nil, out)
         }
-        // Moving a protected OCSP file into this app's temporary directory (on
-        // the same data volume) makes it readable when lstat/open on the
-        // original path returns EPERM because of a protected inode or a path
-        // specific sandbox rule. The original path is restored before return.
+        // Staging a protected OCSP file beside itself (same directory, same
+        // APFS volume) gives the store a fresh path that bypasses
+        // filename-specific sandbox denials without EXDEV. Prefer a hard link
+        // so the real path never disappears; fall back to rename when linking
+        // is denied, then put the original name back before returning.
         func restoreRelocated() -> String? {
             var errors: [String] = []
             for item in relocated.reversed() {
-                if rename(item.staged, item.original) != 0 {
-                    let code = errno
-                    errors.append("restore \(item.original) from \(item.staged): \(String(cString: strerror(code)))")
+                if item.moved {
+                    if rename(item.staged, item.original) != 0 {
+                        let code = errno
+                        errors.append("restore \(item.original) from \(item.staged): \(String(cString: strerror(code)))")
+                    }
+                } else if let error = discardParkedFile(item.staged) {
+                    errors.append("remove staged \(item.staged): \(error)")
                 }
             }
             if !errors.isEmpty { return errors.joined(separator: "; ") }
-            if let dir = stagingDir {
-                try? fm.removeItem(atPath: dir)
-            }
             relocated.removeAll()
-            stagingDir = nil
             return nil
         }
         func failRead(_ message: String) -> (snapshot: TrustdSnapshot?, error: String?) {
@@ -725,29 +720,32 @@ enum TrustdEngine {
             }
         }
         if needRelocate {
-            let made = makeStagingDirectory()
-            guard let dir = made.dir else {
-                return failedRead("OCSP access is blocked and a staging directory could not be created: \(made.error ?? "unknown error")")
-            }
-            stagingDir = dir
             for path in TrustdPaths.ocspPaths {
-                let staged = (dir as NSString)
-                    .appendingPathComponent((path as NSString).lastPathComponent)
-                if rename(path, staged) == 0 {
-                    relocated.append((path, staged))
-                } else {
-                    let code = errno
-                    if code != ENOENT {
-                        let note = restoreRelocated()
-                        var message = "Could not relocate \(path) for reading: \(String(cString: strerror(code)))"
-                        if let note { message += " (restore: \(note))" }
-                        return failedRead(message)
-                    }
+                let staged = sameDirectoryStagePath(path)
+                if link(path, staged) == 0 {
+                    relocated.append((original: path, staged: staged,
+                                      moved: false))
+                    continue
                 }
+                let linkCode = errno
+                if linkCode == ENOENT { continue }
+                if rename(path, staged) == 0 {
+                    relocated.append((original: path, staged: staged,
+                                      moved: true))
+                    continue
+                }
+                let renameCode = errno
+                if renameCode == ENOENT { continue }
+                let note = restoreRelocated()
+                var message = "Could not stage \(path) for reading: " +
+                    "link: \(String(cString: strerror(linkCode))); " +
+                    "rename: \(String(cString: strerror(renameCode)))"
+                if let note { message += " (restore: \(note))" }
+                return failedRead(message)
             }
             if relocated.isEmpty {
                 _ = restoreRelocated()
-                return failedRead("\(TrustdPaths.ocspMain) is not accessible and no OCSP file could be relocated")
+                return failedRead("\(TrustdPaths.ocspMain) is not accessible and no OCSP file could be staged")
             }
         }
         // Capture metadata for every existing store and sidecar before any
@@ -1650,13 +1648,14 @@ enum TrustdEngine {
 
     // MARK: - Rollback helper
 
-    /// Move an existing entry aside into the app container when lstat on its
-    /// protected path is denied, or unlink it directly if rename is not
-    /// available. The caller owns the returned parked path and must remove or
-    /// restore it after the replacement succeeds or fails.
+    /// Move an existing entry aside to a hidden sibling in the same directory
+    /// when lstat on its protected path is denied, or unlink it directly if
+    /// rename is not available. Keeping the hidden name in the same directory
+    /// avoids EXDEV and any filename-specific sandbox denial. The caller owns
+    /// the returned parked path and must remove or restore it after the
+    /// replacement succeeds or fails.
     static func parkBlockedFile(_ path: String) -> (path: String?, error: String?) {
-        let aside = (NSTemporaryDirectory() as NSString).appendingPathComponent(
-            "vesper-park-\(UUID().uuidString)-\((path as NSString).lastPathComponent)")
+        let aside = sameDirectoryStagePath(path)
         if rename(path, aside) == 0 {
             return (aside, nil)
         }
@@ -1666,6 +1665,17 @@ enum TrustdEngine {
         }
         let unlinkCode = errno
         return (nil, "move aside failed: \(String(cString: strerror(renameCode))); unlink failed: \(String(cString: strerror(unlinkCode)))")
+    }
+
+    static func discardParkedFile(_ path: String) -> String? {
+        if unlink(path) == 0 || errno == ENOENT { return nil }
+        var st = stat()
+        if lstat(path, &st) != 0 {
+            let code = errno
+            if code == ENOENT { return nil }
+            return "remove \(path): \(String(cString: strerror(code)))"
+        }
+        return FileTools.removeItem(atPath: path)
     }
 
     static func removePathEvenIfStatBlocked(_ path: String) -> String? {
@@ -1679,7 +1689,7 @@ enum TrustdEngine {
         // protected directory, then unlink the accessible copy.
         let parked = parkBlockedFile(path)
         if let aside = parked.path {
-            if let error = FileTools.removeItem(atPath: aside) {
+            if let error = discardParkedFile(aside) {
                 return "remove parked \(path): \(error)"
             }
             return nil
@@ -1696,30 +1706,54 @@ enum TrustdEngine {
     /// inode flags, matching the reference tombstone workflow.
     static func replaceFile(path: String, data: Data, mode: mode_t) -> String? {
         var st = stat()
-        var parked: String?
         if lstat(path, &st) == 0 {
             if let err = FileTools.removeItem(atPath: path) {
                 return err
             }
-        } else if errno != ENOENT {
-            // lstat is blocked (for example on the protected OCSP inode);
-            // move it aside so a fresh inode can be created at the path.
-            let moved = parkBlockedFile(path)
-            if let error = moved.error { return error }
-            parked = moved.path
+            return FileTools.overwriteInPlace(path: path, data: data,
+                                              createIfMissing: true,
+                                              mode: mode)
         }
-        if let err = FileTools.overwriteInPlace(path: path, data: data,
-                                                createIfMissing: true, mode: mode) {
-            if let parked {
-                _ = unlink(path)
-                if rename(parked, path) != 0 {
-                    let restoreCode = errno
-                    return "\(err); could not restore original entry: \(String(cString: strerror(restoreCode)))"
-                }
+        if errno == ENOENT {
+            return FileTools.overwriteInPlace(path: path, data: data,
+                                              createIfMissing: true,
+                                              mode: mode)
+        }
+        // lstat is blocked (for example on the protected OCSP inode). Build
+        // the replacement under a hidden sibling name in the same directory,
+        // then install it by rename so the protected name is never opened or
+        // written directly.
+        let staged = sameDirectoryStagePath(path)
+        if let err = FileTools.overwriteInPlace(path: staged, data: data,
+                                                createIfMissing: true,
+                                                mode: mode) {
+            _ = discardParkedFile(staged)
+            return "stage replacement: \(err)"
+        }
+        if chmod(staged, mode) != 0 {
+            let code = errno
+            _ = discardParkedFile(staged)
+            return "chmod staged replacement: \(String(cString: strerror(code)))"
+        }
+        if rename(staged, path) == 0 {
+            return nil
+        }
+        let directCode = errno
+        let moved = parkBlockedFile(path)
+        if let moveError = moved.error {
+            _ = discardParkedFile(staged)
+            return "replace \(path): \(String(cString: strerror(directCode))); \(moveError)"
+        }
+        if rename(staged, path) != 0 {
+            let installCode = errno
+            _ = discardParkedFile(staged)
+            if let parked = moved.path, rename(parked, path) != 0 {
+                let restoreCode = errno
+                return "install replacement: \(String(cString: strerror(installCode))); could not restore original: \(String(cString: strerror(restoreCode)))"
             }
-            return err
+            return "install replacement: \(String(cString: strerror(installCode)))"
         }
-        if let parked { _ = FileTools.removeItem(atPath: parked) }
+        if let parked = moved.path { _ = discardParkedFile(parked) }
         return nil
     }
 

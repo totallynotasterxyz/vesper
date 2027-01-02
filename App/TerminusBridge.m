@@ -1429,15 +1429,21 @@ static BOOL VSTrustdWindowPathsAccessible(NSString *directory,
         return NO;
     }
     NSArray<NSString *> *required = @[kTrustdDBPath, kTrustdOCSPPath];
+    NSMutableArray<NSString *> *blocked = [NSMutableArray array];
     for (NSString *path in required) {
         struct stat st;
         if (lstat(path.fileSystemRepresentation, &st) != 0 && errno != ENOENT) {
-            if (detailOut) {
-                *detailOut = [NSString stringWithFormat:@"%@ lstat=%d",
-                    path, errno];
-            }
-            return NO;
+            [blocked addObject:[NSString stringWithFormat:@"%@ lstat=%d",
+                path, errno]];
         }
+    }
+    if (detailOut && blocked.count) {
+        // lstat on a protected OCSP inode can stay EPERM even while the
+        // directory redirect is valid. Keep the window open for the store;
+        // the Swift bridge stages that file inside the app container for
+        // reading/replacement instead of rejecting every stand-in.
+        *detailOut = [NSString stringWithFormat:@"blocked=%@",
+            [blocked componentsJoinedByString:@","]];
     }
     return YES;
 }

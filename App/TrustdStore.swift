@@ -558,18 +558,20 @@ enum TrustdEngine {
     }
 
     static func regularFileProblem(_ path: String,
-                                   requireCanonicalPath: Bool = true) -> String? {
+                                   requireCanonicalPath: Bool = true,
+                                   accessPath: String? = nil) -> String? {
         let clean = TrustdPaths.canonical(path)
         guard TrustdPaths.isAllowed(clean) else { return "path is not a trustd path" }
+        let target = accessPath ?? clean
         var st = stat()
-        guard lstat(clean, &st) == 0 else {
+        guard lstat(target, &st) == 0 else {
             return "\(clean): stat failed: \(String(cString: strerror(errno)))"
         }
         guard (st.st_mode & S_IFMT) == S_IFREG else { return "\(clean) is not a regular file" }
         guard st.st_nlink <= 8 else { return "unexpected link count" }
         guard st.st_size > 0, st.st_size <= maxBytes else { return "unexpected size" }
         if requireCanonicalPath {
-            guard let resolved = clean.withCString({ realpath($0, nil) }) else {
+            guard let resolved = target.withCString({ realpath($0, nil) }) else {
                 return "cannot resolve path"
             }
             defer { free(resolved) }
@@ -591,6 +593,19 @@ enum TrustdEngine {
     }
 
     // MARK: - Snapshot / status
+
+    static func makeStagingDirectory() -> (dir: String?, error: String?) {
+        let dir = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("vesper-trustd-\(UUID().uuidString)")
+        do {
+            try FileManager.default.createDirectory(
+                atPath: dir, withIntermediateDirectories: false,
+                attributes: [.posixPermissions: 0o700])
+            return (dir, nil)
+        } catch {
+            return (nil, error.localizedDescription)
+        }
+    }
 
     static func snapshotLive(requireCanonicalPath: Bool = true) -> (snapshot: TrustdSnapshot?, error: String?) {
         // Reads of private/ocspcache.sqlite3 and its sidecars are subject to
@@ -632,6 +647,8 @@ enum TrustdEngine {
                 return (nil, "\(TrustdPaths.privateDirectory) is not a directory.")
             }
         }
+        var relocated: [(original: String, staged: String)] = []
+        var stagingDir: String?
         func failedRead(_ message: String) -> (snapshot: TrustdSnapshot?, error: String?) {
             // readRegularData can fall back to FileTools.readFile, which takes
             // temporary ownership. Put every captured metadata record (and the
@@ -646,7 +663,40 @@ enum TrustdEngine {
             }
             return (nil, out)
         }
-        func captureMeta(_ path: String) -> String? {
+        // Moving a protected OCSP file into this app's temporary directory (on
+        // the same data volume) makes it readable when lstat/open on the
+        // original path returns EPERM because of a protected inode or a path
+        // specific sandbox rule. The original path is restored before return.
+        func restoreRelocated() -> String? {
+            var errors: [String] = []
+            for item in relocated.reversed() {
+                if rename(item.staged, item.original) != 0 {
+                    let code = errno
+                    errors.append("restore \(item.original) from \(item.staged): \(String(cString: strerror(code)))")
+                }
+            }
+            if !errors.isEmpty { return errors.joined(separator: "; ") }
+            if let dir = stagingDir {
+                try? fm.removeItem(atPath: dir)
+            }
+            relocated.removeAll()
+            stagingDir = nil
+            return nil
+        }
+        func failRead(_ message: String) -> (snapshot: TrustdSnapshot?, error: String?) {
+            var out = message
+            if let note = restoreRelocated() {
+                out += " Relocation restore failed: \(note)."
+            }
+            return failedRead(out)
+        }
+        func livePath(_ original: String) -> String {
+            for item in relocated where item.original == original {
+                return item.staged
+            }
+            return original
+        }
+        func captureMeta(_ path: String, storeAs: String? = nil) -> String? {
             var fst = stat()
             guard lstat(path, &fst) == 0 else {
                 if errno == ENOENT { return nil }
@@ -658,36 +708,79 @@ enum TrustdEngine {
             guard fst.st_nlink <= 8, fst.st_size >= 0, fst.st_size <= maxBytes else {
                 return "\(path) has an unexpected size or link count."
             }
-            metas[path] = meta(from: fst)
+            metas[storeAs ?? path] = meta(from: fst)
             return nil
+        }
+        // Relocate the OCSP store only when metadata access on the live path is
+        // itself denied; a missing store stays missing.
+        var needRelocate = false
+        for path in TrustdPaths.ocspPaths {
+            var ost = stat()
+            if lstat(path, &ost) != 0 {
+                let code = errno
+                if code == EPERM || code == EACCES {
+                    needRelocate = true
+                    break
+                }
+            }
+        }
+        if needRelocate {
+            let made = makeStagingDirectory()
+            guard let dir = made.dir else {
+                return failedRead("OCSP access is blocked and a staging directory could not be created: \(made.error ?? "unknown error")")
+            }
+            stagingDir = dir
+            for path in TrustdPaths.ocspPaths {
+                let staged = (dir as NSString)
+                    .appendingPathComponent((path as NSString).lastPathComponent)
+                if rename(path, staged) == 0 {
+                    relocated.append((path, staged))
+                } else {
+                    let code = errno
+                    if code != ENOENT {
+                        let note = restoreRelocated()
+                        var message = "Could not relocate \(path) for reading: \(String(cString: strerror(code)))"
+                        if let note { message += " (restore: \(note))" }
+                        return failedRead(message)
+                    }
+                }
+            }
+            if relocated.isEmpty {
+                _ = restoreRelocated()
+                return failedRead("\(TrustdPaths.ocspMain) is not accessible and no OCSP file could be relocated")
+            }
         }
         // Capture metadata for every existing store and sidecar before any
         // read can temporarily change ownership of the protected files.
         for suffix in TrustdPaths.sidecarSuffixes {
             if let error = captureMeta(TrustdPaths.sidecarPath(suffix)) {
-                return failedRead(error)
+                return failRead(error)
             }
         }
-        if let error = captureMeta(TrustdPaths.ocspMain) {
-            return failedRead(error)
+        if let error = captureMeta(livePath(TrustdPaths.ocspMain),
+                                   storeAs: TrustdPaths.ocspMain) {
+            return failRead(error)
         }
         for suffix in TrustdPaths.sidecarSuffixes {
-            if let error = captureMeta(TrustdPaths.ocspSidecarPath(suffix)) {
-                return failedRead(error)
+            let original = TrustdPaths.ocspSidecarPath(suffix)
+            if let error = captureMeta(livePath(original), storeAs: original) {
+                return failRead(error)
             }
         }
         if metas[TrustdPaths.ocspMain] != nil {
-            if let problem = regularFileProblem(TrustdPaths.ocspMain,
-                                                requireCanonicalPath: requireCanonicalPath) {
-                return failedRead(problem)
+            if let problem = regularFileProblem(
+                TrustdPaths.ocspMain,
+                requireCanonicalPath: requireCanonicalPath && relocated.isEmpty,
+                accessPath: livePath(TrustdPaths.ocspMain)) {
+                return failRead(problem)
             }
         }
         let mainRead = readRegularData(main)
         guard let mainData = mainRead.data else {
-            return failedRead("\(main) read: \(mainRead.error ?? "unknown error")")
+            return failRead("\(main) read: \(mainRead.error ?? "unknown error")")
         }
         guard hasSQLiteHeader(mainData) else {
-            return failedRead("valid.sqlite3 is not a SQLite database.")
+            return failRead("valid.sqlite3 is not a SQLite database.")
         }
         var sidecars: [String: Data] = [:]
         for suffix in TrustdPaths.sidecarSuffixes {
@@ -695,18 +788,18 @@ enum TrustdEngine {
             guard metas[path] != nil else { continue }
             let read = readRegularData(path)
             guard let data = read.data else {
-                return failedRead("\(path) read: \(read.error ?? "unknown error")")
+                return failRead("\(path) read: \(read.error ?? "unknown error")")
             }
             sidecars[suffix] = data
         }
         var ocspData: Data?
         if metas[TrustdPaths.ocspMain] != nil {
-            let read = readRegularData(TrustdPaths.ocspMain)
+            let read = readRegularData(livePath(TrustdPaths.ocspMain))
             guard let data = read.data else {
-                return failedRead("\(TrustdPaths.ocspMain) read: \(read.error ?? "unknown error")")
+                return failRead("\(TrustdPaths.ocspMain) read: \(read.error ?? "unknown error")")
             }
             guard hasSQLiteHeader(data) else {
-                return failedRead("ocspcache.sqlite3 is not a SQLite database.")
+                return failRead("ocspcache.sqlite3 is not a SQLite database.")
             }
             ocspData = data
         }
@@ -714,9 +807,9 @@ enum TrustdEngine {
         for suffix in TrustdPaths.sidecarSuffixes {
             let path = TrustdPaths.ocspSidecarPath(suffix)
             guard metas[path] != nil else { continue }
-            let read = readRegularData(path)
+            let read = readRegularData(livePath(path))
             guard let data = read.data else {
-                return failedRead("\(path) read: \(read.error ?? "unknown error")")
+                return failRead("\(path) read: \(read.error ?? "unknown error")")
             }
             ocspSidecars[suffix] = data
         }
@@ -725,6 +818,9 @@ enum TrustdEngine {
                                       ocspSidecars: ocspSidecars,
                                       metas: metas, parentMeta: parentMeta,
                                       privateMeta: privateMeta)
+        if let note = restoreRelocated() {
+            return failedRead("Could not restore relocated OCSP files: \(note).")
+        }
         return (snapshot, nil)
     }
 
@@ -1554,6 +1650,44 @@ enum TrustdEngine {
 
     // MARK: - Rollback helper
 
+    /// Move an existing entry aside into the app container when lstat on its
+    /// protected path is denied, or unlink it directly if rename is not
+    /// available. The caller owns the returned parked path and must remove or
+    /// restore it after the replacement succeeds or fails.
+    static func parkBlockedFile(_ path: String) -> (path: String?, error: String?) {
+        let aside = (NSTemporaryDirectory() as NSString).appendingPathComponent(
+            "vesper-park-\(UUID().uuidString)-\((path as NSString).lastPathComponent)")
+        if rename(path, aside) == 0 {
+            return (aside, nil)
+        }
+        let renameCode = errno
+        if unlink(path) == 0 || errno == ENOENT {
+            return (nil, nil)
+        }
+        let unlinkCode = errno
+        return (nil, "move aside failed: \(String(cString: strerror(renameCode))); unlink failed: \(String(cString: strerror(unlinkCode)))")
+    }
+
+    static func removePathEvenIfStatBlocked(_ path: String) -> String? {
+        var st = stat()
+        if lstat(path, &st) == 0 {
+            return FileTools.removeItem(atPath: path)
+        }
+        let code = errno
+        if code == ENOENT { return nil }
+        // The entry exists but even lstat is denied. Move it out of the
+        // protected directory, then unlink the accessible copy.
+        let parked = parkBlockedFile(path)
+        if let aside = parked.path {
+            if let error = FileTools.removeItem(atPath: aside) {
+                return "remove parked \(path): \(error)"
+            }
+            return nil
+        }
+        if let error = parked.error { return "\(path): \(error)" }
+        return nil
+    }
+
     /// Install a fresh inode instead of overwriting the existing one.
     /// trustd's live valid.sqlite3 carries protected APFS flags (for example
     /// UF_DATAVAULT) that make open(O_WRONLY) fail with EPERM even after the
@@ -1562,13 +1696,31 @@ enum TrustdEngine {
     /// inode flags, matching the reference tombstone workflow.
     static func replaceFile(path: String, data: Data, mode: mode_t) -> String? {
         var st = stat()
+        var parked: String?
         if lstat(path, &st) == 0 {
             if let err = FileTools.removeItem(atPath: path) {
                 return err
             }
+        } else if errno != ENOENT {
+            // lstat is blocked (for example on the protected OCSP inode);
+            // move it aside so a fresh inode can be created at the path.
+            let moved = parkBlockedFile(path)
+            if let error = moved.error { return error }
+            parked = moved.path
         }
-        return FileTools.overwriteInPlace(path: path, data: data,
-                                          createIfMissing: true, mode: mode)
+        if let err = FileTools.overwriteInPlace(path: path, data: data,
+                                                createIfMissing: true, mode: mode) {
+            if let parked {
+                _ = unlink(path)
+                if rename(parked, path) != 0 {
+                    let restoreCode = errno
+                    return "\(err); could not restore original entry: \(String(cString: strerror(restoreCode)))"
+                }
+            }
+            return err
+        }
+        if let parked { _ = FileTools.removeItem(atPath: parked) }
+        return nil
     }
 
     static func restoreSnapshotFiles(_ snapshot: TrustdSnapshot) -> String? {
@@ -1585,7 +1737,8 @@ enum TrustdEngine {
         var errors: [String] = []
         func restoreData(path: String, data: Data, suffix: String) {
             var st = stat()
-            if lstat(path, &st) == 0 {
+            let statRC = lstat(path, &st)
+            if statRC == 0 {
                 // When the original inode still holds exactly the snapshot
                 // bytes (for example clear failed at unlink), leave it in
                 // place: rollback only needs to restore metadata and must not
@@ -1600,15 +1753,17 @@ enum TrustdEngine {
                         errors.append("\(suffix): \(err); replacement failed: \(replaceErr)")
                     }
                 }
-            } else if let err = FileTools.overwriteInPlace(path: path, data: data,
-                                                           createIfMissing: true, mode: 0o644) {
+            } else if errno == ENOENT {
+                if let err = FileTools.overwriteInPlace(path: path, data: data,
+                                                        createIfMissing: true, mode: 0o644) {
+                    errors.append("\(suffix): \(err)")
+                }
+            } else if let err = replaceFile(path: path, data: data, mode: 0o644) {
                 errors.append("\(suffix): \(err)")
             }
         }
         func removeIfPresent(path: String, label: String) {
-            var st = stat()
-            guard lstat(path, &st) == 0 else { return }
-            if let err = FileTools.removeItem(atPath: path) {
+            if let err = removePathEvenIfStatBlocked(path) {
                 errors.append("\(label) remove: \(err)")
             }
         }
@@ -1725,9 +1880,7 @@ enum TrustdEngine {
             } else {
                 for suffix in TrustdPaths.sidecarSuffixes {
                     let path = TrustdPaths.sidecarPath(suffix)
-                    var st = stat()
-                    guard lstat(path, &st) == 0 else { continue }
-                    if let err = FileTools.removeItem(atPath: path) {
+                    if let err = removePathEvenIfStatBlocked(path) {
                         failure = "remove valid \(suffix): \(err)"
                         break
                     }
@@ -1745,9 +1898,7 @@ enum TrustdEngine {
                 if failure == nil {
                     for suffix in TrustdPaths.sidecarSuffixes {
                         let path = TrustdPaths.ocspSidecarPath(suffix)
-                        var st = stat()
-                        guard lstat(path, &st) == 0 else { continue }
-                        if let err = FileTools.removeItem(atPath: path) {
+                        if let err = removePathEvenIfStatBlocked(path) {
                             failure = "remove ocsp \(suffix): \(err)"
                             break
                         }
@@ -1757,11 +1908,8 @@ enum TrustdEngine {
             if failure == nil {
                 // A stale replacement semaphore would make trustd discard the
                 // tombstone and copy the local/network CRLite database back.
-                var rfst = stat()
-                if lstat(TrustdPaths.replaceFlag, &rfst) == 0 {
-                    if let err = FileTools.removeItem(atPath: TrustdPaths.replaceFlag) {
-                        failure = "remove .valid_replace: \(err)"
-                    }
+                if let err = removePathEvenIfStatBlocked(TrustdPaths.replaceFlag) {
+                    failure = "remove .valid_replace: \(err)"
                 }
             }
             var metaWarnings: [String] = []
@@ -1992,18 +2140,14 @@ enum TrustdEngine {
             } else {
                 for suffix in TrustdPaths.sidecarSuffixes {
                     let path = TrustdPaths.sidecarPath(suffix)
-                    var st = stat()
-                    let exists = lstat(path, &st) == 0
                     if let data = sidecars[suffix] {
                         if let err = replaceFile(path: path, data: data, mode: 0o644) {
                             failure = "write valid \(suffix): \(err)"
                             break
                         }
-                    } else if exists {
-                        if let err = FileTools.removeItem(atPath: path) {
-                            failure = "remove valid \(suffix): \(err)"
-                            break
-                        }
+                    } else if let err = removePathEvenIfStatBlocked(path) {
+                        failure = "remove valid \(suffix): \(err)"
+                        break
                     }
                 }
             }
@@ -2025,36 +2169,27 @@ enum TrustdEngine {
                     } else {
                         for suffix in TrustdPaths.sidecarSuffixes {
                             let path = TrustdPaths.ocspSidecarPath(suffix)
-                            var st = stat()
-                            let exists = lstat(path, &st) == 0
                             if let data = ocspSidecars[suffix] {
                                 if let err = replaceFile(path: path, data: data, mode: 0o644) {
                                     failure = "write ocsp \(suffix): \(err)"
                                     break
                                 }
-                            } else if exists {
-                                if let err = FileTools.removeItem(atPath: path) {
-                                    failure = "remove ocsp \(suffix): \(err)"
-                                    break
-                                }
+                            } else if let err = removePathEvenIfStatBlocked(path) {
+                                failure = "remove ocsp \(suffix): \(err)"
+                                break
                             }
                         }
                     }
                 }
             }
             if failure == nil && ocspData == nil && manifest.tracksOCSP {
-                var st = stat()
-                if lstat(TrustdPaths.ocspMain, &st) == 0 {
-                    if let err = FileTools.removeItem(atPath: TrustdPaths.ocspMain) {
-                        failure = "remove live ocspcache.sqlite3: \(err)"
-                    }
+                if let err = removePathEvenIfStatBlocked(TrustdPaths.ocspMain) {
+                    failure = "remove live ocspcache.sqlite3: \(err)"
                 }
                 if failure == nil {
                     for suffix in TrustdPaths.sidecarSuffixes {
                         let path = TrustdPaths.ocspSidecarPath(suffix)
-                        var sst = stat()
-                        guard lstat(path, &sst) == 0 else { continue }
-                        if let err = FileTools.removeItem(atPath: path) {
+                        if let err = removePathEvenIfStatBlocked(path) {
                             failure = "remove live ocsp \(suffix): \(err)"
                             break
                         }

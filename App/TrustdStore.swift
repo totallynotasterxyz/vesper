@@ -89,8 +89,12 @@ enum TrustdEngine {
 
     static func ensureSandboxAccess() -> Bool {
         guard vesper_build_supported() else { return false }
-        if vesper_has_sandbox_access() { return true }
+        // Consume every cached token (including the exact trustd paths) even
+        // if another feature already made mis.db look writable through its
+        // path window; otherwise trustd mutations could run with only the
+        // older token set consumed.
         if vesper_consume_cached_tokens() { return true }
+        if vesper_has_sandbox_access() { return true }
         let rc = vesper_sandbox_escape()
         return rc == 0 || vesper_has_sandbox_access()
     }
@@ -132,7 +136,8 @@ enum TrustdEngine {
         }
     }
 
-    static func regularFileProblem(_ path: String) -> String? {
+    static func regularFileProblem(_ path: String,
+                                   requireCanonicalPath: Bool = true) -> String? {
         let clean = TrustdPaths.canonical(path)
         guard TrustdPaths.isAllowed(clean) else { return "path is not a trustd path" }
         var st = stat()
@@ -140,11 +145,13 @@ enum TrustdEngine {
         guard (st.st_mode & S_IFMT) == S_IFREG else { return "not a regular file" }
         guard st.st_nlink <= 8 else { return "unexpected link count" }
         guard st.st_size > 0, st.st_size <= maxBytes else { return "unexpected size" }
-        guard let resolved = clean.withCString({ realpath($0, nil) }) else {
-            return "cannot resolve path"
+        if requireCanonicalPath {
+            guard let resolved = clean.withCString({ realpath($0, nil) }) else {
+                return "cannot resolve path"
+            }
+            defer { free(resolved) }
+            guard String(cString: resolved) == clean else { return "resolves through a symlink" }
         }
-        defer { free(resolved) }
-        guard String(cString: resolved) == clean else { return "resolves through a symlink" }
         return nil
     }
 
@@ -205,7 +212,7 @@ enum TrustdEngine {
         serialized { statusUnlocked() }
     }
 
-    static func statusUnlocked() -> TrustdStatus {
+    static func statusUnlocked(requireCanonicalPath: Bool = true) -> TrustdStatus {
         var result = TrustdStatus()
         result.checked = true
         result.path = TrustdPaths.main
@@ -221,7 +228,8 @@ enum TrustdEngine {
         result.shmExists = fm.fileExists(atPath: TrustdPaths.sidecarPath("-shm"))
         result.journalExists = fm.fileExists(atPath: TrustdPaths.sidecarPath("-journal"))
 
-        if let problem = regularFileProblem(main) {
+        if let problem = regularFileProblem(main,
+                                            requireCanonicalPath: requireCanonicalPath) {
             result.error = problem
             return result
         }
@@ -732,21 +740,39 @@ enum TrustdEngine {
             var st = stat()
             return lstat(path, &st) == 0
         }
-        let ownNote = FileTools.makeWritable(items: existing, parent: TrustdPaths.directory,
-                                             forceItems: true, forceParent: true)
+        _ = FileTools.makeWritable(items: existing, parent: TrustdPaths.directory,
+                                   forceItems: true, forceParent: true)
         var errors: [String] = []
-        if let err = replaceFile(path: TrustdPaths.main, data: snapshot.mainData,
-                                 mode: 0o644) {
-            errors.append("valid.sqlite3: \(err)")
+        func restoreData(path: String, data: Data, suffix: String) {
+            var st = stat()
+            if lstat(path, &st) == 0 {
+                // When the original inode still holds exactly the snapshot
+                // bytes (for example clear failed at unlink), leave it in
+                // place: rollback only needs to restore metadata and must not
+                // repeat an unlink that the sandbox may still deny.
+                if let current = try? FileTools.readRegularNoFollow(path, maxBytes: maxBytes),
+                   current == data {
+                    return
+                }
+                if let err = FileTools.overwriteInPlace(path: path, data: data,
+                                                        createIfMissing: false, mode: 0o644) {
+                    if let replaceErr = replaceFile(path: path, data: data, mode: 0o644) {
+                        errors.append("\(suffix): \(err); replacement failed: \(replaceErr)")
+                    }
+                }
+            } else if let err = FileTools.overwriteInPlace(path: path, data: data,
+                                                           createIfMissing: true, mode: 0o644) {
+                errors.append("\(suffix): \(err)")
+            }
         }
+        restoreData(path: TrustdPaths.main, data: snapshot.mainData,
+                    suffix: "valid.sqlite3")
         for suffix in TrustdPaths.sidecarSuffixes {
             let path = TrustdPaths.sidecarPath(suffix)
             var st = stat()
             let exists = lstat(path, &st) == 0
             if let data = snapshot.sidecars[suffix] {
-                if let err = replaceFile(path: path, data: data, mode: 0o644) {
-                    errors.append("\(suffix): \(err)")
-                }
+                restoreData(path: path, data: data, suffix: suffix)
             } else if exists {
                 if let err = FileTools.removeItem(atPath: path) {
                     errors.append("\(suffix) remove: \(err)")
@@ -760,9 +786,6 @@ enum TrustdEngine {
         }
         if let err = restoreParentMeta(snapshot.parentMeta) {
             errors.append(err)
-        }
-        if let ownNote, !ownNote.isEmpty {
-            errors.append("ownership: \(ownNote)")
         }
         return errors.isEmpty ? nil : errors.joined(separator: "; ")
     }
@@ -788,6 +811,16 @@ enum TrustdEngine {
                 let metaNote = restoreMetaOnly(snapshot)
                 var message = "Could not create a verified trustd backup (\(backupResult.error ?? "unknown error")); no live database was changed."
                 if let metaNote { message += " Metadata restore warning: \(metaNote)." }
+                return (false, message)
+            }
+            let window = vesper_trustd_window_enter()
+            defer { vesper_trustd_window_leave() }
+            if window < 0 {
+                try? FileManager.default.removeItem(at: backupDir)
+                let detail = vesper_trustd_window_error()
+                let message = detail.isEmpty
+                    ? "Could not open the trustd path window; nothing was changed."
+                    : "Could not open the trustd path window (\(detail)); nothing was changed."
                 return (false, message)
             }
             let existing = TrustdPaths.allPaths.filter { path in
@@ -828,7 +861,7 @@ enum TrustdEngine {
                 if let parentError = restoreParentMeta(snapshot.parentMeta) {
                     metaWarnings.append(parentError)
                 }
-                let check = statusUnlocked()
+                let check = statusUnlocked(requireCanonicalPath: false)
                 if !check.accessible || check.error != nil || !check.sanitized {
                     failure = "verification failed (\(check.error ?? "rows \(check.rowCount), mode \(check.modeText)"))"
                 }
@@ -845,6 +878,9 @@ enum TrustdEngine {
                     message += " Original files were restored."
                 }
                 if let ownNote, !ownNote.isEmpty { message += " [ownership: \(ownNote)]" }
+                if failure.contains("not permitted") {
+                    message += " [sandbox: \(vesper_sandbox_probe_summary())]"
+                }
                 return (false, message)
             }
             var message = "Cleared trustd valid.sqlite3 (zero rows, mobile-owned 0444 tombstone, sidecars removed). Backup: Documents/ModBackups/Trustd/\(backup.name)."
@@ -943,6 +979,16 @@ enum TrustdEngine {
                 let metaNote = restoreMetaOnly(current)
                 var message = "Could not create a safety backup (\(safety.error ?? "unknown error")); restore cancelled."
                 if let metaNote { message += " Metadata restore warning: \(metaNote)." }
+                return (false, message)
+            }
+            let window = vesper_trustd_window_enter()
+            defer { vesper_trustd_window_leave() }
+            if window < 0 {
+                try? fm.removeItem(at: safetyDir)
+                let detail = vesper_trustd_window_error()
+                let message = detail.isEmpty
+                    ? "Could not open the trustd path window; nothing was changed."
+                    : "Could not open the trustd path window (\(detail)); nothing was changed."
                 return (false, message)
             }
             let existing = TrustdPaths.allPaths.filter { path in

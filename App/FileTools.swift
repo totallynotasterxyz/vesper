@@ -392,7 +392,13 @@ enum FileOwnership {
     private static let lock = NSRecursiveLock()
     private static var refused: [String: String] = [:]
 
-    private static let userImmutableFlags: UInt32 = 0x00000002 | 0x00000004
+    // UF_IMMUTABLE, UF_APPEND, UF_DATAVAULT, SF_IMMUTABLE, SF_APPEND,
+    // SF_RESTRICTED, SF_NOUNLINK. System flags may still refuse to clear
+    // without root privileges; leaving them in the rejection note is better
+    // than silently retrying an operation the kernel will always deny.
+    private static let blockingFlags: UInt32 =
+        0x00000002 | 0x00000004 | 0x00000040 | 0x00000080 | 0x00020000 |
+        0x00040000 | 0x00080000 | 0x00100000
 
     private static func normalized(_ raw: String) -> String {
         var path = raw
@@ -481,8 +487,16 @@ enum FileOwnership {
         guard path.hasPrefix("/private/var/"), path != "/" else { return false }
         if path.contains("/../") || path.hasSuffix("/..") { return false }
         guard underOwnershipRoot(path) else { return false }
-        guard let resolved = resolvedPath(path), underOwnershipRoot(resolved) else {
-            return false
+        guard let resolved = resolvedPath(path) else { return false }
+        if !underOwnershipRoot(resolved) {
+            // While the trustd path window redirects /private/var/protected,
+            // realpath() mirrors trustd paths under the stand-in directory.
+            let trustdRoot = "/private/var/protected/trustd"
+            let isTrustd = path == trustdRoot || path.hasPrefix(trustdRoot + "/")
+            guard isTrustd, vesper_trustd_window_active() else { return false }
+            let suffix = String(path.dropFirst(trustdRoot.count))
+            let mirrors = ["/private/var/mobile/trustd", "/private/var/tmp/trustd"]
+            guard mirrors.contains(where: { resolved == $0 + suffix }) else { return false }
         }
         let home = NSHomeDirectory()
         if path == home || path.hasPrefix(home + "/") { return false }
@@ -515,7 +529,7 @@ enum FileOwnership {
         guard fstat(fd, &st) == 0, st.st_uid == getuid(),
               !isSymlink(st.st_mode) else { return nil }
         var failure: String?
-        let clear = st.st_flags & userImmutableFlags
+        let clear = st.st_flags & blockingFlags
         if clear != 0 {
             if fchflags(fd, st.st_flags & ~clear) != 0 && errno != ENOTSUP {
                 let code = errno
@@ -551,7 +565,7 @@ enum FileOwnership {
         }
         guard var st = stillSameInode() else { return "path changed during permission repair" }
         var failure: String?
-        let clear = st.st_flags & userImmutableFlags
+        let clear = st.st_flags & blockingFlags
         if clear != 0 {
             if lchflags(path, st.st_flags & ~clear) != 0 && errno != ENOTSUP {
                 failure = "could not clear flags on \(path): \(String(cString: strerror(errno)))"
@@ -593,7 +607,7 @@ enum FileOwnership {
                         // candidate.
                         needs = errno == EACCES
                     }
-                    if (st.st_flags & userImmutableFlags) != 0 { needs = true }
+                    if (st.st_flags & blockingFlags) != 0 { needs = true }
                     if needs { candidates.insert(dir) }
                 }
             }
@@ -682,7 +696,7 @@ enum FileOwnership {
                 if faccessat(AT_FDCWD, path, W_OK, AT_EACCESS) != 0 && errno == EACCES {
                     candidates.insert(path)
                 }
-                if (st.st_flags & userImmutableFlags) != 0 { candidates.insert(path) }
+                if (st.st_flags & blockingFlags) != 0 { candidates.insert(path) }
             }
             addAncestors(of: path, to: &candidates)
         }
@@ -696,7 +710,7 @@ enum FileOwnership {
                     if faccessat(AT_FDCWD, path, W_OK | X_OK, AT_EACCESS) != 0 && errno == EACCES {
                         candidates.insert(path)
                     }
-                    if (st.st_flags & userImmutableFlags) != 0 { candidates.insert(path) }
+                    if (st.st_flags & blockingFlags) != 0 { candidates.insert(path) }
                 }
                 addAncestors(of: path, to: &candidates)
             }

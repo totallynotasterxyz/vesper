@@ -36,6 +36,7 @@ static const double kRetryCooldownSeconds = 45;
 
 static NSString *gLastStatus;
 static NSString *gOwnershipError;
+static NSString *gFlagsError;
 static void (^gLogHandler)(NSString *line);
 
 // Terminus keeps one kernel context per process; sandbox bring-up and
@@ -50,6 +51,12 @@ static NSLock *VSKernelLock(void) {
 static void VSSetOwnershipError(NSString *text) {
     @synchronized ([NSFileManager class]) {
         gOwnershipError = [text copy];
+    }
+}
+
+static void VSSetFlagsError(NSString *text) {
+    @synchronized ([NSFileManager class]) {
+        gFlagsError = [text copy];
     }
 }
 
@@ -2200,4 +2207,191 @@ void vesper_reset_attempts(void) {
     VSRecordStatus(@"Attempt counters reset");
     [VSKernelLock() unlock];
     [windowLock unlock];
+}
+
+
+// MARK: - APFS BSD flags (protected/data-vault inodes)
+
+NSString *vesper_flags_error(void) {
+    @synchronized ([NSFileManager class]) {
+        return [gFlagsError copy] ?: @"";
+    }
+}
+
+// Arm the same restart guard as ownership changes, then run one kernel R/W
+// mutation block. Returns YES only when the block succeeded, wrote its
+// journal entry (if any paths were touched), and disarmed the guard.
+static BOOL VSRunFlagChange(NSString *journalSuffix,
+                            NSArray<NSString *> *pathsToJournal,
+                            NSString *journalDescription,
+                            BOOL (^body)(void)) {
+    NSRecursiveLock *windowLock = VSWindowOperationLock();
+    [windowLock lock];
+    [VSKernelLock() lock];
+    BOOL result = NO;
+    @autoreleasepool {
+        NSURL *markerURL = VSStateURL(@".terminus_own_attempt");
+        NSString *bootTag = VSBootTag();
+        NSString *saved = [[NSString stringWithContentsOfURL:markerURL
+            encoding:NSUTF8StringEncoding error:nil]
+            stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (saved.length && ![saved isEqualToString:bootTag]) {
+            NSString *message =
+                @"APFS flag changes are paused: the device restarted during "
+                @"an APFS inode change. Tap Reset attempts (or delete "
+                @"Documents/.terminus_own_attempt) to enable them again.";
+            VSSetFlagsError(message);
+            VSNote(message);
+            [VSKernelLock() unlock];
+            [windowLock unlock];
+            return NO;
+        }
+        krw_log_block_t logger = ^(NSString *line) { VSNote(line); };
+        BOOL kernelWasReady = krw_is_ready();
+        int status = kernelWasReady ? KRWStatusOK : krw_init(logger);
+        if (!kernelWasReady && status == KRWStatusSlideStaged) {
+            status = krw_init(logger);
+        }
+        BOOL initializedKernel = !kernelWasReady && status == KRWStatusOK;
+        if (status != KRWStatusOK) {
+            NSString *message = [NSString stringWithFormat:
+                @"krw_init failed (%d) for APFS flags: %@", status,
+                krw_last_error() ?: @"unknown error"];
+            VSSetFlagsError(message);
+            VSNote(message);
+            [VSKernelLock() unlock];
+            [windowLock unlock];
+            return NO;
+        }
+        NSData *markerData = [bootTag dataUsingEncoding:NSUTF8StringEncoding];
+        BOOL marked = markerData != nil &&
+            VSWriteStateFileDurable(@".terminus_own_attempt", markerData);
+        if (!marked) {
+            NSString *message =
+                @"Could not arm the APFS restart guard; no flags were changed.";
+            VSSetFlagsError(message);
+            VSNote(message);
+            BOOL windowActive = gWindowOpenNow || gTrustdWindowOpenNow;
+            if (initializedKernel && windowActive) gWindowKernelHeld = YES;
+            if (initializedKernel && !windowActive) {
+                int closed = krw_deinit();
+                VSNote([NSString stringWithFormat:@"krw_deinit=%d", closed]);
+            }
+            [VSKernelLock() unlock];
+            [windowLock unlock];
+            return NO;
+        }
+        BOOL ok = body();
+        BOOL windowActive = gWindowOpenNow || gTrustdWindowOpenNow;
+        if (initializedKernel && windowActive) gWindowKernelHeld = YES;
+        if (initializedKernel && !windowActive) {
+            int closed = krw_deinit();
+            VSNote([NSString stringWithFormat:
+                @"flags: %@ %@, krw_deinit=%d", journalDescription,
+                ok ? @"ok" : @"FAILED", closed]);
+        } else {
+            VSNote([NSString stringWithFormat:
+                @"flags: %@ %@, keeping %@kernel session active",
+                journalDescription, ok ? @"ok" : @"FAILED",
+                windowActive ? @"window " : @"existing "]);
+        }
+        BOOL journalOK = YES;
+        if (pathsToJournal.count) {
+            NSURL *journalURL = VSStateURL(@"terminus_owned.txt");
+            NSMutableString *journal = [([NSString
+                stringWithContentsOfURL:journalURL
+                encoding:NSUTF8StringEncoding error:nil] ?: @"")
+                mutableCopy];
+            for (NSString *path in pathsToJournal) {
+                [journal appendFormat:@"%@ %@ %@\n", NSDate.date, path,
+                    journalSuffix ?: @"flags"];
+            }
+            NSString *expected = [journal copy];
+            NSData *journalData = [expected dataUsingEncoding:NSUTF8StringEncoding];
+            journalOK = journalData != nil &&
+                VSWriteStateFileDurable(@"terminus_owned.txt", journalData);
+            if (journalOK) {
+                NSString *readBack = [NSString
+                    stringWithContentsOfURL:journalURL
+                    encoding:NSUTF8StringEncoding error:nil];
+                journalOK = [readBack isEqualToString:expected];
+            }
+            if (!journalOK) {
+                NSString *journalMessage = [NSString stringWithFormat:
+                    @"Could not write the ownership journal (terminus_owned.txt); "
+                    @"the restart guard stays armed. Touched paths: %@",
+                    [pathsToJournal componentsJoinedByString:@", "]];
+                VSSetFlagsError(journalMessage);
+                VSNote(journalMessage);
+                ok = NO;
+            }
+        }
+        if (journalOK) {
+            [NSFileManager.defaultManager removeItemAtURL:markerURL error:nil];
+            result = ok;
+        } else {
+            result = NO;
+        }
+    }
+    [VSKernelLock() unlock];
+    [windowLock unlock];
+    return result;
+}
+
+NSDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *
+vesper_clear_apfs_blocking_flags(NSArray<NSString *> *paths) {
+    if (![paths isKindOfClass:NSArray.class] || !paths.count) return @{};
+    if (!vesper_build_supported()) {
+        NSString *message =
+            @"APFS flag changes require a supported arm64e iOS 27.0–27.2.1 release build.";
+        VSSetFlagsError(message);
+        VSNote(message);
+        return nil;
+    }
+    __block NSString *failure = nil;
+    __block NSDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *details = nil;
+    BOOL ok = VSRunFlagChange(@"flags-cleared", paths,
+        @"blocking flag clear", ^BOOL(void) {
+            details = krw_apfs_clear_blocking_flags(paths, ^(NSString *line) {
+                VSNote(line);
+            }, &failure);
+            return details != nil;
+        });
+    if (ok) {
+        VSSetFlagsError(nil);
+        return details;
+    }
+    if (!vesper_flags_error().length) {
+        VSSetFlagsError(failure.length ? failure : @"APFS flag clear failed");
+    }
+    return nil;
+}
+
+BOOL vesper_set_apfs_flags(NSString *path, uint32_t flags) {
+    if (![path isKindOfClass:NSString.class] || !path.length) return NO;
+    if (!vesper_build_supported()) {
+        VSSetFlagsError(
+            @"APFS flag changes require a supported arm64e iOS 27.0–27.2.1 release build.");
+        return NO;
+    }
+    __block NSString *failure = nil;
+    BOOL ok = VSRunFlagChange(
+        [NSString stringWithFormat:@"flags=0x%x", flags],
+        @[path],
+        [NSString stringWithFormat:@"set %@ flags=0x%x", path, flags],
+        ^BOOL(void) {
+            BOOL changed = krw_apfs_set_flags(path, flags, ^(NSString *line) {
+                VSNote(line);
+            }, &failure);
+            return changed;
+        });
+    if (ok) {
+        VSSetFlagsError(nil);
+        return YES;
+    }
+    if (!vesper_flags_error().length) {
+        VSSetFlagsError(failure.length ? failure : @"APFS flag change failed");
+    }
+    return NO;
 }

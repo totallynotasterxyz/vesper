@@ -520,14 +520,23 @@ static const uint64_t kFileprocGlobOffset = 0x10;  // fp_glob
 static const uint64_t kFileglobDataOffset = 0x38;  // fg_data (vnode)
 static const uint64_t kVnodeDataOffset = 0xe0;     // v_data (apfs fsnode)
 static const uint64_t kFsnodeInoOffset = 0x08;
+static const uint64_t kFsnodeFlagsOffset = 0x70;   // bsd_flags (u32) + gen_flags
 static const uint64_t kFsnodeOwnerOffset = 0x80;   // uid, gid, mode16
 
 // Name cache (for items that cannot be opened): the parent's vnode lists its
 // cached children; each entry points at the child's vnode.
 static const uint64_t kVnodeChildrenOffset = 0x30;     // v_ncchildren.tqh_first
+static const uint64_t kVnodeNameOffset = 0xb8;         // v_name (swapped by path window)
 static const uint64_t kNamecacheNextOffset = 0x10;     // nc_child.tqe_next
 static const uint64_t kNamecacheVnodeOffset = 0x50;    // nc_vp
+static const uint64_t kNamecacheNameOffset = 0x60;     // nc_name (never swapped)
 static const unsigned kMaximumChildren = 512;
+
+// UF_IMMUTABLE | UF_APPEND | UF_TRACKED | UF_DATAVAULT | SF_IMMUTABLE |
+// SF_APPEND | SF_RESTRICTED | SF_NOUNLINK. Matches FileOwnership in FileTools.
+static const uint32_t kBlockingFsFlags =
+    0x00000002u | 0x00000004u | 0x00000040u | 0x00000080u |
+    0x00020000u | 0x00040000u | 0x00080000u | 0x00100000u;
 
 // vnode behind one of this process's descriptors.
 static BOOL VnodeForDescriptor(SandboxWalk *walk, uint64_t proc, int fd,
@@ -573,6 +582,524 @@ static BOOL ChildFsnode(SandboxWalk *walk, uint64_t parent, uint64_t inode,
                          "nc_child")) return NO;
     }
     return NO;
+}
+
+
+// Tolerant kernel read used while walking namecache entries: a stale or
+// empty entry must not poison the batch with a permanent failure.
+static BOOL Peek(SandboxWalk *walk, uint64_t address, void *out, size_t size) {
+    if (!IsKernelPointer(address)) return NO;
+    ++walk->reads;
+    return krw_kreadbuf(address, out, size) == KRWStatusOK;
+}
+
+static BOOL CStringEquals(SandboxWalk *walk, uint64_t rawPointer,
+                         const char *name, size_t length) {
+    if (!name || length == 0 || length >= 255) return NO;
+    uint64_t clean = Strip(rawPointer);
+    if (!IsKernelPointer(clean)) return NO;
+    char text[256] = {0};
+    if (!Peek(walk, clean, text, length + 1)) return NO;
+    return memcmp(text, name, length) == 0 && text[length] == '\0';
+}
+
+static BOOL ChildVnodeByName(SandboxWalk *walk, uint64_t parent,
+                             const char *name, size_t length,
+                             uint64_t *vnodeOut) {
+    uint64_t entry = 0;
+    if (!ReadPointer(walk, parent + kVnodeChildrenOffset, &entry,
+                     "v_ncchildren")) return NO;
+    for (unsigned i = 0; entry && i < kMaximumChildren; ++i) {
+        uint64_t vnode = 0, next = 0, cacheName = 0, vnodeName = 0;
+        if (Peek(walk, entry + kNamecacheNameOffset, &cacheName,
+                 sizeof cacheName) &&
+            CStringEquals(walk, cacheName, name, length) &&
+            Peek(walk, entry + kNamecacheVnodeOffset, &vnode, sizeof vnode)) {
+            vnode = Strip(vnode);
+            if (IsKernelPointer(vnode)) {
+                *vnodeOut = vnode;
+                return YES;
+            }
+        }
+        // Fallback for a vnode that is reachable but whose namecache entry
+        // has no segment name (for example a manually populated cache).
+        if (Peek(walk, entry + kNamecacheVnodeOffset, &vnode, sizeof vnode)) {
+            vnode = Strip(vnode);
+            if (IsKernelPointer(vnode) &&
+                Peek(walk, vnode + kVnodeNameOffset, &vnodeName,
+                     sizeof vnodeName) &&
+                CStringEquals(walk, vnodeName, name, length)) {
+                *vnodeOut = vnode;
+                return YES;
+            }
+        }
+        if (!Peek(walk, entry + kNamecacheNextOffset, &next, sizeof next)) {
+            break;
+        }
+        next = Strip(next);
+        if (!next || next == entry) break;
+        entry = next;
+    }
+    return NO;
+}
+
+typedef struct {
+    uint64_t ino;
+    uint32_t uid;
+    uint32_t gid;
+    uint16_t mode;
+    uint32_t flags;
+} FsnodeSummary;
+
+static BOOL ReadFsnodeSummary(SandboxWalk *walk, uint64_t fsnode,
+                              FsnodeSummary *summary) {
+    uint64_t head[2] = {0, 0};
+    uint64_t owner[2] = {0, 0};
+    uint32_t flags = 0;
+    if (!Read(walk, fsnode, head, sizeof head, "fsnode head") ||
+        !Read(walk, fsnode + kFsnodeOwnerOffset, owner, sizeof owner,
+              "fsnode owner") ||
+        !Read(walk, fsnode + kFsnodeFlagsOffset, &flags, sizeof flags,
+              "fsnode flags")) return NO;
+    summary->ino = head[kFsnodeInoOffset / 8];
+    summary->uid = (uint32_t)owner[0];
+    summary->gid = (uint32_t)(owner[0] >> 32);
+    summary->mode = (uint16_t)owner[1];
+    summary->flags = flags;
+    return YES;
+}
+
+// Opening "/" and walking the cached children by name reaches an inode even
+// when lstat/open on it is refused by a data-vault/restricted flag. A null
+// `expected` skips the stat comparison; the final mode must still be a file
+// or directory and the inode number must be nonzero.
+static BOOL FsnodeFromRootWalk(SandboxWalk *walk, uint64_t proc,
+                               NSString *path, const struct stat *expected,
+                               uint64_t *fsnodeOut, int *pinOut) {
+    *pinOut = -1;
+    int rootFD = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (rootFD < 0) {
+        Log(walk, @"flags: open / failed (errno %d)", errno);
+        return NO;
+    }
+    uint64_t vnode = 0;
+    if (!VnodeForDescriptor(walk, proc, rootFD, &vnode)) {
+        close(rootFD);
+        return NO;
+    }
+    for (NSString *component in [path componentsSeparatedByString:@"/"]) {
+        if (!component.length) continue;
+        const char *name = component.fileSystemRepresentation;
+        uint64_t child = 0;
+        if (!ChildVnodeByName(walk, vnode, name, strlen(name), &child)) {
+            Log(walk, @"flags: %@ is not in the name cache under %@",
+                component, path);
+            close(rootFD);
+            return NO;
+        }
+        vnode = child;
+    }
+    uint64_t fsnode = 0;
+    if (!ReadPointer(walk, vnode + kVnodeDataOffset, &fsnode, "v_data")) {
+        close(rootFD);
+        return NO;
+    }
+    FsnodeSummary summary = {0};
+    if (!ReadFsnodeSummary(walk, fsnode, &summary)) {
+        close(rootFD);
+        return NO;
+    }
+    const mode_t type = summary.mode & S_IFMT;
+    if (!summary.ino || (type != S_IFREG && type != S_IFDIR)) {
+        Log(walk, @"flags: %@ fsnode summary invalid (ino %llu mode %o)",
+            path, summary.ino, summary.mode);
+        close(rootFD);
+        return NO;
+    }
+    if (expected &&
+        (summary.ino != (uint64_t)expected->st_ino ||
+         summary.uid != (uint32_t)expected->st_uid ||
+         summary.gid != (uint32_t)expected->st_gid ||
+         summary.mode != (uint16_t)expected->st_mode ||
+         summary.flags != (uint32_t)expected->st_flags)) {
+        Fail(walk, @"flags: fsnode layout mismatch for %@ (kernel ino %llu "
+             @"uid %u gid %u mode %o flags 0x%x, stat ino %llu uid %u gid %u "
+             @"mode %o flags 0x%x)", path, summary.ino, summary.uid,
+             summary.gid, summary.mode, summary.flags,
+             (uint64_t)expected->st_ino, expected->st_uid, expected->st_gid,
+             (uint16_t)expected->st_mode, (uint32_t)expected->st_flags);
+        close(rootFD);
+        return NO;
+    }
+    *fsnodeOut = fsnode;
+    *pinOut = rootFD;
+    return YES;
+}
+
+// Open the direct parent directory and follow its cached child vnode. This
+// is the cheap and reliable route for a blocked leaf (trustd/private is
+// traversable while private/ocspcache.sqlite3 itself refuses lstat).
+static BOOL FsnodeFromParentWalk(SandboxWalk *walk, uint64_t proc,
+                                 NSString *path, const struct stat *expected,
+                                 uint64_t *fsnodeOut, int *pinOut) {
+    *pinOut = -1;
+    NSString *parent = path.stringByDeletingLastPathComponent;
+    NSString *leaf = path.lastPathComponent;
+    if (!parent.length || !leaf.length) return NO;
+    int parentFD = open(parent.fileSystemRepresentation,
+                        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (parentFD < 0) {
+        Log(walk, @"flags: open %@ failed (errno %d)", parent, errno);
+        return NO;
+    }
+    uint64_t parentVnode = 0, vnode = 0, fsnode = 0;
+    if (!VnodeForDescriptor(walk, proc, parentFD, &parentVnode)) {
+        close(parentFD);
+        return NO;
+    }
+    const char *name = leaf.fileSystemRepresentation;
+    if (!ChildVnodeByName(walk, parentVnode, name, strlen(name), &vnode)) {
+        Log(walk, @"flags: %@ is not in the name cache of %@", leaf, parent);
+        close(parentFD);
+        return NO;
+    }
+    FsnodeSummary summary = {0};
+    if (!ReadPointer(walk, vnode + kVnodeDataOffset, &fsnode, "v_data") ||
+        !ReadFsnodeSummary(walk, fsnode, &summary)) {
+        close(parentFD);
+        return NO;
+    }
+    const mode_t type = summary.mode & S_IFMT;
+    if (!summary.ino || (type != S_IFREG && type != S_IFDIR)) {
+        Log(walk, @"flags: %@ fsnode summary invalid (ino %llu mode %o)",
+            path, summary.ino, summary.mode);
+        close(parentFD);
+        return NO;
+    }
+    if (expected &&
+        (summary.ino != (uint64_t)expected->st_ino ||
+         summary.uid != (uint32_t)expected->st_uid ||
+         summary.gid != (uint32_t)expected->st_gid ||
+         summary.mode != (uint16_t)expected->st_mode ||
+         summary.flags != (uint32_t)expected->st_flags)) {
+        Fail(walk, @"flags: fsnode layout mismatch for %@ (kernel ino %llu "
+             @"uid %u gid %u mode %o flags 0x%x, stat ino %llu uid %u gid %u "
+             @"mode %o flags 0x%x)", path, summary.ino, summary.uid,
+             summary.gid, summary.mode, summary.flags,
+             (uint64_t)expected->st_ino, expected->st_uid, expected->st_gid,
+             (uint16_t)expected->st_mode, (uint32_t)expected->st_flags);
+        close(parentFD);
+        return NO;
+    }
+    *fsnodeOut = fsnode;
+    *pinOut = parentFD;
+    return YES;
+}
+
+// Try the descriptor route first (verified against lstat), then the direct
+// parent directory's name cache, then the cached root walk for inodes whose
+// own lookup/stat is refused.
+static BOOL FsnodeForPath(SandboxWalk *walk, uint64_t proc, NSString *path,
+                          const struct stat *st, uint64_t *fsnodeOut,
+                          int *pinOut) {
+    *pinOut = -1;
+    if (st) {
+        int fd = open(path.fileSystemRepresentation,
+                      O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd >= 0) {
+            struct stat opened;
+            uint64_t vnode = 0, fsnode = 0;
+            FsnodeSummary summary = {0};
+            if (fstat(fd, &opened) == 0 &&
+                opened.st_ino == st->st_ino &&
+                opened.st_dev == st->st_dev &&
+                VnodeForDescriptor(walk, proc, fd, &vnode) &&
+                ReadPointer(walk, vnode + kVnodeDataOffset, &fsnode,
+                            "v_data") &&
+                ReadFsnodeSummary(walk, fsnode, &summary) &&
+                summary.ino == (uint64_t)st->st_ino &&
+                summary.uid == (uint32_t)st->st_uid &&
+                summary.gid == (uint32_t)st->st_gid &&
+                summary.mode == (uint16_t)st->st_mode &&
+                summary.flags == (uint32_t)st->st_flags) {
+                *fsnodeOut = fsnode;
+                *pinOut = fd;
+                return YES;
+            }
+            close(fd);
+        }
+        // The descriptor route failed (for example mode 0600 of another
+        // user); the lstat above just populated the name cache.
+    }
+    if (walk->failure) return NO;
+    if (FsnodeFromParentWalk(walk, proc, path, st, fsnodeOut, pinOut)) {
+        return YES;
+    }
+    if (walk->failure) return NO;
+    return FsnodeFromRootWalk(walk, proc, path, st, fsnodeOut, pinOut);
+}
+
+// Confirm the fsnode fields used below against a path that lstat can read.
+// This catches any future APFS layout shift before a protected inode is
+// modified.
+static BOOL ValidateFsnodeLayout(SandboxWalk *walk, uint64_t proc) {
+    struct stat st;
+    if (lstat("/", &st) != 0) {
+        return Fail(walk, @"flags: lstat / failed (errno %d)", errno);
+    }
+    int fd = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return Fail(walk, @"flags: open / failed (errno %d)", errno);
+    uint64_t vnode = 0, fsnode = 0;
+    FsnodeSummary summary = {0};
+    BOOL ok = VnodeForDescriptor(walk, proc, fd, &vnode) &&
+        ReadPointer(walk, vnode + kVnodeDataOffset, &fsnode, "v_data") &&
+        ReadFsnodeSummary(walk, fsnode, &summary);
+    close(fd);
+    if (!ok) return NO;
+    if (summary.ino != (uint64_t)st.st_ino ||
+        summary.uid != (uint32_t)st.st_uid ||
+        summary.gid != (uint32_t)st.st_gid ||
+        summary.mode != (uint16_t)st.st_mode ||
+        summary.flags != (uint32_t)st.st_flags) {
+        return Fail(walk, @"flags: root fsnode layout mismatch (kernel ino "
+                    @"%llu uid %u gid %u mode %o flags 0x%x, stat ino %llu "
+                    @"uid %u gid %u mode %o flags 0x%x)",
+                    summary.ino, summary.uid, summary.gid, summary.mode,
+                    summary.flags, (uint64_t)st.st_ino, st.st_uid, st.st_gid,
+                    (uint16_t)st.st_mode, (uint32_t)st.st_flags);
+    }
+    return YES;
+}
+
+static BOOL StartFlagSession(SandboxWalk *walk, uint64_t *procOut,
+                             BOOL *openedBulkOut) {
+    KRWProcessLayout layout = {0};
+    KRWInfo info = krw_info();
+    *openedBulkOut = NO;
+    if (!krw_is_ready() || !krw_process_layout(&layout)) {
+        return Fail(walk, @"kernel read/write or the process layout is unavailable");
+    }
+    *openedBulkOut = info.bulkReadWindowSize != 0 &&
+        krw_kread_bulk_session_begin() == KRWStatusOK;
+    if (!FindSelfProc(walk, &layout, info.kernelSlide, procOut)) return NO;
+    return ValidateFsnodeLayout(walk, *procOut);
+}
+
+NSDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *
+krw_apfs_clear_blocking_flags(NSArray<NSString *> *paths,
+                              krw_log_block_t logger,
+                              NSString **failure) {
+    SandboxWalk state = {.logger = logger};
+    SandboxWalk *walk = &state;
+    NSMutableDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *details =
+        [NSMutableDictionary dictionary];
+    NSMutableArray<NSDictionary *> *changed = [NSMutableArray array];
+    const uint64_t start = mach_absolute_time();
+    uint64_t proc = 0;
+    BOOL openedSession = NO;
+    if (StartFlagSession(walk, &proc, &openedSession)) {
+        for (NSString *path in paths) {
+            if (walk->failure) break;
+            if (![path isKindOfClass:NSString.class] || !path.length) continue;
+            const char *fsPath = path.fileSystemRepresentation;
+            struct stat st;
+            errno = 0;
+            int statRC = lstat(fsPath, &st);
+            int statErrno = errno;
+            if (statRC == 0) {
+                if ((st.st_flags & kBlockingFsFlags) == 0) continue;
+            } else if (statErrno == ENOENT) {
+                continue;
+            } else if (statErrno != EPERM && statErrno != EACCES) {
+                Log(walk, @"flags: skip %@ (lstat errno %d)", path, statErrno);
+                continue;
+            }
+            uint64_t fsnode = 0;
+            int pin = -1;
+            if (!FsnodeForPath(walk, proc, path, statRC == 0 ? &st : NULL,
+                               &fsnode, &pin)) {
+                if (!walk->failure) {
+                    Fail(walk, @"flags: no verified fsnode for %@ (lstat %d)",
+                         path, statRC == 0 ? 0 : statErrno);
+                }
+                if (pin >= 0) close(pin);
+                break;
+            }
+            uint64_t flagWord = 0;
+            FsnodeSummary summary = {0};
+            if (!Read(walk, fsnode + kFsnodeFlagsOffset, &flagWord,
+                      sizeof flagWord, "fsnode flags") ||
+                !ReadFsnodeSummary(walk, fsnode, &summary)) {
+                close(pin);
+                break;
+            }
+            const uint32_t oldFlags = (uint32_t)flagWord;
+            if (statRC == 0) {
+                // FsnodeForPath already verified these against lstat; keep
+                // the explicit check for clarity.
+                if (summary.ino != (uint64_t)st.st_ino ||
+                    summary.uid != (uint32_t)st.st_uid ||
+                    summary.gid != (uint32_t)st.st_gid ||
+                    summary.mode != (uint16_t)st.st_mode ||
+                    oldFlags != (uint32_t)st.st_flags) {
+                    Fail(walk, @"flags: fsnode changed for %@", path);
+                    close(pin);
+                    break;
+                }
+            } else if (oldFlags == 0) {
+                // No data-vault/restricted flag is set, so the EPERM did not
+                // come from this layout. Refuse to write blindly.
+                Fail(walk, @"flags: %@ lstat %d but fsnode flags are 0; "
+                     @"protected denial is not a file flag", path, statErrno);
+                close(pin);
+                break;
+            }
+            if ((oldFlags & kBlockingFsFlags) == 0) {
+                close(pin);
+                if (statRC != 0) {
+                    Fail(walk, @"flags: %@ lstat %d and fsnode flags 0x%x "
+                         @"have no blocking bit", path, statErrno, oldFlags);
+                    break;
+                }
+                continue;
+            }
+            const uint32_t newFlags = oldFlags & ~kBlockingFsFlags;
+            const uint64_t oldWord = flagWord;
+            const uint64_t newWord =
+                (flagWord & 0xffffffff00000000ULL) | (uint64_t)newFlags;
+            int writeStatus = krw_kwritebuf(fsnode + kFsnodeFlagsOffset,
+                                            &newWord, sizeof newWord);
+            uint64_t checkWord = 0;
+            BOOL readBack = writeStatus == KRWStatusOK &&
+                Peek(walk, fsnode + kFsnodeFlagsOffset, &checkWord,
+                     sizeof checkWord) &&
+                checkWord == newWord;
+            if (!readBack) {
+                Fail(walk, @"flags: write failed for %@: status %d flags "
+                     @"0x%x", path, writeStatus, oldFlags);
+                close(pin);
+                break;
+            }
+            struct stat after;
+            errno = 0;
+            if (lstat(fsPath, &after) != 0) {
+                const int afterErrno = errno;
+                krw_kwritebuf(fsnode + kFsnodeFlagsOffset, &oldWord,
+                              sizeof oldWord);
+                Fail(walk, @"flags: %@ flags 0x%x -> 0x%x but lstat still "
+                     @"errno %d", path, oldFlags, newFlags, afterErrno);
+                close(pin);
+                break;
+            }
+            if ((after.st_flags & kBlockingFsFlags) != 0 ||
+                after.st_flags != newFlags) {
+                Fail(walk, @"flags: %@ flags readback stat 0x%x expected "
+                     @"0x%x", path, (uint32_t)after.st_flags, newFlags);
+                krw_kwritebuf(fsnode + kFsnodeFlagsOffset, &oldWord,
+                              sizeof oldWord);
+                close(pin);
+                break;
+            }
+            details[path] = @{
+                @"uid": @(summary.uid), @"gid": @(summary.gid),
+                @"mode": @(summary.mode), @"flags": @(oldFlags),
+                @"ino": @(summary.ino)
+            };
+            [changed addObject:@{@"path": path, @"fsnode": @(fsnode),
+                                 @"oldWord": @(oldWord), @"pin": @(pin)}];
+            Log(walk, @"flags: %@ uid %u:%u mode 0%o flags 0x%x -> 0x%x "
+                @"(lstat accessible)", path, summary.uid, summary.gid,
+                summary.mode, oldFlags, newFlags);
+        }
+    }
+    if (walk->failure && changed.count) {
+        // Roll back earlier flag clears so a failed batch leaves no partial
+        // state behind.
+        for (NSDictionary *item in [changed reverseObjectEnumerator]) {
+            uint64_t fsnode = [item[@"fsnode"] unsignedLongLongValue];
+            uint64_t oldWord = [item[@"oldWord"] unsignedLongLongValue];
+            krw_kwritebuf(fsnode + kFsnodeFlagsOffset, &oldWord,
+                          sizeof oldWord);
+            Log(walk, @"flags: rolled back %@ after batch failure",
+                item[@"path"]);
+        }
+    }
+    for (NSDictionary *item in changed) {
+        int pin = [item[@"pin"] intValue];
+        if (pin >= 0) close(pin);
+    }
+    if (openedSession) krw_kread_bulk_session_end();
+    Log(walk, @"flags: cleared %lu of %lu path(s), %u kernel reads, %llu ms",
+        (unsigned long)(walk->failure ? 0 : details.count),
+        (unsigned long)paths.count, walk->reads,
+        ElapsedMilliseconds(start));
+    if (failure) *failure = walk->failure;
+    return walk->failure ? nil : details;
+}
+
+BOOL krw_apfs_set_flags(NSString *path, uint32_t flags,
+                        krw_log_block_t logger, NSString **failure) {
+    SandboxWalk state = {.logger = logger};
+    SandboxWalk *walk = &state;
+    const uint64_t start = mach_absolute_time();
+    BOOL result = NO;
+    uint64_t proc = 0;
+    BOOL openedSession = NO;
+    if (StartFlagSession(walk, &proc, &openedSession)) {
+        struct stat st;
+        errno = 0;
+        int statRC = lstat(path.fileSystemRepresentation, &st);
+        int statErrno = errno;
+        if (statRC != 0 && statErrno != EPERM && statErrno != EACCES) {
+            Fail(walk, @"flags: cannot stat %@ (errno %d)", path, statErrno);
+        } else {
+            uint64_t fsnode = 0;
+            int pin = -1;
+            if (FsnodeForPath(walk, proc, path, statRC == 0 ? &st : NULL,
+                              &fsnode, &pin)) {
+                uint64_t flagWord = 0;
+                FsnodeSummary summary = {0};
+                if (Read(walk, fsnode + kFsnodeFlagsOffset, &flagWord,
+                         sizeof flagWord, "fsnode flags") &&
+                    ReadFsnodeSummary(walk, fsnode, &summary)) {
+                    const uint32_t oldFlags = (uint32_t)flagWord;
+                    const uint64_t newWord =
+                        (flagWord & 0xffffffff00000000ULL) | (uint64_t)flags;
+                    const uint64_t oldWord = flagWord;
+                    if (oldFlags == flags) {
+                        result = YES;
+                    } else if (krw_kwritebuf(fsnode + kFsnodeFlagsOffset,
+                                             &newWord, sizeof newWord) ==
+                               KRWStatusOK) {
+                        uint64_t checkWord = 0;
+                        if (Peek(walk, fsnode + kFsnodeFlagsOffset,
+                                 &checkWord, sizeof checkWord) &&
+                            checkWord == newWord) {
+                            result = YES;
+                            Log(walk, @"flags: %@ flags 0x%x -> 0x%x",
+                                path, oldFlags, flags);
+                        } else {
+                            krw_kwritebuf(fsnode + kFsnodeFlagsOffset,
+                                          &oldWord, sizeof oldWord);
+                            Fail(walk, @"flags: write verification failed for %@",
+                                 path);
+                        }
+                    } else {
+                        Fail(walk, @"flags: write failed for %@", path);
+                    }
+                }
+                if (pin >= 0) close(pin);
+            } else if (!walk->failure) {
+                Fail(walk, @"flags: no verified fsnode for %@", path);
+            }
+        }
+    }
+    if (openedSession) krw_kread_bulk_session_end();
+    Log(walk, @"flags: set %@ to 0x%x %@ (%u reads, %llu ms)", path,
+        flags, result ? @"ok" : @"FAILED", walk->reads,
+        ElapsedMilliseconds(start));
+    if (failure) *failure = walk->failure;
+    return result;
 }
 
 static BOOL OwnOne(SandboxWalk *walk, uint64_t proc, NSString *path,
@@ -720,8 +1247,6 @@ NSArray<NSString *> *krw_apfs_take_ownership(NSArray<NSString *> *paths,
 // unsigned-max store is used directly (no transient NULL); otherwise the
 // composed clear-then-max write is used. Both vnodes stay pinned by open
 // directory descriptors for the life of the process.
-static const uint64_t kVnodeNameOffset = 0xb8;
-
 static NSString *gPWDirectory;
 static NSString *gPWStandIn;
 static int gPWFD = -1;

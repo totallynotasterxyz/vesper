@@ -157,6 +157,29 @@ enum TrustdEngine {
                        mode: UInt16(st.st_mode), flags: UInt32(st.st_flags))
     }
 
+    /// Clears data-vault/restricted/immutable BSD flags that make protected
+    /// trustd inodes refuse even lstat()/open(). Returns the original metadata
+    /// for each changed path so backups and restore keep the real flags.
+    static func clearBlockingFlags(paths: [String]) -> (metas: [String: TrustdFileMeta]?, error: String?) {
+        let allowed = Array(Set(paths.filter { TrustdPaths.isAllowed($0) }))
+        guard !allowed.isEmpty else { return ([:], nil) }
+        guard let raw = vesper_clear_apfs_blocking_flags(allowed) else {
+            let error = vesper_flags_error()
+            return (nil, error.isEmpty ? "unknown error" : error)
+        }
+        var metas: [String: TrustdFileMeta] = [:]
+        for (path, info) in raw {
+            guard TrustdPaths.isAllowed(path),
+                  let uid = info["uid"]?.uint32Value,
+                  let gid = info["gid"]?.uint32Value,
+                  let mode = info["mode"]?.uint16Value,
+                  let flags = info["flags"]?.uint32Value else { continue }
+            metas[path] = TrustdFileMeta(uid: uid, gid: gid, mode: mode,
+                                         flags: flags)
+        }
+        return (metas, nil)
+    }
+
     static func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
@@ -611,6 +634,38 @@ enum TrustdEngine {
         let window = vesper_trustd_window_enter()
         defer { vesper_trustd_window_leave() }
         _ = window
+        // Protected trustd inodes (notably private/ocspcache.sqlite3) can
+        // carry UF_DATAVAULT/SF_RESTRICTED, which refuses even lstat()/open()
+        // with EPERM. Clear those blocking flags through the APFS fsnode
+        // before any metadata capture; keep the original metadata for backup.
+        var blockedOcspPaths: [String] = []
+        for path in TrustdPaths.ocspPaths {
+            var ost = stat()
+            if lstat(path, &ost) != 0 {
+                let code = errno
+                if code == EPERM || code == EACCES {
+                    blockedOcspPaths.append(path)
+                }
+            }
+        }
+        var clearedOcspMeta: [String: TrustdFileMeta] = [:]
+        if !blockedOcspPaths.isEmpty {
+            let cleared = clearBlockingFlags(paths: blockedOcspPaths)
+            guard let originalMetas = cleared.metas else {
+                return (nil, "Could not clear protected flags on \(blockedOcspPaths.joined(separator: ", ")): \(cleared.error ?? "unknown error")")
+            }
+            clearedOcspMeta = originalMetas
+            var stillBlocked: [String] = []
+            for path in blockedOcspPaths {
+                var vst = stat()
+                if lstat(path, &vst) != 0 && errno != ENOENT {
+                    stillBlocked.append("\(path) errno \(errno)")
+                }
+            }
+            if !stillBlocked.isEmpty {
+                return (nil, "Protected flags were cleared but \(stillBlocked.joined(separator: "; ")) remain inaccessible.")
+            }
+        }
         let fm = FileManager.default
         let main = TrustdPaths.main
         if let problem = regularFileProblem(main,
@@ -764,6 +819,9 @@ enum TrustdEngine {
             if let error = captureMeta(livePath(original), storeAs: original) {
                 return failRead(error)
             }
+        }
+        for (path, original) in clearedOcspMeta where metas[path] != nil {
+            metas[path] = original
         }
         if metas[TrustdPaths.ocspMain] != nil {
             if let problem = regularFileProblem(
@@ -1621,6 +1679,12 @@ enum TrustdEngine {
                 return bridgeError.isEmpty ? "ownership restore failed for \(path)" : bridgeError
             }
         }
+        if lstat(path, &st) == 0, st.st_flags != meta.flags {
+            // lchflags can be refused for protected data-vault flags. Use the
+            // APFS fsnode write only as a fallback and keep the old behavior of
+            // not failing metadata restore if the kernel write is unavailable.
+            _ = vesper_set_apfs_flags(path, meta.flags)
+        }
         return nil
     }
 
@@ -1925,8 +1989,18 @@ enum TrustdEngine {
                     if let err = replaceFile(path: TrustdPaths.ocspMain,
                                              data: sanitizedOCSP, mode: 0o444) {
                         failure = "write ocspcache.sqlite3: \(err)"
-                    } else if chmod(TrustdPaths.ocspMain, 0o444) != 0 {
-                        failure = "chmod ocspcache.sqlite3: \(String(cString: strerror(errno)))"
+                    } else {
+                        // A new file created inside the data-vault private/
+                        // directory can inherit UF_DATAVAULT/SF_RESTRICTED.
+                        // Clear them on the fresh mobile-owned tombstone so
+                        // the post-write verification and the app can read it.
+                        let clearedTombstone = clearBlockingFlags(
+                            paths: [TrustdPaths.ocspMain] + TrustdPaths.sidecarSuffixes.map { TrustdPaths.ocspSidecarPath($0) })
+                        if clearedTombstone.metas == nil {
+                            failure = "clear protected flags on ocspcache.sqlite3 tombstone: \(clearedTombstone.error ?? "unknown error")"
+                        } else if chmod(TrustdPaths.ocspMain, 0o444) != 0 {
+                            failure = "chmod ocspcache.sqlite3: \(String(cString: strerror(errno)))"
+                        }
                     }
                 }
                 if failure == nil {
@@ -2228,6 +2302,15 @@ enum TrustdEngine {
                             break
                         }
                     }
+                }
+            }
+            if failure == nil, ocspData != nil {
+                // Restored files inside private/ can inherit data-vault flags
+                // from the directory; clear them before the read-back check.
+                // The original flags are reapplied with the metadata below.
+                let clearedRestored = clearBlockingFlags(paths: TrustdPaths.ocspPaths)
+                if clearedRestored.metas == nil {
+                    failure = "clear protected flags on restored OCSP cache: \(clearedRestored.error ?? "unknown error")"
                 }
             }
             if failure == nil {

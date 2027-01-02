@@ -121,4 +121,22 @@ FOUNDATION_EXPORT bool vesper_ownership_guard_tripped(void);
 /// Clears the ownership panic marker and last error.
 FOUNDATION_EXPORT void vesper_reset_ownership_guard(void);
 
+/// Clears data-vault/restricted/immutable/append/nounlink BSD flags on the
+/// given APFS inodes through Terminus kernel R/W. Paths whose lstat() is
+/// refused because of those flags are resolved through the direct parent
+/// directory or root name cache; accessible paths are validated against
+/// lstat before any write. Returns a dictionary keyed by path holding the
+/// original uid, gid, mode, flags and ino (NSNumber), or nil on failure (the
+/// batch is rolled back). Uses the same restart guard/journal as ownership.
+FOUNDATION_EXPORT NSDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> * _Nullable
+vesper_clear_apfs_blocking_flags(NSArray<NSString *> *paths);
+
+/// Restores one APFS inode's BSD flags through Terminus kernel R/W. Used as
+/// a fallback when lchflags() cannot restore protected flags. Returns YES on
+/// verified write, NO on failure (see vesper_flags_error).
+FOUNDATION_EXPORT BOOL vesper_set_apfs_flags(NSString *path, uint32_t flags);
+
+/// Last APFS flag error, or an empty string.
+FOUNDATION_EXPORT NSString *vesper_flags_error(void);
+
 NS_ASSUME_NONNULL_END

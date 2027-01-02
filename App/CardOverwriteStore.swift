@@ -547,7 +547,7 @@ struct CardOverwriteView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Card Overwrite")
-                        .font(.vsDisplay(28, weight: .heavy))
+                        .font(.system(size: 28, weight: .semibold, design: .serif))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Replace Wallet card artwork and edit the card-number suffix in pass.json. Originals are copied to Documents/ModBackups/CardOverwrite before the first change; cached Wallet previews are cleared after each edit.")
 
@@ -753,7 +753,8 @@ struct CardOverwriteView: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .vInsetSurface(cornerRadius: 16)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(VColor.panel))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
         .disabled(!access.isReady || store.isBusy)
         .opacity(!access.isReady || store.isBusy ? 0.6 : 1)
     }
@@ -775,7 +776,7 @@ private struct CardNumberSheet: View {
                 VBackground()
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Card number suffix")
-                        .font(.system(size: 24, weight: .semibold, design: .rounded))
+                        .font(.system(size: 24, weight: .semibold, design: .serif))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Edits primaryAccountSuffix in pass.json. Leave empty to remove the suffix (for example the last four digits shown on the pass).")
                     TextField("Last 4 digits", text: $value)
@@ -785,7 +786,8 @@ private struct CardNumberSheet: View {
                         .font(.vsMono(16))
                         .foregroundStyle(VColor.text)
                         .padding(12)
-                        .vInsetSurface(cornerRadius: 12)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(VColor.inset))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
                     ActionButton(title: "Save suffix", icon: "checkmark.circle.fill") {
                         onSave(value)
                         dismiss()

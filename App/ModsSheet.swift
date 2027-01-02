@@ -68,22 +68,11 @@ struct ModsSheet: View {
                 VBackground()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
-                        HStack(alignment: .center, spacing: 12) {
-                            VTileIcon(icon: "slider.horizontal.3", tint: VColor.copper, size: 44)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("TOOLKIT // SANDBOX ESCAPE")
-                                    .font(.vsMono(8.5, weight: .bold))
-                                    .tracking(1.45)
-                                    .foregroundStyle(VColor.muted)
-                                Text("Mods")
-                                    .font(.vsDisplay(30, weight: .heavy))
-                                    .foregroundStyle(VColor.text)
-                            }
-                            Spacer(minLength: 4)
-                        }
-                        .padding(.top, 4)
+                        Text("Mods")
+                            .font(.system(size: 34, weight: .semibold, design: .serif))
+                            .foregroundStyle(VColor.text)
                         Text("Tweaks use the sandbox escape and, when a system file is root-owned or immutable, hand that file to mobile through Terminus APFS ownership before writing. Every edit saves the original to Documents/ModBackups first; ownership changes are logged in Documents/terminus_owned.txt.")
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(.system(size: 13))
                             .foregroundStyle(VColor.muted)
                             .fixedSize(horizontal: false, vertical: true)
 
@@ -116,9 +105,10 @@ struct ModsSheet: View {
                                 .accessibilityLabel("Clear search")
                             }
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 12)
-                        .vInsetSurface(cornerRadius: 18)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.panel))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
 
                         if trimmedQuery.isEmpty {
                             allSections
@@ -143,7 +133,7 @@ struct ModsSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
-                        .font(.vsRounded(14.5, weight: .bold))
+                        .font(.system(size: 15, weight: .semibold, design: .rounded))
                         .foregroundStyle(VColor.copper)
                         .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
                 }
@@ -183,7 +173,7 @@ struct ModsSheet: View {
                        badge: misBadgeText, badgeTint: misBadgeTint,
                        locked: !access.isReady)
             }
-            .buttonStyle(ModRowPressStyle())
+            .buttonStyle(.plain)
 
             NavigationLink {
                 TrustdView()
@@ -194,7 +184,7 @@ struct ModsSheet: View {
                        badge: trustdBadgeText, badgeTint: trustdBadgeTint,
                        locked: !access.isReady)
             }
-            .buttonStyle(ModRowPressStyle())
+            .buttonStyle(.plain)
 
             NavigationLink {
                 AppLimitView()
@@ -205,7 +195,7 @@ struct ModsSheet: View {
                        badge: appLimitBadgeText, badgeTint: appLimitBadgeTint,
                        locked: !access.isReady)
             }
-            .buttonStyle(ModRowPressStyle())
+            .buttonStyle(.plain)
 
             NavigationLink {
                 AppInspectorView()
@@ -217,7 +207,7 @@ struct ModsSheet: View {
                        badgeTint: access.isReady ? VColor.info : VColor.muted,
                        locked: !access.isReady)
             }
-            .buttonStyle(ModRowPressStyle())
+            .buttonStyle(.plain)
         }
 
         section("SpringBoard & UI") {
@@ -232,7 +222,7 @@ struct ModsSheet: View {
                            badgeTint: prefBadgeTint(for: file),
                            locked: !access.isReady)
                 }
-                .buttonStyle(ModRowPressStyle())
+                .buttonStyle(.plain)
             }
         }
 
@@ -246,7 +236,7 @@ struct ModsSheet: View {
                        badge: "Read-only", badgeTint: VColor.info,
                        locked: false)
             }
-            .buttonStyle(ModRowPressStyle())
+            .buttonStyle(.plain)
 
             NavigationLink {
                 PrefsFileView(fileID: PrefFiles.mobileGestalt.id)
@@ -257,7 +247,7 @@ struct ModsSheet: View {
                        badge: "Risky", badgeTint: VColor.danger,
                        locked: !access.isReady)
             }
-            .buttonStyle(ModRowPressStyle())
+            .buttonStyle(.plain)
         }
 
         section("Lock Screen & Wallet") {
@@ -270,7 +260,7 @@ struct ModsSheet: View {
                        badge: passcodeBadgeText, badgeTint: passcodeBadgeTint,
                        locked: !access.isReady)
             }
-            .buttonStyle(ModRowPressStyle())
+            .buttonStyle(.plain)
 
             NavigationLink {
                 CardOverwriteView()
@@ -281,7 +271,7 @@ struct ModsSheet: View {
                        badge: cardBadgeText, badgeTint: cardBadgeTint,
                        locked: !access.isReady)
             }
-            .buttonStyle(ModRowPressStyle())
+            .buttonStyle(.plain)
 
             NavigationLink {
                 RingtoneManagerView()
@@ -293,7 +283,7 @@ struct ModsSheet: View {
                        badgeTint: access.isReady ? VColor.copper : VColor.muted,
                        locked: !access.isReady)
             }
-            .buttonStyle(ModRowPressStyle())
+            .buttonStyle(.plain)
         }
 
         section("System") {
@@ -306,7 +296,7 @@ struct ModsSheet: View {
                        badge: launchdBadgeText, badgeTint: launchdBadgeTint,
                        locked: !access.isReady)
             }
-            .buttonStyle(ModRowPressStyle())
+            .buttonStyle(.plain)
 
             NavigationLink {
                 SystemTweaksView()
@@ -317,7 +307,7 @@ struct ModsSheet: View {
                        badge: systemBadgeText, badgeTint: systemBadgeTint,
                        locked: !access.isReady)
             }
-            .buttonStyle(ModRowPressStyle())
+            .buttonStyle(.plain)
 
             NavigationLink {
                 DaemonManagerView()
@@ -328,7 +318,7 @@ struct ModsSheet: View {
                        badge: daemonBadgeText, badgeTint: daemonBadgeTint,
                        locked: !access.isReady)
             }
-            .buttonStyle(ModRowPressStyle())
+            .buttonStyle(.plain)
 
             NavigationLink {
                 PlistBrowserView()
@@ -340,7 +330,7 @@ struct ModsSheet: View {
                        badgeTint: access.isReady ? VColor.copper : VColor.muted,
                        locked: !access.isReady)
             }
-            .buttonStyle(ModRowPressStyle())
+            .buttonStyle(.plain)
 
             NavigationLink {
                 ModPresetsView()
@@ -352,7 +342,7 @@ struct ModsSheet: View {
                        badgeTint: access.isReady ? VColor.info : VColor.muted,
                        locked: !access.isReady)
             }
-            .buttonStyle(ModRowPressStyle())
+            .buttonStyle(.plain)
 
             NavigationLink {
                 CacheCleanerView()
@@ -363,7 +353,7 @@ struct ModsSheet: View {
                        badge: cacheBadgeText, badgeTint: cacheBadgeTint,
                        locked: !access.isReady)
             }
-            .buttonStyle(ModRowPressStyle())
+            .buttonStyle(.plain)
 
             NavigationLink {
                 VarCleanView()
@@ -374,7 +364,7 @@ struct ModsSheet: View {
                        badge: varCleanBadgeText, badgeTint: varCleanBadgeTint,
                        locked: !access.isReady)
             }
-            .buttonStyle(ModRowPressStyle())
+            .buttonStyle(.plain)
 
             NavigationLink {
                 BackupBrowserView()
@@ -385,7 +375,7 @@ struct ModsSheet: View {
                        badge: backupBadgeText, badgeTint: backupBadgeTint,
                        locked: false)
             }
-            .buttonStyle(ModRowPressStyle())
+            .buttonStyle(.plain)
         }
     }
 
@@ -423,21 +413,21 @@ struct ModsSheet: View {
                         ModRow(icon: "externaldrive.badge.checkmark", title: "Mis.db bypass",
                                detail: "Revoke and expiry triggers in mis.db.",
                                badge: misBadgeText, badgeTint: misBadgeTint, locked: !access.isReady)
-                    }.buttonStyle(ModRowPressStyle())
+                    }.buttonStyle(.plain)
                 }
                 if showTrustd {
                     NavigationLink { TrustdView() } label: {
                         ModRow(icon: "checkmark.seal", title: "trustd cache",
                                detail: "Clear the CRLite and OCSP revocation caches with verified backups and tombstones.",
                                badge: trustdBadgeText, badgeTint: trustdBadgeTint, locked: !access.isReady)
-                    }.buttonStyle(ModRowPressStyle())
+                    }.buttonStyle(.plain)
                 }
                 if showLimit {
                     NavigationLink { AppLimitView() } label: {
                         ModRow(icon: "square.stack.3d.up", title: "App install limit",
                                detail: "Remove validation xattr from sideloaded apps.",
                                badge: appLimitBadgeText, badgeTint: appLimitBadgeTint, locked: !access.isReady)
-                    }.buttonStyle(ModRowPressStyle())
+                    }.buttonStyle(.plain)
                 }
                 if showApps {
                     NavigationLink { AppInspectorView() } label: {
@@ -445,7 +435,7 @@ struct ModsSheet: View {
                                detail: "Inspect installed bundles, provisioning expiry, and entitlements.",
                                badge: access.isReady ? "Inspector" : "Locked",
                                badgeTint: access.isReady ? VColor.info : VColor.muted, locked: !access.isReady)
-                    }.buttonStyle(ModRowPressStyle())
+                    }.buttonStyle(.plain)
                 }
                 ForEach(matchingPrefFiles) { file in
                     NavigationLink { PrefsFileView(fileID: file.id) } label: {
@@ -453,28 +443,28 @@ struct ModsSheet: View {
                                badge: file.risky ? "Risky" : prefBadge(for: file),
                                badgeTint: file.risky ? VColor.danger : prefBadgeTint(for: file),
                                locked: !access.isReady)
-                    }.buttonStyle(ModRowPressStyle())
+                    }.buttonStyle(.plain)
                 }
                 if showDevice {
                     NavigationLink { DeviceInfoView() } label: {
                         ModRow(icon: "iphone.gen3", title: "Device Info",
                                detail: "Read-only hardware, storage, battery and diagnostics snapshot.",
                                badge: "Read-only", badgeTint: VColor.info, locked: false)
-                    }.buttonStyle(ModRowPressStyle())
+                    }.buttonStyle(.plain)
                 }
                 if showPasscode {
                     NavigationLink { PasscodeThemeView() } label: {
                         ModRow(icon: "keypad", title: "Passcode Theme",
                                detail: "Replace Lock Screen keypad glyphs.",
                                badge: passcodeBadgeText, badgeTint: passcodeBadgeTint, locked: !access.isReady)
-                    }.buttonStyle(ModRowPressStyle())
+                    }.buttonStyle(.plain)
                 }
                 if showCard {
                     NavigationLink { CardOverwriteView() } label: {
                         ModRow(icon: "creditcard", title: "Card Overwrite",
                                detail: "Replace Wallet card artwork and card number suffix.",
                                badge: cardBadgeText, badgeTint: cardBadgeTint, locked: !access.isReady)
-                    }.buttonStyle(ModRowPressStyle())
+                    }.buttonStyle(.plain)
                 }
                 if showRingtones {
                     NavigationLink { RingtoneManagerView() } label: {
@@ -482,28 +472,28 @@ struct ModsSheet: View {
                                detail: "Import, preview, and manage custom .m4r/.m4a ringtones.",
                                badge: access.isReady ? "Audio" : "Locked",
                                badgeTint: access.isReady ? VColor.copper : VColor.muted, locked: !access.isReady)
-                    }.buttonStyle(ModRowPressStyle())
+                    }.buttonStyle(.plain)
                 }
                 if showLaunchd {
                     NavigationLink { LaunchdView() } label: {
                         ModRow(icon: "gearshape.2", title: "OTA & Screen Time",
                                detail: "Disable update daemons or Screen Time in disabled.plist.",
                                badge: launchdBadgeText, badgeTint: launchdBadgeTint, locked: !access.isReady)
-                    }.buttonStyle(ModRowPressStyle())
+                    }.buttonStyle(.plain)
                 }
                 if showSysTweaks {
                     NavigationLink { SystemTweaksView() } label: {
                         ModRow(icon: "wrench.and.screwdriver", title: "System Tweaks",
                                detail: "Supervision, watch pairing, call recording, lock duration and hidden icons.",
                                badge: systemBadgeText, badgeTint: systemBadgeTint, locked: !access.isReady)
-                    }.buttonStyle(ModRowPressStyle())
+                    }.buttonStyle(.plain)
                 }
                 if showDaemons {
                     NavigationLink { DaemonManagerView() } label: {
                         ModRow(icon: "list.bullet.rectangle.portrait", title: "Daemon Manager",
                                detail: "Disable curated launchd service groups.",
                                badge: daemonBadgeText, badgeTint: daemonBadgeTint, locked: !access.isReady)
-                    }.buttonStyle(ModRowPressStyle())
+                    }.buttonStyle(.plain)
                 }
                 if showPlist {
                     NavigationLink { PlistBrowserView() } label: {
@@ -511,7 +501,7 @@ struct ModsSheet: View {
                                detail: "Browse and edit scalar keys in preference plists.",
                                badge: access.isReady ? "Raw" : "Locked",
                                badgeTint: access.isReady ? VColor.copper : VColor.muted, locked: !access.isReady)
-                    }.buttonStyle(ModRowPressStyle())
+                    }.buttonStyle(.plain)
                 }
                 if showPresets {
                     NavigationLink { ModPresetsView() } label: {
@@ -519,28 +509,28 @@ struct ModsSheet: View {
                                detail: "Export, import, and apply JSON mod presets.",
                                badge: access.isReady ? "JSON" : "Locked",
                                badgeTint: access.isReady ? VColor.info : VColor.muted, locked: !access.isReady)
-                    }.buttonStyle(ModRowPressStyle())
+                    }.buttonStyle(.plain)
                 }
                 if showCache {
                     NavigationLink { CacheCleanerView() } label: {
                         ModRow(icon: "internaldrive", title: "Cache Cleaner",
                                detail: "Clear third-party app caches and crash logs.",
                                badge: cacheBadgeText, badgeTint: cacheBadgeTint, locked: !access.isReady)
-                    }.buttonStyle(ModRowPressStyle())
+                    }.buttonStyle(.plain)
                 }
                 if showVarClean {
                     NavigationLink { VarCleanView() } label: {
                         ModRow(icon: "sparkles", title: "VarClean",
                                detail: "Scan and delete leftovers under /var.",
                                badge: varCleanBadgeText, badgeTint: varCleanBadgeTint, locked: !access.isReady)
-                    }.buttonStyle(ModRowPressStyle())
+                    }.buttonStyle(.plain)
                 }
                 if showBackups {
                     NavigationLink { BackupBrowserView() } label: {
                         ModRow(icon: "archivebox", title: "Backup Browser",
                                detail: "Browse, export, and delete backups in Documents/ModBackups.",
                                badge: backupBadgeText, badgeTint: backupBadgeTint, locked: false)
-                    }.buttonStyle(ModRowPressStyle())
+                    }.buttonStyle(.plain)
                 }
             }
         }
@@ -558,7 +548,7 @@ struct ModsSheet: View {
                                badgeTint: VColor.danger,
                                locked: !access.isReady)
                     }
-                    .buttonStyle(ModRowPressStyle())
+                    .buttonStyle(.plain)
                 }
             }
         }
@@ -576,7 +566,7 @@ struct ModsSheet: View {
                                badgeTint: VColor.copper,
                                locked: !access.isReady)
                     }
-                    .buttonStyle(ModRowPressStyle())
+                    .buttonStyle(.plain)
                 }
             }
         }
@@ -676,12 +666,15 @@ struct ModsSheet: View {
 
     @ViewBuilder
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            VSectionHeading(title: title, tint: VColor.muted)
-            VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title.uppercased())
+                .font(.vsMono(10, weight: .semibold))
+                .tracking(1.8)
+                .foregroundStyle(VColor.muted)
+                .padding(.leading, 4)
+            VStack(spacing: 8) {
                 content()
             }
-            .panel(padding: 0)
         }
     }
 
@@ -765,22 +758,23 @@ struct ModRow: View {
     var badgeTint: Color = VColor.copper
     var locked: Bool = false
 
-    private var iconTint: Color {
-        if locked { return VColor.muted }
-        if badgeTint == VColor.muted { return VColor.copper }
-        return badgeTint
-    }
-
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            VTileIcon(icon: icon, tint: iconTint, size: 40, dimmed: locked)
+            ZStack {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(VColor.raised)
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(locked ? VColor.muted : VColor.copper)
+            }
+            .frame(width: 36, height: 36)
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
-                    .font(.vsRounded(15, weight: .bold))
-                    .foregroundStyle(locked ? VColor.textDim : VColor.text)
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .foregroundStyle(VColor.text)
                 Text(detail)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 12))
                     .foregroundStyle(VColor.muted)
                     .fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.leading)
@@ -788,29 +782,21 @@ struct ModRow: View {
             Spacer(minLength: 0)
             if let badge {
                 Text(badge)
-                    .font(.vsMono(9, weight: .semibold))
-                    .tracking(0.4)
+                    .font(.vsMono(9.5, weight: .semibold))
                     .foregroundStyle(badgeTint)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 4)
                     .background(Capsule().fill(badgeTint.opacity(0.13)))
                     .overlay(Capsule().strokeBorder(badgeTint.opacity(0.35), lineWidth: 1))
-                    .lineLimit(1)
             }
             Image(systemName: "chevron.right")
-                .font(.system(size: 10, weight: .heavy))
-                .foregroundStyle(VColor.muted.opacity(0.65))
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(VColor.muted.opacity(0.7))
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(VColor.stroke.opacity(0.65))
-                .frame(height: 0.75)
-                .padding(.leading, 66)
-                .padding(.trailing, 14)
-        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(VColor.panel))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
         .contentShape(Rectangle())
     }
 }
@@ -820,15 +806,11 @@ struct ModBanner: View {
     let isError: Bool
 
     var body: some View {
-        Group {
-            if let message {
-                InsetNote(icon: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
-                          tint: isError ? VColor.danger : VColor.signal,
-                          text: message)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-            }
+        if let message {
+            InsetNote(icon: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+                      tint: isError ? VColor.danger : VColor.signal,
+                      text: message)
         }
-        .animation(.vSpring, value: message)
     }
 }
 
@@ -837,7 +819,7 @@ struct ModHeaderText: View {
 
     var body: some View {
         Text(text)
-            .font(.system(size: 12.5, weight: .medium))
+            .font(.system(size: 13))
             .foregroundStyle(VColor.muted)
             .fixedSize(horizontal: false, vertical: true)
     }
@@ -870,7 +852,7 @@ struct PrefsFileView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(def.title)
-                        .font(.vsDisplay(28, weight: .heavy))
+                        .font(.system(size: 28, weight: .semibold, design: .serif))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: def.subtitle)
 
@@ -919,7 +901,8 @@ struct PrefsFileView: View {
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
-                        .vInsetSurface(cornerRadius: 14)
+                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.panel))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
                     }
 
                     let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -959,7 +942,8 @@ struct PrefsFileView: View {
                                     }
                                 }
                             }
-                            .vInsetSurface(cornerRadius: 16)
+                            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(VColor.inset))
+                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
                         }
                     }
 
@@ -1075,9 +1059,8 @@ struct PrefToggleRow: View {
                 .accessibilityLabel(toggle.title)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .opacity(disabled ? 0.5 : 1)
-        .animation(.vSnap, value: isOn)
+        .padding(.vertical, 11)
+        .opacity(disabled ? 0.55 : 1)
     }
 }
 
@@ -1118,7 +1101,7 @@ struct MisDBView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Mis.db bypass")
-                        .font(.vsDisplay(28, weight: .heavy))
+                        .font(.system(size: 28, weight: .semibold, design: .serif))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Since iOS 26, revocation and expiry live in mis.db instead of the MobileIdentityData plists. Vesper scans every accessible mis.db location, reads each database schema, and generates SQLite triggers for the tables and columns that actually exist.")
 
@@ -1332,7 +1315,8 @@ struct MisDBView: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .vInsetSurface(cornerRadius: 18)
+        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(VColor.panel))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
     }
 
     @ViewBuilder
@@ -1392,7 +1376,8 @@ struct MisDBView: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .vInsetSurface(cornerRadius: 18)
+        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(VColor.panel))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
     }
 }
 
@@ -1416,7 +1401,7 @@ struct LaunchdView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("OTA & Screen Time")
-                        .font(.vsDisplay(28, weight: .heavy))
+                        .font(.system(size: 28, weight: .semibold, design: .serif))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Adds daemon labels to launchd's disabled.plist. launchd reads the list at boot, so a reboot is required for either switch to take effect.")
 
@@ -1532,7 +1517,7 @@ struct AppLimitView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("App install limit")
-                        .font(.vsDisplay(28, weight: .heavy))
+                        .font(.system(size: 28, weight: .semibold, design: .serif))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Sideloaded apps signed with a free profile get com.apple.installd.validatedByFreeProfile on the main .app bundle and any embedded .appex extensions. Removing the attribute across all marked bundles and extensions in one batched ownership pass clears the free-profile counter.")
 
@@ -1607,7 +1592,8 @@ struct AppLimitView: View {
                                 }
                             }
                         }
-                        .vInsetSurface(cornerRadius: 16)
+                        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(VColor.inset))
+                        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
                     } else if appLimit.scanned && access.isReady {
                         InsetNote(icon: "info.circle", tint: VColor.info,
                                   text: "No sideloaded app bundles with an embedded.mobileprovision were found.")
@@ -1701,20 +1687,9 @@ struct SpringBoardQuickSheet: View {
                 VBackground()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        HStack(alignment: .center, spacing: 12) {
-                            VTileIcon(icon: "house.fill", tint: VColor.info, size: 44)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("OVERRIDES // SPRINGBOARD")
-                                    .font(.vsMono(8.5, weight: .bold))
-                                    .tracking(1.45)
-                                    .foregroundStyle(VColor.muted)
-                                Text("SpringBoard")
-                                    .font(.vsDisplay(28, weight: .heavy))
-                                    .foregroundStyle(VColor.text)
-                            }
-                            Spacer(minLength: 4)
-                        }
-                        .padding(.top, 4)
+                        Text("SpringBoard")
+                            .font(.system(size: 32, weight: .semibold, design: .serif))
+                            .foregroundStyle(VColor.text)
                         ModHeaderText(text: "File-based SpringBoard, Liquid Glass, Dock, Control Center, and Lock Screen preferences. Every edit backs up the original plist under Documents/ModBackups first.")
 
                         if !access.isReady {
@@ -1740,46 +1715,47 @@ struct SpringBoardQuickSheet: View {
                             toggles: globalQuickToggles
                         )
 
-                        VStack(alignment: .leading, spacing: 9) {
-                            VSectionHeading(title: "Full SpringBoard Tools", tint: VColor.muted)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("FULL SPRINGBOARD TOOLS")
+                                .font(.vsMono(10, weight: .semibold))
+                                .tracking(1.6)
+                                .foregroundStyle(VColor.muted)
+                                .padding(.leading, 4)
 
-                            VStack(spacing: 0) {
                             NavigationLink { PrefsFileView(fileID: PrefFiles.springBoard.id) } label: {
                                 ModRow(icon: PrefFiles.springBoard.icon,
                                        title: "All SpringBoard switches",
                                        detail: PrefFiles.springBoard.subtitle,
                                        locked: !access.isReady)
-                            }.buttonStyle(ModRowPressStyle())
+                            }.buttonStyle(.plain)
 
                             NavigationLink { PrefsFileView(fileID: PrefFiles.global.id) } label: {
                                 ModRow(icon: PrefFiles.global.icon,
                                        title: "All Liquid Glass & Global UI",
                                        detail: PrefFiles.global.subtitle,
                                        locked: !access.isReady)
-                            }.buttonStyle(ModRowPressStyle())
+                            }.buttonStyle(.plain)
 
                             NavigationLink { PrefsFileView(fileID: PrefFiles.controlCenter.id) } label: {
                                 ModRow(icon: PrefFiles.controlCenter.icon,
                                        title: PrefFiles.controlCenter.title,
                                        detail: PrefFiles.controlCenter.subtitle,
                                        locked: !access.isReady)
-                            }.buttonStyle(ModRowPressStyle())
+                            }.buttonStyle(.plain)
 
                             NavigationLink { PasscodeThemeView() } label: {
                                 ModRow(icon: "keypad",
                                        title: "Passcode Theme",
                                        detail: "Replace Lock Screen keypad glyphs in TelephonyUI cache.",
                                        locked: !access.isReady)
-                            }.buttonStyle(ModRowPressStyle())
+                            }.buttonStyle(.plain)
 
                             NavigationLink { SystemTweaksView() } label: {
                                 ModRow(icon: "wrench.and.screwdriver",
                                        title: "Lock Screen Duration & Hidden Icons",
                                        detail: "Set Lock Screen idle floor or rebuild FrontBoard applicationState.db.",
                                        locked: !access.isReady)
-                            }.buttonStyle(ModRowPressStyle())
-                            }
-                            .panel(padding: 0)
+                            }.buttonStyle(.plain)
                         }
                     }
                     .padding(.horizontal, VMetric.gutter)
@@ -1793,7 +1769,7 @@ struct SpringBoardQuickSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
-                        .font(.vsRounded(14.5, weight: .bold))
+                        .font(.system(size: 15, weight: .semibold, design: .rounded))
                         .foregroundStyle(VColor.copper)
                         .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
                 }
@@ -1814,8 +1790,13 @@ struct SpringBoardQuickSheet: View {
 
     @ViewBuilder
     private func quickGroup(title: String, fileID: String, state: PrefFileState, toggles: [PrefToggleDef]) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            VSectionHeading(title: title, tint: VColor.muted)
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.vsMono(10, weight: .semibold))
+                .tracking(1.6)
+                .foregroundStyle(VColor.muted)
+                .padding(.leading, 4)
+
             VStack(spacing: 0) {
                 ForEach(Array(toggles.enumerated()), id: \.element.id) { index, toggle in
                     PrefToggleRow(
@@ -1831,7 +1812,8 @@ struct SpringBoardQuickSheet: View {
                     }
                 }
             }
-            .panel(padding: 0)
+            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(VColor.inset))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
 
             if state.dirty {
                 ActionButton(

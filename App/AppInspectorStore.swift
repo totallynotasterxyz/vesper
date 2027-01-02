@@ -379,7 +379,7 @@ struct AppInspectorView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Apps & Profiles")
-                        .font(.vsDisplay(28, weight: .heavy))
+                        .font(.system(size: 28, weight: .semibold, design: .serif))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Inspects sideloaded app bundles, embedded provisioning profiles, expiry countdowns, entitlements, and container sizes. Supports per-app validation xattr removal and cache clearing.")
 
@@ -417,7 +417,8 @@ struct AppInspectorView: View {
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
-                        .vInsetSurface(cornerRadius: 12)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(VColor.inset))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
                     }
 
                     if access.isReady && store.scanned && filtered.isEmpty {
@@ -502,7 +503,8 @@ struct AppInspectorView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .vInsetSurface(cornerRadius: 16)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(VColor.panel))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
         .contentShape(Rectangle())
     }
 }
@@ -524,7 +526,7 @@ struct AppInspectorDetailView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         Text(app.name)
-                            .font(.system(size: 26, weight: .semibold, design: .rounded))
+                            .font(.system(size: 26, weight: .semibold, design: .serif))
                             .foregroundStyle(VColor.text)
 
                         ModBanner(message: store.banner, isError: store.bannerIsError)

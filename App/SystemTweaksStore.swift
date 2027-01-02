@@ -1141,7 +1141,7 @@ struct SystemTweaksView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     Text("System Tweaks")
-                        .font(.vsDisplay(28, weight: .heavy))
+                        .font(.system(size: 28, weight: .semibold, design: .serif))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "File-based tweaks ported from lara-f2's Cyanide port that only edit plist and media files under /var. No kernel memory writes are used, so they are safe under MIE.")
 
@@ -1315,7 +1315,8 @@ struct SystemTweaksView: View {
                     .font(.vsMono(15))
                     .foregroundStyle(VColor.text)
                     .padding(11)
-                    .vInsetSurface(cornerRadius: 11)
+                    .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(VColor.inset))
+                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
                 HStack(spacing: 8) {
                     ActionButton(title: "Apply duration", icon: "checkmark.circle.fill", tint: VColor.copper,
                                  fullWidth: true, enabled: canEdit) {
@@ -1379,7 +1380,7 @@ struct SystemTweaksView: View {
                 }
                 .frame(width: 32, height: 32)
                 Text(title)
-                    .font(.system(size: 16, weight: .semibold, design: .rounded))
+                    .font(.system(size: 16, weight: .semibold, design: .serif))
                     .foregroundStyle(VColor.text)
             }
             ModHeaderText(text: subtitle)
@@ -1387,7 +1388,8 @@ struct SystemTweaksView: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .vInsetSurface(cornerRadius: 18)
+        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(VColor.panel))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
     }
 
     private func stepperRow(_ title: String, value: Binding<Int>, range: ClosedRange<Int>) -> some View {
@@ -1413,6 +1415,7 @@ struct SystemTweaksView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .vInsetSurface(cornerRadius: 11)
+        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(VColor.inset))
+        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
     }
 }

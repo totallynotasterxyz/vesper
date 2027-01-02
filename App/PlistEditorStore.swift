@@ -339,7 +339,7 @@ struct PlistBrowserView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Plist Editor")
-                        .font(.vsDisplay(28, weight: .heavy))
+                        .font(.system(size: 28, weight: .semibold, design: .serif))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Browse and edit preference plists under Mobile Preferences and Managed Preferences. Every first edit saves a verified backup in Documents/ModBackups/PlistEditor and preserves the original plist format.")
 
@@ -367,7 +367,8 @@ struct PlistBrowserView: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
-                    .vInsetSurface(cornerRadius: 12)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(VColor.inset))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
 
                     VStack(spacing: 9) {
                         KeyRow(label: "PLISTS", value: !access.isReady ? "Locked" : (store.isScanning ? "Scanning…" : "\(filtered.count) of \(store.files.count)"))
@@ -399,7 +400,8 @@ struct PlistBrowserView: View {
                                 }
                                 .padding(12)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .vInsetSurface(cornerRadius: 14)
+                                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.panel))
+                                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -449,7 +451,7 @@ struct PlistDetailView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(item.name)
-                        .font(.system(size: 22, weight: .semibold, design: .rounded))
+                        .font(.system(size: 22, weight: .semibold, design: .serif))
                         .foregroundStyle(VColor.text)
                         .fixedSize(horizontal: false, vertical: true)
                     Text(item.id)
@@ -488,7 +490,8 @@ struct PlistDetailView: View {
                                 .padding(12)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .vInsetSurface(cornerRadius: 14)
+                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.inset))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
                     } else {
                         if store.rows.count > 6 {
                             TextField("Filter keys or values", text: $query)
@@ -497,7 +500,8 @@ struct PlistDetailView: View {
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 .padding(10)
-                                .vInsetSurface(cornerRadius: 11)
+                                .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(VColor.inset))
+                                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
                         }
 
                         if filteredRows.isEmpty && store.detailError == nil {
@@ -626,7 +630,8 @@ struct PlistDetailView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .vInsetSurface(cornerRadius: 14)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.panel))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
     }
 }
 
@@ -652,7 +657,7 @@ private struct PlistKeyEditorSheet: View {
                 VBackground()
                 VStack(alignment: .leading, spacing: 14) {
                     Text(title)
-                        .font(.system(size: 24, weight: .semibold, design: .rounded))
+                        .font(.system(size: 24, weight: .semibold, design: .serif))
                         .foregroundStyle(VColor.text)
 
                     TextField("Key name", text: $key)
@@ -662,7 +667,8 @@ private struct PlistKeyEditorSheet: View {
                         .font(.vsMono(14))
                         .foregroundStyle(keyEditable ? VColor.text : VColor.muted)
                         .padding(12)
-                        .vInsetSurface(cornerRadius: 12)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(VColor.inset))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
 
                     Picker("Type", selection: $kind) {
                         ForEach(scalarKinds) { k in
@@ -685,7 +691,8 @@ private struct PlistKeyEditorSheet: View {
                             .font(.vsMono(14))
                             .foregroundStyle(VColor.text)
                             .padding(12)
-                            .vInsetSurface(cornerRadius: 12)
+                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(VColor.inset))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
                     }
 
                     ActionButton(title: "Save key", icon: "checkmark.circle.fill",

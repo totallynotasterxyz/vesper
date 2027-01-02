@@ -328,7 +328,7 @@ struct VarCleanView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("VarClean")
-                        .font(.vsDisplay(28, weight: .heavy))
+                        .font(.system(size: 28, weight: .semibold, design: .serif))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Scans known jailbreak and tweak leftover paths from lara-f2's VarClean rules. Nothing is selected by default; tick only what you want gone, then clean. Deletion is permanent (no backup).")
 
@@ -391,7 +391,8 @@ struct VarCleanView: View {
                                     }
                                 }
                             }
-                            .vInsetSurface(cornerRadius: 14)
+                            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.inset))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
                         }
                     }
 

@@ -47,15 +47,11 @@ struct TrustdView: View {
             VBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("trustd cache")
-                            .font(.system(size: 28, weight: .bold))
-                            .foregroundStyle(VColor.text)
-                        Text("Certificate revocation stores")
-                            .font(.vsMono(10, weight: .medium))
-                            .foregroundStyle(VColor.muted)
-                    }
-                    .padding(.top, 4)
+                    Text("CERTIFICATE REVOCATION STORES")
+                        .font(.vsMono(9.5, weight: .semibold))
+                        .tracking(1.4)
+                        .foregroundStyle(VColor.muted)
+                        .padding(.top, 2)
                     ModHeaderText(text: "iOS caches certificate revocations in two trustd stores: the CRLite database at /private/var/protected/trustd/valid.sqlite3 and OCSP responses at /private/var/protected/trustd/private/ocspcache.sqlite3. Clearing both removes cached revocation entries that can block sideloaded apps; it does not remove mis.db rejections or MobileIdentityData plists.")
 
                     if !access.isReady {
@@ -134,8 +130,6 @@ struct TrustdView: View {
         }
         .navigationTitle("trustd cache")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(VColor.ink, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
         .onAppear { if access.isReady { trustd.refresh() } }
         .onChange(of: access.isReady) { _, ready in
             if ready { trustd.refresh() }

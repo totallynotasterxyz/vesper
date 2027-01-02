@@ -269,9 +269,6 @@ struct ModPresetsView: View {
             VBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("Mod Presets")
-                        .font(.system(size: 28, weight: .semibold, design: .default))
-                        .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Apply curated bundles of UI tweaks and daemon groups in one step, or export and share your current Vesper configuration as portable JSON. MobileGestalt is excluded from presets for safety.")
 
                     if !access.isReady {
@@ -315,8 +312,6 @@ struct ModPresetsView: View {
         }
         .navigationTitle("Mod Presets")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(VColor.ink, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
         .onAppear { store.refreshExport() }
         .onChange(of: access.isReady) { _, _ in store.refreshExport() }
         .fileImporter(isPresented: $showImporter,

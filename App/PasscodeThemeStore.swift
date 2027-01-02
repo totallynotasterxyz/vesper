@@ -443,9 +443,6 @@ struct PasscodeThemeView: View {
             VBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("Passcode Theme")
-                        .font(.system(size: 28, weight: .semibold, design: .default))
-                        .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Replace the Lock Screen keypad glyphs in the TelephonyUI cache. Picked photos are center-cropped to 202×202 pt, written in place, and verified by reading back. Originals are saved under Documents/ModBackups/PasscodeTheme.")
 
                     if !access.isReady {
@@ -596,8 +593,6 @@ struct PasscodeThemeView: View {
         }
         .navigationTitle("Passcode Theme")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(VColor.ink, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
         .onAppear {
             store.refresh()
         }

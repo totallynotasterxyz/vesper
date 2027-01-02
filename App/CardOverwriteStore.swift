@@ -546,9 +546,6 @@ struct CardOverwriteView: View {
             VBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("Card Overwrite")
-                        .font(.system(size: 28, weight: .semibold, design: .default))
-                        .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Replace Wallet card artwork and edit the card-number suffix in pass.json. Originals are copied to Documents/ModBackups/CardOverwrite before the first change; cached Wallet previews are cleared after each edit.")
 
                     if !access.isReady {
@@ -599,8 +596,6 @@ struct CardOverwriteView: View {
         }
         .navigationTitle("Card Overwrite")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(VColor.ink, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
         .onAppear {
             store.refresh()
         }

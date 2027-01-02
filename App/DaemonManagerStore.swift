@@ -229,9 +229,6 @@ struct DaemonManagerView: View {
             VBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("Daemon Manager")
-                        .font(.system(size: 28, weight: .semibold, design: .default))
-                        .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Disable curated groups of launchd services by writing labels into /private/var/db/com.apple.xpc.launchd/disabled.plist. The original plist is backed up once in Documents/ModBackups/Launchd and every write is read back. Reboot to apply; switching a group back on removes its labels.")
 
                     if !access.isReady {
@@ -323,8 +320,6 @@ struct DaemonManagerView: View {
         }
         .navigationTitle("Daemon Manager")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(VColor.ink, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
         .onAppear { if access.isReady { store.refresh() } }
         .onChange(of: access.isReady) { _, ready in if ready { store.refresh() } }
         .alert("Disable \(pendingDisable?.title ?? "daemons")?",

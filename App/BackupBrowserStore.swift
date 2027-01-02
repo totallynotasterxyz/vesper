@@ -301,9 +301,6 @@ struct BackupBrowserView: View {
             VBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("Backups")
-                        .font(.system(size: 28, weight: .semibold, design: .default))
-                        .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Every mod saves the original system file under Documents/ModBackups before writing. This screen only browses and deletes those copies — the live files on the device are not touched here. Restore a mod from its own screen.")
 
                     if let message = store.message {
@@ -370,8 +367,6 @@ struct BackupBrowserView: View {
         }
         .navigationTitle("Backups")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(VColor.ink, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
         .onAppear { store.refresh() }
         .confirmationDialog(
             "Delete this backup?",

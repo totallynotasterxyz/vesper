@@ -327,9 +327,6 @@ struct VarCleanView: View {
             VBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("VarClean")
-                        .font(.system(size: 28, weight: .semibold, design: .default))
-                        .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Scans known jailbreak and tweak leftover paths from lara-f2's VarClean rules. Nothing is selected by default; tick only what you want gone, then clean. Deletion is permanent (no backup).")
 
                     if !access.isReady {
@@ -437,8 +434,6 @@ struct VarCleanView: View {
         }
         .navigationTitle("VarClean")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(VColor.ink, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
         .onAppear {
             store.refresh()
         }

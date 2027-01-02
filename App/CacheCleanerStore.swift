@@ -426,9 +426,6 @@ struct CacheCleanerView: View {
             VBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("Cache Cleaner")
-                        .font(.system(size: 28, weight: .semibold, design: .default))
-                        .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Clears third-party app cache folders under /private/var/mobile/Containers/Data/Application and deletes .ips/.crash reports. Apple system apps are skipped. Nothing is selected by default; clearing a cache keeps the folder and removes only its contents.")
 
                     if !access.isReady {
@@ -482,8 +479,6 @@ struct CacheCleanerView: View {
         }
         .navigationTitle("Cache Cleaner")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(VColor.ink, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
         .onAppear { store.refresh() }
         .onChange(of: access.isReady) { _, _ in store.refresh() }
         .alert("Clear selected items?", isPresented: $showConfirm) {

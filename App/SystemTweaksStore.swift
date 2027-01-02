@@ -1140,9 +1140,6 @@ struct SystemTweaksView: View {
             VBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text("System Tweaks")
-                        .font(.system(size: 28, weight: .semibold, design: .default))
-                        .foregroundStyle(VColor.text)
                     ModHeaderText(text: "File-based tweaks ported from lara-f2's Cyanide port that only edit plist and media files under /var. No kernel memory writes are used, so they are safe under MIE.")
 
                     if !access.isReady {
@@ -1177,8 +1174,6 @@ struct SystemTweaksView: View {
         }
         .navigationTitle("System Tweaks")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(VColor.ink, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
         .onAppear {
             store.refresh()
         }

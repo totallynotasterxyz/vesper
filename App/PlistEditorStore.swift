@@ -338,9 +338,6 @@ struct PlistBrowserView: View {
             VBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("Plist Editor")
-                        .font(.system(size: 28, weight: .semibold, design: .default))
-                        .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Browse and edit preference plists under Mobile Preferences and Managed Preferences. Every first edit saves a verified backup in Documents/ModBackups/PlistEditor and preserves the original plist format.")
 
                     if !access.isReady {
@@ -416,8 +413,6 @@ struct PlistBrowserView: View {
         }
         .navigationTitle("Plist Editor")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(VColor.ink, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
         .onAppear { if access.isReady { store.refreshFiles() } }
         .onChange(of: access.isReady) { _, ready in if ready { store.refreshFiles() } }
         .onReceive(NotificationCenter.default.publisher(for: .vesperBackupsDidChange)) { _ in
@@ -530,8 +525,6 @@ struct PlistDetailView: View {
         }
         .navigationTitle("Keys")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(VColor.ink, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
         .onAppear {
             store.clearBanner()
             store.loadFile(item.id)
@@ -656,10 +649,6 @@ private struct PlistKeyEditorSheet: View {
             ZStack {
                 VBackground()
                 VStack(alignment: .leading, spacing: 14) {
-                    Text(title)
-                        .font(.system(size: 24, weight: .semibold, design: .default))
-                        .foregroundStyle(VColor.text)
-
                     TextField("Key name", text: $key)
                         .disabled(!keyEditable)
                         .textInputAutocapitalization(.never)

@@ -3,72 +3,71 @@ import SwiftUI
 struct ChecksSheet: View {
     @EnvironmentObject private var access: AccessModel
     @EnvironmentObject private var blacklist: BlacklistStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dismiss) private var dismiss
     @State private var items: [CheckItem] = []
     @State private var isRunning = false
     @State private var runGeneration = 0
 
     var body: some View {
-        ZStack {
-            VBackground()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("Checks")
-                            .font(.system(size: 28, weight: .bold))
-                            .foregroundStyle(VColor.text)
-                        Spacer()
-                        Button("Done") { dismiss() }
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(VColor.copper)
-                            .buttonStyle(.plain)
-                            .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
-                    }
-                    .padding(.top, 6)
+        NavigationStack {
+            ZStack {
+                VBackground()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("A read-only snapshot of the device, runtime state and revocation lists. Nothing here changes the device.")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(VColor.muted)
+                            .fixedSize(horizontal: false, vertical: true)
 
-                    Text("A read-only snapshot of the device, runtime state and revocation lists. Nothing here changes the device.")
-                        .font(.system(size: 13))
-                        .foregroundStyle(VColor.muted)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    if items.isEmpty && isRunning {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                                .tint(VColor.copper)
-                            Text("Running checks…")
-                                .font(.vsMono(11.5))
-                                .foregroundStyle(VColor.muted)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .panel(padding: 16)
-                    } else if !items.isEmpty {
-                        VStack(spacing: 0) {
-                            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                                CheckRow(item: item)
-                                if index < items.count - 1 {
-                                    Rectangle()
-                                        .fill(VColor.stroke)
-                                        .frame(height: 1)
+                        if items.isEmpty && isRunning {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                    .tint(VColor.copper)
+                                Text("Running checks…")
+                                    .font(.vsMono(11.5))
+                                    .foregroundStyle(VColor.muted)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .panel(padding: 16)
+                        } else if !items.isEmpty {
+                            VStack(spacing: 0) {
+                                ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                                    CheckRow(item: item)
+                                    if index < items.count - 1 {
+                                        Rectangle()
+                                            .fill(VColor.stroke)
+                                            .frame(height: 1)
+                                    }
                                 }
                             }
+                            .panel(padding: 0)
+                            .transition(.opacity)
                         }
-                        .background(RoundedRectangle(cornerRadius: VMetric.radius, style: .continuous).fill(VColor.panel))
-                        .overlay(RoundedRectangle(cornerRadius: VMetric.radius, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
-                    }
 
-                    ActionButton(title: isRunning ? "Checking…" : "Run checks again",
-                                 icon: "arrow.clockwise",
-                                 filled: false,
-                                 enabled: !isRunning) {
-                        refresh()
+                        ActionButton(title: isRunning ? "Checking…" : "Run checks again",
+                                     icon: "arrow.clockwise",
+                                     filled: false,
+                                     enabled: !isRunning) {
+                            refresh()
+                        }
                     }
+                    .padding(.horizontal, VMetric.gutter)
+                    .padding(.top, 2)
+                    .padding(.bottom, 28)
+                    .animation(reduceMotion ? nil : .vSpring, value: items.count)
                 }
-                .padding(.horizontal, VMetric.gutter)
-                .padding(.bottom, 28)
+                .scrollIndicators(.hidden)
             }
-            .scrollIndicators(.hidden)
+            .navigationTitle("Checks")
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .font(.system(size: 15, weight: .semibold))
+                }
+            }
         }
-        .preferredColorScheme(.dark)
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .onAppear { refresh() }

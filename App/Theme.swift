@@ -21,7 +21,7 @@ enum VMetric {
     static let radiusInner: CGFloat = 10
     static let gutter: CGFloat = 16
     static let panelPadding: CGFloat = 15
-    static let ring: CGFloat = 72
+    static let ring: CGFloat = 84
 }
 
 extension Color {
@@ -39,6 +39,42 @@ extension Color {
 extension Font {
     static func vsMono(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
         .system(size: size, weight: weight, design: .monospaced)
+    }
+}
+
+// MARK: - Motion
+
+extension Animation {
+    static let vSpring = Animation.spring(response: 0.42, dampingFraction: 0.82)
+    static let vSnap = Animation.spring(response: 0.26, dampingFraction: 0.86)
+    static let vSoft = Animation.easeOut(duration: 0.22)
+}
+
+struct VRevealModifier: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let delay: Double
+    @State private var shown = false
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(shown ? 1 : 0)
+            .offset(y: shown || reduceMotion ? 0 : 12)
+            .onAppear {
+                guard !shown else { return }
+                if reduceMotion {
+                    shown = true
+                } else {
+                    withAnimation(.spring(response: 0.46, dampingFraction: 0.86).delay(delay)) {
+                        shown = true
+                    }
+                }
+            }
+    }
+}
+
+extension View {
+    func vReveal(_ index: Int = 0) -> some View {
+        modifier(VRevealModifier(delay: Double(min(index, 4)) * 0.05))
     }
 }
 
@@ -78,12 +114,52 @@ struct PanelModifier: ViewModifier {
                 RoundedRectangle(cornerRadius: VMetric.radius, style: .continuous)
                     .strokeBorder(VColor.stroke, lineWidth: 1)
             )
+            .overlay(
+                RoundedRectangle(cornerRadius: VMetric.radius, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.07), .clear],
+                            startPoint: .top,
+                            endPoint: .center
+                        ),
+                        lineWidth: 1
+                    )
+            )
     }
 }
 
 extension View {
     func panel(padding: CGFloat = VMetric.panelPadding) -> some View {
         modifier(PanelModifier(padding: padding))
+    }
+
+    /// Real system Liquid Glass on iOS 26+, raised surface fallback below.
+    func vGlassControl(cornerRadius: CGFloat = VMetric.radiusInner) -> some View {
+        modifier(VGlassControlModifier(cornerRadius: cornerRadius))
+    }
+}
+
+struct VGlassControlModifier: ViewModifier {
+    var cornerRadius: CGFloat = VMetric.radiusInner
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(
+                .regular,
+                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            )
+        } else {
+            content
+                .background(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(VColor.raised)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(VColor.stroke, lineWidth: 1)
+                )
+        }
     }
 }
 
@@ -122,9 +198,9 @@ struct PressStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? (reduceMotion ? 1 : 0.97) : 1)
-            .opacity(configuration.isPressed ? 0.88 : 1)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed ? (reduceMotion ? 1 : 0.96) : 1)
+            .opacity(configuration.isPressed ? 0.86 : 1)
+            .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.8), value: configuration.isPressed)
     }
 }
 
@@ -211,5 +287,63 @@ struct KeyRow: View {
                 .textSelection(.enabled)
             Spacer(minLength: 0)
         }
+    }
+}
+
+
+struct QuickActionLabel: View {
+    let title: String
+    let icon: String
+    var tint: Color = VColor.text
+    var active: Bool = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: .semibold))
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .foregroundStyle(active ? VColor.copper : tint)
+        .padding(.horizontal, 6)
+        .frame(maxWidth: .infinity, minHeight: 44)
+        .contentShape(Rectangle())
+    }
+}
+
+struct VStatTile: View {
+    let label: String
+    let value: String
+    var detail: String? = nil
+    var tint: Color = VColor.text
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label.uppercased())
+                .font(.vsMono(9, weight: .semibold))
+                .tracking(1.1)
+                .foregroundStyle(VColor.muted)
+                .lineLimit(1)
+            Text(value)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(tint)
+                .lineLimit(2)
+                .minimumScaleFactor(0.72)
+                .multilineTextAlignment(.leading)
+            if let detail {
+                Text(detail)
+                    .font(.vsMono(9.5, weight: .medium))
+                    .foregroundStyle(VColor.muted)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, minHeight: 86, alignment: .topLeading)
+        .background(RoundedRectangle(cornerRadius: VMetric.radiusInner, style: .continuous).fill(VColor.inset))
+        .overlay(RoundedRectangle(cornerRadius: VMetric.radiusInner, style: .continuous).strokeBorder(VColor.stroke.opacity(0.8), lineWidth: 1))
+        .accessibilityElement(children: .combine)
     }
 }

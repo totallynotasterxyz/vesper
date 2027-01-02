@@ -333,9 +333,6 @@ struct RingtoneManagerView: View {
             VBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("Ringtones")
-                        .font(.system(size: 28, weight: .semibold, design: .default))
-                        .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Import custom AAC .m4r or .m4a tones from Files directly into iOS's ringtone library. Originals of Ringtones.plist are backed up in Documents/ModBackups/Ringtones.")
 
                     if !access.isReady {
@@ -433,8 +430,6 @@ struct RingtoneManagerView: View {
         }
         .navigationTitle("Ringtones")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(VColor.ink, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
         .onAppear { store.refresh() }
         .onDisappear { store.stopPreview() }
         .onChange(of: access.isReady) { _, _ in store.refresh() }

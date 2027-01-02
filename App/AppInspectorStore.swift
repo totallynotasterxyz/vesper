@@ -378,9 +378,6 @@ struct AppInspectorView: View {
             VBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("Apps & Profiles")
-                        .font(.system(size: 28, weight: .semibold, design: .default))
-                        .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Inspects sideloaded app bundles, embedded provisioning profiles, expiry countdowns, entitlements, and container sizes. Supports per-app validation xattr removal and cache clearing.")
 
                     if !access.isReady {
@@ -452,8 +449,6 @@ struct AppInspectorView: View {
         }
         .navigationTitle("Apps & Profiles")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(VColor.ink, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
         .onAppear { if access.isReady { store.refresh() } }
         .onChange(of: access.isReady) { _, ready in if ready { store.refresh() } }
     }
@@ -525,10 +520,6 @@ struct AppInspectorDetailView: View {
             if let app {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        Text(app.name)
-                            .font(.system(size: 26, weight: .semibold, design: .default))
-                            .foregroundStyle(VColor.text)
-
                         ModBanner(message: store.banner, isError: store.bannerIsError)
 
                         VStack(spacing: 9) {
@@ -639,7 +630,5 @@ struct AppInspectorDetailView: View {
         }
         .navigationTitle(app?.name ?? "App Detail")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(VColor.ink, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
     }
 }

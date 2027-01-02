@@ -2,7 +2,7 @@ import SwiftUI
 
 // MARK: - Root mods list
 
-struct ModsSheet: View {
+struct ModsTab: View {
     @EnvironmentObject private var access: AccessModel
     @EnvironmentObject private var misdb: MisDBStore
     @EnvironmentObject private var trustd: TrustdStore
@@ -17,7 +17,6 @@ struct ModsSheet: View {
     @EnvironmentObject private var cacheCleaner: CacheCleanerStore
     @EnvironmentObject private var deviceInfo: DeviceInfoStore
     @EnvironmentObject private var backupBrowser: BackupBrowserStore
-    @Environment(\.dismiss) private var dismiss
     @State private var query = ""
 
     private var trimmedQuery: String {
@@ -67,17 +66,11 @@ struct ModsSheet: View {
             ZStack {
                 VBackground()
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Mods")
-                                .font(.system(size: 28, weight: .bold))
-                                .foregroundStyle(VColor.text)
-                            Text("Sandbox-escape tools and system overrides. Every edit backs up the original to Documents/ModBackups first; root-owned files are handed to mobile through Terminus.")
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(VColor.muted)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(.top, 4)
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text("Sandbox-escape tools and system overrides. Every edit backs up the original to Documents/ModBackups first; root-owned files are handed to mobile through Terminus.")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(VColor.muted)
+                            .fixedSize(horizontal: false, vertical: true)
 
                         if !access.isReady {
                             InsetNote(icon: "lock.fill",
@@ -126,25 +119,14 @@ struct ModsSheet: View {
                             .padding(.top, 2)
                     }
                     .padding(.horizontal, VMetric.gutter)
-                    .padding(.top, 12)
-                    .padding(.bottom, 40)
+                    .padding(.top, 2)
+                    .padding(.bottom, 32)
                 }
                 .scrollIndicators(.hidden)
             }
             .navigationTitle("Mods")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(VColor.copper)
-                        .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
-                }
-            }
-            .toolbarBackground(VColor.ink, for: .navigationBar)
-            .toolbarBackground(.visible, for: .navigationBar)
+            .navigationBarTitleDisplayMode(.large)
         }
-        .preferredColorScheme(.dark)
         .onAppear {
             // Refresh lightweight hub badge stores only; heavy filesystem/image
             // tools scan lazily when opened to avoid an 11-store launch storm.
@@ -155,7 +137,6 @@ struct ModsSheet: View {
             backupBrowser.refresh()
         }
         .onChange(of: access.isReady) { _, ready in
-            if ready { MisDBLocations.invalidateDiscoveryCache() }
             misdb.refresh()
             if ready { trustd.refresh() }
             prefs.refresh()
@@ -669,11 +650,12 @@ struct ModsSheet: View {
 
     @ViewBuilder
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 8) {
             VSectionLabel(title: title, tint: VColor.muted)
-            VStack(spacing: 6) {
+            VStack(spacing: 0) {
                 content()
             }
+            .panel(padding: 0)
         }
     }
 
@@ -760,17 +742,13 @@ struct ModRow: View {
     var body: some View {
         HStack(alignment: .center, spacing: 11) {
             ZStack {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(VColor.raised)
                 Image(systemName: icon)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(locked ? VColor.muted : VColor.copper)
             }
-            .frame(width: 34, height: 34)
-            .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(VColor.stroke, lineWidth: 1)
-            )
+            .frame(width: 32, height: 32)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -782,7 +760,7 @@ struct ModRow: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.leading)
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: 4)
             if let badge {
                 Text(badge)
                     .font(.vsMono(9.5, weight: .semibold))
@@ -797,24 +775,35 @@ struct ModRow: View {
                 .font(.system(size: 10.5, weight: .bold))
                 .foregroundStyle(VColor.muted.opacity(0.7))
         }
-        .padding(11)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: VMetric.radius, style: .continuous).fill(VColor.panel))
-        .overlay(RoundedRectangle(cornerRadius: VMetric.radius, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(VColor.stroke.opacity(0.7))
+                .frame(height: 0.75)
+                .padding(.leading, 55)
+                .padding(.trailing, 12)
+        }
         .contentShape(Rectangle())
     }
 }
 
 struct ModBanner: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let message: String?
     let isError: Bool
 
     var body: some View {
-        if let message {
-            InsetNote(icon: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
-                      tint: isError ? VColor.danger : VColor.signal,
-                      text: message)
+        Group {
+            if let message {
+                InsetNote(icon: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+                          tint: isError ? VColor.danger : VColor.signal,
+                          text: message)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
         }
+        .animation(reduceMotion ? nil : .vSpring, value: message)
     }
 }
 
@@ -855,9 +844,6 @@ struct PrefsFileView: View {
             VBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text(def.title)
-                        .font(.system(size: 28, weight: .semibold, design: .default))
-                        .foregroundStyle(VColor.text)
                     ModHeaderText(text: def.subtitle)
 
                     if !access.isReady {
@@ -994,8 +980,6 @@ struct PrefsFileView: View {
         }
         .navigationTitle(def.title)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(VColor.ink, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
         .onAppear {
             query = ""
             prefs.refresh(fileID: fileID)
@@ -1033,6 +1017,7 @@ struct PrefsFileView: View {
 }
 
 struct PrefToggleRow: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let toggle: PrefToggleDef
     @Binding var isOn: Bool
     let disabled: Bool
@@ -1063,8 +1048,9 @@ struct PrefToggleRow: View {
                 .accessibilityLabel(toggle.title)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .opacity(disabled ? 0.55 : 1)
+        .padding(.vertical, 12)
+        .opacity(disabled ? 0.5 : 1)
+        .animation(reduceMotion ? nil : .vSnap, value: isOn)
     }
 }
 
@@ -1104,9 +1090,6 @@ struct MisDBView: View {
             VBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("Mis.db bypass")
-                        .font(.system(size: 28, weight: .semibold, design: .default))
-                        .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Since iOS 26, revocation and expiry live in mis.db instead of the MobileIdentityData plists. Vesper scans every accessible mis.db location, reads each database schema, and generates SQLite triggers for the tables and columns that actually exist.")
 
                     if !access.isReady {
@@ -1210,8 +1193,6 @@ struct MisDBView: View {
         }
         .navigationTitle("Mis.db bypass")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(VColor.ink, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
         .onAppear {
             misdb.refresh()
             relatedRefreshToken += 1
@@ -1404,9 +1385,6 @@ struct LaunchdView: View {
             VBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("OTA & Screen Time")
-                        .font(.system(size: 28, weight: .semibold, design: .default))
-                        .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Adds daemon labels to launchd's disabled.plist. launchd reads the list at boot, so a reboot is required for either switch to take effect.")
 
                     if !access.isReady {
@@ -1484,8 +1462,6 @@ struct LaunchdView: View {
         }
         .navigationTitle("OTA & Screen Time")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(VColor.ink, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
         .onAppear { launchd.refresh() }
         .onChange(of: access.isReady) { _, _ in launchd.refresh() }
         .onReceive(NotificationCenter.default.publisher(for: .vesperBackupsDidChange)) { _ in
@@ -1520,9 +1496,6 @@ struct AppLimitView: View {
             VBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("App install limit")
-                        .font(.system(size: 28, weight: .semibold, design: .default))
-                        .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Sideloaded apps signed with a free profile get com.apple.installd.validatedByFreeProfile on the main .app bundle and any embedded .appex extensions. Removing the attribute across all marked bundles and extensions in one batched ownership pass clears the free-profile counter.")
 
                     if !access.isReady {
@@ -1633,8 +1606,6 @@ struct AppLimitView: View {
         }
         .navigationTitle("App install limit")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(VColor.ink, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
         .onAppear {
             if access.isReady { appLimit.refresh() }
         }
@@ -1691,9 +1662,6 @@ struct SpringBoardQuickSheet: View {
                 VBackground()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        Text("SpringBoard")
-                            .font(.system(size: 32, weight: .semibold, design: .default))
-                            .foregroundStyle(VColor.text)
                         ModHeaderText(text: "File-based SpringBoard, Liquid Glass, Dock, Control Center, and Lock Screen preferences. Every edit backs up the original plist under Documents/ModBackups first.")
 
                         if !access.isReady {
@@ -1720,12 +1688,9 @@ struct SpringBoardQuickSheet: View {
                         )
 
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("FULL SPRINGBOARD TOOLS")
-                                .font(.vsMono(10, weight: .semibold))
-                                .tracking(1.6)
-                                .foregroundStyle(VColor.muted)
-                                .padding(.leading, 4)
+                            VSectionLabel(title: "Full SpringBoard tools", tint: VColor.muted)
 
+                            VStack(spacing: 0) {
                             NavigationLink { PrefsFileView(fileID: PrefFiles.springBoard.id) } label: {
                                 ModRow(icon: PrefFiles.springBoard.icon,
                                        title: "All SpringBoard switches",
@@ -1760,28 +1725,25 @@ struct SpringBoardQuickSheet: View {
                                        detail: "Set Lock Screen idle floor or rebuild FrontBoard applicationState.db.",
                                        locked: !access.isReady)
                             }.buttonStyle(.plain)
+                            }
+                            .panel(padding: 0)
                         }
                     }
                     .padding(.horizontal, VMetric.gutter)
-                    .padding(.top, 12)
-                    .padding(.bottom, 40)
+                    .padding(.top, 2)
+                    .padding(.bottom, 32)
                 }
                 .scrollIndicators(.hidden)
             }
             .navigationTitle("SpringBoard")
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(VColor.copper)
-                        .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
                 }
             }
-            .toolbarBackground(VColor.ink, for: .navigationBar)
-            .toolbarBackground(.visible, for: .navigationBar)
         }
-        .preferredColorScheme(.dark)
         .onAppear {
             prefs.refresh(fileID: PrefFiles.springBoard.id)
             prefs.refresh(fileID: PrefFiles.global.id)
@@ -1795,11 +1757,7 @@ struct SpringBoardQuickSheet: View {
     @ViewBuilder
     private func quickGroup(title: String, fileID: String, state: PrefFileState, toggles: [PrefToggleDef]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title)
-                .font(.vsMono(10, weight: .semibold))
-                .tracking(1.6)
-                .foregroundStyle(VColor.muted)
-                .padding(.leading, 4)
+            VSectionLabel(title: title, tint: VColor.muted)
 
             VStack(spacing: 0) {
                 ForEach(Array(toggles.enumerated()), id: \.element.id) { index, toggle in

@@ -68,13 +68,16 @@ struct ModsSheet: View {
                 VBackground()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
-                        Text("Mods")
-                            .font(.system(size: 34, weight: .semibold, design: .rounded))
-                            .foregroundStyle(VColor.text)
-                        Text("Tweaks use the sandbox escape and, when a system file is root-owned or immutable, hand that file to mobile through Terminus APFS ownership before writing. Every edit saves the original to Documents/ModBackups first; ownership changes are logged in Documents/terminus_owned.txt.")
-                            .font(.system(size: 13))
-                            .foregroundStyle(VColor.muted)
-                            .fixedSize(horizontal: false, vertical: true)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Mods")
+                                .font(.system(size: 28, weight: .bold))
+                                .foregroundStyle(VColor.text)
+                            Text("Sandbox-escape tools and system overrides. Every edit backs up the original to Documents/ModBackups first; root-owned files are handed to mobile through Terminus.")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(VColor.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.top, 4)
 
                         if !access.isReady {
                             InsetNote(icon: "lock.fill",
@@ -107,8 +110,8 @@ struct ModsSheet: View {
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
-                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.panel))
-                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+                        .background(RoundedRectangle(cornerRadius: VMetric.radiusInner, style: .continuous).fill(VColor.inset))
+                        .overlay(RoundedRectangle(cornerRadius: VMetric.radiusInner, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
 
                         if trimmedQuery.isEmpty {
                             allSections
@@ -118,7 +121,7 @@ struct ModsSheet: View {
 
                         Text("New to Vesper? The Mods hub combines file-based UI, preference, daemon, Wallet, Passcode, Ringtone, Plist Editor, App Inspector, Mod Presets, Cache Cleaner, VarClean, and Mis.db tools for iOS 27.")
                             .font(.system(size: 12))
-                            .foregroundStyle(VColor.muted.opacity(0.85))
+                            .foregroundStyle(VColor.muted)
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.top, 2)
                     }
@@ -133,7 +136,7 @@ struct ModsSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
-                        .font(.system(size: 15, weight: .semibold, design: .rounded))
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(VColor.copper)
                         .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
                 }
@@ -666,13 +669,9 @@ struct ModsSheet: View {
 
     @ViewBuilder
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title.uppercased())
-                .font(.vsMono(10, weight: .semibold))
-                .tracking(1.8)
-                .foregroundStyle(VColor.muted)
-                .padding(.leading, 4)
-            VStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 7) {
+            VSectionLabel(title: title, tint: VColor.muted)
+            VStack(spacing: 6) {
                 content()
             }
         }
@@ -759,20 +758,24 @@ struct ModRow: View {
     var locked: Bool = false
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
+        HStack(alignment: .center, spacing: 11) {
             ZStack {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(VColor.raised)
                 Image(systemName: icon)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(locked ? VColor.muted : VColor.copper)
             }
-            .frame(width: 36, height: 36)
+            .frame(width: 34, height: 34)
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(VColor.stroke, lineWidth: 1)
+            )
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: 15, weight: .semibold, design: .rounded))
-                    .foregroundStyle(VColor.text)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(locked ? VColor.muted : VColor.text)
                 Text(detail)
                     .font(.system(size: 12))
                     .foregroundStyle(VColor.muted)
@@ -785,18 +788,19 @@ struct ModRow: View {
                     .font(.vsMono(9.5, weight: .semibold))
                     .foregroundStyle(badgeTint)
                     .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 3)
                     .background(Capsule().fill(badgeTint.opacity(0.13)))
                     .overlay(Capsule().strokeBorder(badgeTint.opacity(0.35), lineWidth: 1))
+                    .lineLimit(1)
             }
             Image(systemName: "chevron.right")
-                .font(.system(size: 11, weight: .bold))
+                .font(.system(size: 10.5, weight: .bold))
                 .foregroundStyle(VColor.muted.opacity(0.7))
         }
-        .padding(12)
+        .padding(11)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(VColor.panel))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: VMetric.radius, style: .continuous).fill(VColor.panel))
+        .overlay(RoundedRectangle(cornerRadius: VMetric.radius, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
         .contentShape(Rectangle())
     }
 }
@@ -852,7 +856,7 @@ struct PrefsFileView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(def.title)
-                        .font(.system(size: 28, weight: .semibold, design: .rounded))
+                        .font(.system(size: 28, weight: .semibold, design: .default))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: def.subtitle)
 
@@ -977,7 +981,7 @@ struct PrefsFileView: View {
                             .textSelection(.enabled)
                         Text("Edits overwrite the plist in place. The original is kept in Documents/ModBackups/Prefs. Reboot the device after applying.")
                             .font(.system(size: 12))
-                            .foregroundStyle(VColor.muted.opacity(0.85))
+                            .foregroundStyle(VColor.muted)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.top, 2)
@@ -1038,7 +1042,7 @@ struct PrefToggleRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
                     Text(toggle.title)
-                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                        .font(.system(size: 14, weight: .semibold, design: .default))
                         .foregroundStyle(VColor.text)
                     if toggle.risky {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -1101,7 +1105,7 @@ struct MisDBView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Mis.db bypass")
-                        .font(.system(size: 28, weight: .semibold, design: .rounded))
+                        .font(.system(size: 28, weight: .semibold, design: .default))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Since iOS 26, revocation and expiry live in mis.db instead of the MobileIdentityData plists. Vesper scans every accessible mis.db location, reads each database schema, and generates SQLite triggers for the tables and columns that actually exist.")
 
@@ -1401,7 +1405,7 @@ struct LaunchdView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("OTA & Screen Time")
-                        .font(.system(size: 28, weight: .semibold, design: .rounded))
+                        .font(.system(size: 28, weight: .semibold, design: .default))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Adds daemon labels to launchd's disabled.plist. launchd reads the list at boot, so a reboot is required for either switch to take effect.")
 
@@ -1464,11 +1468,11 @@ struct LaunchdView: View {
                         ModHeaderText(text: "Screen Time disables com.apple.ScreenTimeAgent and com.apple.UsageTrackingAgent, and backs up ScreenTimeAgent.plist under Documents/ModBackups/ScreenTime before removing it. Re-enabling restores the plist and removes the labels.")
                         Text(LaunchdOps.disabledPath)
                             .font(.vsMono(9.5))
-                            .foregroundStyle(VColor.muted.opacity(0.85))
+                            .foregroundStyle(VColor.muted)
                             .textSelection(.enabled)
                         Text("Original plist saved to Documents/ModBackups/Launchd.")
                             .font(.system(size: 12))
-                            .foregroundStyle(VColor.muted.opacity(0.85))
+                            .foregroundStyle(VColor.muted)
                     }
                     .padding(.top, 2)
                 }
@@ -1517,7 +1521,7 @@ struct AppLimitView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("App install limit")
-                        .font(.system(size: 28, weight: .semibold, design: .rounded))
+                        .font(.system(size: 28, weight: .semibold, design: .default))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Sideloaded apps signed with a free profile get com.apple.installd.validatedByFreeProfile on the main .app bundle and any embedded .appex extensions. Removing the attribute across all marked bundles and extensions in one batched ownership pass clears the free-profile counter.")
 
@@ -1542,7 +1546,7 @@ struct AppLimitView: View {
                                     HStack(alignment: .center, spacing: 10) {
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(app.name)
-                                                .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                                .font(.system(size: 14, weight: .semibold, design: .default))
                                                 .foregroundStyle(VColor.text)
                                             Text(app.bundleID)
                                                 .font(.vsMono(10.5))
@@ -1550,7 +1554,7 @@ struct AppLimitView: View {
                                                 .lineLimit(1)
                                             Text("\(app.ownerSummary)\(app.pluginPaths.isEmpty ? "" : " · \(app.pluginPaths.count) ext (\(app.markedPluginPaths.count) marked)")")
                                                 .font(.vsMono(9.5))
-                                                .foregroundStyle(VColor.muted.opacity(0.85))
+                                                .foregroundStyle(VColor.muted)
                                                 .lineLimit(1)
                                         }
                                         Spacer(minLength: 4)
@@ -1688,7 +1692,7 @@ struct SpringBoardQuickSheet: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         Text("SpringBoard")
-                            .font(.system(size: 32, weight: .semibold, design: .rounded))
+                            .font(.system(size: 32, weight: .semibold, design: .default))
                             .foregroundStyle(VColor.text)
                         ModHeaderText(text: "File-based SpringBoard, Liquid Glass, Dock, Control Center, and Lock Screen preferences. Every edit backs up the original plist under Documents/ModBackups first.")
 
@@ -1769,7 +1773,7 @@ struct SpringBoardQuickSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
-                        .font(.system(size: 15, weight: .semibold, design: .rounded))
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(VColor.copper)
                         .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
                 }

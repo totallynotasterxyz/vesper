@@ -444,7 +444,7 @@ struct PasscodeThemeView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Passcode Theme")
-                        .font(.system(size: 28, weight: .semibold, design: .rounded))
+                        .font(.system(size: 28, weight: .semibold, design: .default))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Replace the Lock Screen keypad glyphs in the TelephonyUI cache. Picked photos are center-cropped to 202×202 pt, written in place, and verified by reading back. Originals are saved under Documents/ModBackups/PasscodeTheme.")
 
@@ -483,7 +483,7 @@ struct PasscodeThemeView: View {
                                             .padding(4)
                                     } else {
                                         Text(digit)
-                                            .font(.system(size: 18, weight: .semibold, design: .rounded))
+                                            .font(.system(size: 18, weight: .semibold, design: .default))
                                             .foregroundStyle(VColor.muted)
                                     }
                                 }
@@ -520,7 +520,7 @@ struct PasscodeThemeView: View {
                                                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                             } else {
                                                 Text(key)
-                                                    .font(.system(size: 22, weight: .semibold, design: .rounded))
+                                                    .font(.system(size: 22, weight: .semibold, design: .default))
                                                     .foregroundStyle(VColor.muted)
                                             }
                                         }

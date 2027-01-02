@@ -47,9 +47,15 @@ struct TrustdView: View {
             VBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("trustd cache")
-                        .font(.system(size: 28, weight: .semibold, design: .rounded))
-                        .foregroundStyle(VColor.text)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("trustd cache")
+                            .font(.system(size: 28, weight: .bold))
+                            .foregroundStyle(VColor.text)
+                        Text("Certificate revocation stores")
+                            .font(.vsMono(10, weight: .medium))
+                            .foregroundStyle(VColor.muted)
+                    }
+                    .padding(.top, 4)
                     ModHeaderText(text: "iOS caches certificate revocations in two trustd stores: the CRLite database at /private/var/protected/trustd/valid.sqlite3 and OCSP responses at /private/var/protected/trustd/private/ocspcache.sqlite3. Clearing both removes cached revocation entries that can block sideloaded apps; it does not remove mis.db rejections or MobileIdentityData plists.")
 
                     if !access.isReady {
@@ -107,15 +113,15 @@ struct TrustdView: View {
                         ModHeaderText(text: "• Triggers in mis.db are untouched by this screen, and trustd revocation policy itself is not modified.")
                         Text(TrustdPaths.main)
                             .font(.vsMono(9.5))
-                            .foregroundStyle(VColor.muted.opacity(0.75))
+                            .foregroundStyle(VColor.muted)
                             .textSelection(.enabled)
                         Text(TrustdPaths.ocspMain)
                             .font(.vsMono(9.5))
-                            .foregroundStyle(VColor.muted.opacity(0.75))
+                            .foregroundStyle(VColor.muted)
                             .textSelection(.enabled)
                         Text(TrustdPaths.directory)
                             .font(.vsMono(9.5))
-                            .foregroundStyle(VColor.muted.opacity(0.75))
+                            .foregroundStyle(VColor.muted)
                             .textSelection(.enabled)
                     }
                     .padding(.top, 2)
@@ -243,7 +249,7 @@ struct TrustdView: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(VColor.panel))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: VMetric.radius, style: .continuous).fill(VColor.panel))
+        .overlay(RoundedRectangle(cornerRadius: VMetric.radius, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
     }
 }

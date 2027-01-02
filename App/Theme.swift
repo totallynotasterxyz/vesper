@@ -3,25 +3,25 @@ import SwiftUI
 // MARK: - Tokens
 
 enum VColor {
-    static let ink = Color(hex: 0x0B0D10)
-    static let panel = Color(hex: 0x15191E)
-    static let raised = Color(hex: 0x1F252C)
-    static let inset = Color(hex: 0x0F1216)
-    static let stroke = Color(hex: 0x2A323B)
+    static let ink = Color(hex: 0x0A0C10)
+    static let panel = Color(hex: 0x14181E)
+    static let raised = Color(hex: 0x1E242C)
+    static let inset = Color(hex: 0x0E1116)
+    static let stroke = Color(hex: 0x29323C)
     static let text = Color(hex: 0xF2F5F8)
-    static let muted = Color(hex: 0x8D98A5)
-    static let copper = Color(hex: 0x4C9AFF)
-    static let signal = Color(hex: 0x4CD97B)
-    static let danger = Color(hex: 0xFF5A5A)
+    static let muted = Color(hex: 0x95A2B0)
+    static let copper = Color(hex: 0x3D9BFF)
+    static let signal = Color(hex: 0x35D07F)
+    static let danger = Color(hex: 0xFF5D5D)
     static let info = Color(hex: 0x6FB6FF)
 }
 
 enum VMetric {
-    static let radius: CGFloat = 16
-    static let radiusInner: CGFloat = 12
+    static let radius: CGFloat = 14
+    static let radiusInner: CGFloat = 10
     static let gutter: CGFloat = 16
-    static let panelPadding: CGFloat = 16
-    static let ring: CGFloat = 74
+    static let panelPadding: CGFloat = 15
+    static let ring: CGFloat = 72
 }
 
 extension Color {
@@ -47,7 +47,7 @@ extension Font {
 struct VBackground: View {
     var body: some View {
         LinearGradient(
-            colors: [VColor.ink, Color(hex: 0x0E1115)],
+            colors: [Color(hex: 0x0B0E12), VColor.ink],
             startPoint: .top,
             endPoint: .bottom
         )
@@ -66,7 +66,13 @@ struct PanelModifier: ViewModifier {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: VMetric.radius, style: .continuous)
-                    .fill(VColor.panel)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(hex: 0x171C22), Color(hex: 0x12161B)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
             )
             .overlay(
                 RoundedRectangle(cornerRadius: VMetric.radius, style: .continuous)
@@ -78,6 +84,34 @@ struct PanelModifier: ViewModifier {
 extension View {
     func panel(padding: CGFloat = VMetric.panelPadding) -> some View {
         modifier(PanelModifier(padding: padding))
+    }
+}
+
+/// Small technical section label used above and inside panels.
+struct VSectionLabel: View {
+    let title: String
+    var tint: Color = VColor.muted
+    var trailing: String? = nil
+    var trailingTint: Color = VColor.muted
+
+    var body: some View {
+        HStack(spacing: 8) {
+            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                .fill(tint)
+                .frame(width: 3, height: 11)
+            Text(title.uppercased())
+                .font(.vsMono(10, weight: .semibold))
+                .tracking(1.5)
+                .foregroundStyle(tint)
+            Spacer(minLength: 4)
+            if let trailing {
+                Text(trailing.uppercased())
+                    .font(.vsMono(9.5, weight: .semibold))
+                    .tracking(1.0)
+                    .foregroundStyle(trailingTint)
+                    .lineLimit(1)
+            }
+        }
     }
 }
 
@@ -110,7 +144,7 @@ struct ActionButton: View {
                 Image(systemName: icon)
                     .font(.system(size: 13, weight: .semibold))
                 Text(title)
-                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .font(.system(size: 15, weight: .semibold))
                     .multilineTextAlignment(.center)
             }
             .foregroundStyle(filled ? VColor.ink : VColor.text)
@@ -124,7 +158,7 @@ struct ActionButton: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: VMetric.radiusInner, style: .continuous)
-                    .strokeBorder(filled ? Color.clear : VColor.stroke, lineWidth: 1)
+                    .strokeBorder(filled ? Color.black.opacity(0.12) : VColor.stroke, lineWidth: 1)
             )
         }
         .buttonStyle(PressStyle())
@@ -142,11 +176,11 @@ struct TagPill: View {
     var body: some View {
         Text(text)
             .font(.vsMono(10, weight: .semibold))
-            .tracking(1.0)
+            .tracking(0.9)
             .textCase(.uppercase)
             .foregroundStyle(tint)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
             .background(
                 Capsule().fill(tint.opacity(0.14))
             )

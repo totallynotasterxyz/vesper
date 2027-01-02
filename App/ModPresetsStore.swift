@@ -270,7 +270,7 @@ struct ModPresetsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Mod Presets")
-                        .font(.system(size: 28, weight: .semibold, design: .rounded))
+                        .font(.system(size: 28, weight: .semibold, design: .default))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Apply curated bundles of UI tweaks and daemon groups in one step, or export and share your current Vesper configuration as portable JSON. MobileGestalt is excluded from presets for safety.")
 
@@ -363,7 +363,7 @@ struct ModPresetsView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(preset.name)
-                    .font(.system(size: 16, weight: .semibold, design: .rounded))
+                    .font(.system(size: 16, weight: .semibold, design: .default))
                     .foregroundStyle(VColor.text)
                 Spacer()
                 TagPill(text: "\(preset.totalToggleCount + preset.disabledDaemonGroups.count) rules", tint: VColor.copper)
@@ -393,7 +393,7 @@ private struct PresetPreviewSheet: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         Text(preset.name)
-                            .font(.system(size: 24, weight: .semibold, design: .rounded))
+                            .font(.system(size: 24, weight: .semibold, design: .default))
                             .foregroundStyle(VColor.text)
                         ModHeaderText(text: preset.summary)
 

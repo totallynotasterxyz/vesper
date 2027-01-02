@@ -427,7 +427,7 @@ struct CacheCleanerView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Cache Cleaner")
-                        .font(.system(size: 28, weight: .semibold, design: .rounded))
+                        .font(.system(size: 28, weight: .semibold, design: .default))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Clears third-party app cache folders under /private/var/mobile/Containers/Data/Application and deletes .ips/.crash reports. Apple system apps are skipped. Nothing is selected by default; clearing a cache keeps the folder and removes only its contents.")
 
@@ -507,7 +507,7 @@ struct CacheCleanerView: View {
                     Button(store.allCacheSelected ? "Deselect all" : "Select all") {
                         store.selectAllCache()
                     }
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .font(.system(size: 12, weight: .semibold, design: .default))
                     .foregroundStyle(VColor.copper)
                     .disabled(!access.isReady || store.isBusy)
                 }
@@ -546,7 +546,7 @@ struct CacheCleanerView: View {
                     Button(store.allLogsSelected ? "Deselect all" : "Select all") {
                         store.selectAllLogs()
                     }
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .font(.system(size: 12, weight: .semibold, design: .default))
                     .foregroundStyle(VColor.copper)
                     .disabled(!access.isReady || store.isBusy)
                 }
@@ -590,7 +590,7 @@ struct CacheCleanerView: View {
                     .foregroundStyle(isSelected ? VColor.danger : VColor.muted)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.title)
-                        .font(.system(size: 13, weight: .medium, design: .rounded))
+                        .font(.system(size: 13, weight: .medium, design: .default))
                         .foregroundStyle(item.canSelect ? VColor.text : VColor.muted)
                         .lineLimit(1)
                     Text(subtitle)

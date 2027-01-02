@@ -1141,7 +1141,7 @@ struct SystemTweaksView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     Text("System Tweaks")
-                        .font(.system(size: 28, weight: .semibold, design: .rounded))
+                        .font(.system(size: 28, weight: .semibold, design: .default))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "File-based tweaks ported from lara-f2's Cyanide port that only edit plist and media files under /var. No kernel memory writes are used, so they are safe under MIE.")
 
@@ -1380,7 +1380,7 @@ struct SystemTweaksView: View {
                 }
                 .frame(width: 32, height: 32)
                 Text(title)
-                    .font(.system(size: 16, weight: .semibold, design: .rounded))
+                    .font(.system(size: 16, weight: .semibold, design: .default))
                     .foregroundStyle(VColor.text)
             }
             ModHeaderText(text: subtitle)
@@ -1395,7 +1395,7 @@ struct SystemTweaksView: View {
     private func stepperRow(_ title: String, value: Binding<Int>, range: ClosedRange<Int>) -> some View {
         HStack {
             Text(title)
-                .font(.system(size: 13, weight: .medium, design: .rounded))
+                .font(.system(size: 13, weight: .medium, design: .default))
                 .foregroundStyle(VColor.text)
             Spacer(minLength: 8)
             Stepper(value: value, in: range) {

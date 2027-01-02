@@ -15,11 +15,11 @@ struct ChecksSheet: View {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack(alignment: .firstTextBaseline) {
                         Text("Checks")
-                            .font(.system(size: 30, weight: .semibold, design: .rounded))
+                            .font(.system(size: 28, weight: .bold))
                             .foregroundStyle(VColor.text)
                         Spacer()
                         Button("Done") { dismiss() }
-                            .font(.system(size: 15, weight: .semibold, design: .rounded))
+                            .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(VColor.copper)
                             .buttonStyle(.plain)
                             .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
@@ -52,8 +52,8 @@ struct ChecksSheet: View {
                                 }
                             }
                         }
-                        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(VColor.panel))
-                        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+                        .background(RoundedRectangle(cornerRadius: VMetric.radius, style: .continuous).fill(VColor.panel))
+                        .overlay(RoundedRectangle(cornerRadius: VMetric.radius, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
                     }
 
                     ActionButton(title: isRunning ? "Checking…" : "Run checks again",
@@ -105,7 +105,7 @@ struct CheckRow: View {
                 .padding(.top, 1)
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.title)
-                    .font(.system(size: 14.5, weight: .semibold, design: .rounded))
+                    .font(.system(size: 14.5, weight: .semibold, design: .default))
                     .foregroundStyle(VColor.text)
                 Text(item.detail)
                     .font(.system(size: 12.5))

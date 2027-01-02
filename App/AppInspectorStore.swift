@@ -379,7 +379,7 @@ struct AppInspectorView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Apps & Profiles")
-                        .font(.system(size: 28, weight: .semibold, design: .rounded))
+                        .font(.system(size: 28, weight: .semibold, design: .default))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Inspects sideloaded app bundles, embedded provisioning profiles, expiry countdowns, entitlements, and container sizes. Supports per-app validation xattr removal and cache clearing.")
 
@@ -476,7 +476,7 @@ struct AppInspectorView: View {
             .frame(width: 34, height: 34)
             VStack(alignment: .leading, spacing: 2) {
                 Text(app.name)
-                    .font(.system(size: 14.5, weight: .semibold, design: .rounded))
+                    .font(.system(size: 14.5, weight: .semibold, design: .default))
                     .foregroundStyle(VColor.text)
                 Text(app.bundleID)
                     .font(.vsMono(10))
@@ -526,7 +526,7 @@ struct AppInspectorDetailView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         Text(app.name)
-                            .font(.system(size: 26, weight: .semibold, design: .rounded))
+                            .font(.system(size: 26, weight: .semibold, design: .default))
                             .foregroundStyle(VColor.text)
 
                         ModBanner(message: store.banner, isError: store.bannerIsError)

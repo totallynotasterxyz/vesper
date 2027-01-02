@@ -146,9 +146,14 @@ struct ContentView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 8) {
-                Text("Vesper")
-                    .font(.system(size: 30, weight: .bold, design: .rounded))
-                    .foregroundStyle(VColor.text)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Vesper")
+                        .font(.system(size: 28, weight: .bold))
+                        .foregroundStyle(VColor.text)
+                    Text("v\(AccessModel.appVersion)")
+                        .font(.vsMono(10, weight: .medium))
+                        .foregroundStyle(VColor.muted)
+                }
                 Spacer()
                 if access.isReady {
                     TagPill(text: "Access live", tint: VColor.signal)
@@ -157,23 +162,26 @@ struct ContentView: View {
                 TagPill(text: "iOS \(access.osVersion)", tint: VColor.copper)
             }
             Text(access.deviceLine)
-                .font(.vsMono(11))
+                .font(.vsMono(10.5))
                 .foregroundStyle(VColor.muted)
         }
-        .padding(.top, 6)
+        .padding(.top, 4)
     }
 
     // MARK: - Access
 
     private var accessPanel: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
+            VSectionLabel(title: "Terminus access",
+                          tint: access.isReady ? VColor.signal : VColor.copper,
+                          trailing: access.isReady ? "Online" : (access.isPreparing ? "Working" : "Offline"))
             HStack(alignment: .center, spacing: 16) {
                 ProgressRing(progress: access.progress,
                              isReady: access.isReady,
                              isBusy: access.isPreparing)
                 VStack(alignment: .leading, spacing: 5) {
                     Text(accessTitle)
-                        .font(.system(size: 17, weight: .semibold, design: .rounded))
+                        .font(.system(size: 17, weight: .semibold, design: .default))
                         .foregroundStyle(VColor.text)
                     Text(access.statusLine)
                         .font(.system(size: 13))
@@ -217,49 +225,34 @@ struct ContentView: View {
                 showPrepareConfirm = true
             }
 
-            HStack(spacing: 14) {
+            HStack(spacing: 8) {
                 Button {
                     withAnimation(.easeOut(duration: 0.22)) { showLog.toggle() }
                 } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: showLog ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 10, weight: .bold))
-                        Text(showLog ? "Hide log" : "Show log (\(access.logs.count))")
-                            .font(.vsMono(11, weight: .medium))
-                    }
-                    .foregroundStyle(VColor.muted)
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
+                    UtilityButtonLabel(title: showLog ? "Hide log" : "Log (\(access.logs.count))",
+                                       icon: showLog ? "chevron.up" : "chevron.down",
+                                       tint: showLog ? VColor.copper : VColor.muted)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressStyle())
 
                 Button {
                     showChecks = true
                 } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "checklist")
-                            .font(.system(size: 10, weight: .bold))
-                        Text("Checks")
-                            .font(.vsMono(11, weight: .medium))
-                    }
-                    .foregroundStyle(VColor.muted)
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
+                    UtilityButtonLabel(title: "Checks", icon: "checklist", tint: VColor.muted)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressStyle())
                 .accessibilityLabel("Open device checks")
 
                 Spacer(minLength: 0)
 
                 if access.lastError != nil || access.attemptsBlocked || access.ownershipGuardTripped {
-                    Button("Reset attempts") {
+                    Button {
                         access.resetAttempts()
+                    } label: {
+                        UtilityButtonLabel(title: "Reset", icon: "arrow.counterclockwise", tint: VColor.copper)
                     }
-                    .font(.vsMono(11, weight: .medium))
-                    .foregroundStyle(VColor.copper)
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressStyle())
+                    .accessibilityLabel("Reset Terminus attempts")
                 }
             }
 
@@ -327,8 +320,8 @@ struct ContentView: View {
                         }
                     }
                 }
-                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.inset))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+                .background(RoundedRectangle(cornerRadius: VMetric.radiusInner, style: .continuous).fill(VColor.inset))
+                .overlay(RoundedRectangle(cornerRadius: VMetric.radiusInner, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
                 .textSelection(.enabled)
                 .transition(.opacity)
             }
@@ -364,14 +357,8 @@ struct ContentView: View {
 
     private var offsetsPanel: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("AUTO OFFSETS")
-                    .font(.vsMono(10, weight: .semibold))
-                    .tracking(1.8)
-                    .foregroundStyle(VColor.muted)
-                Spacer()
-                TagPill(text: profileTagText, tint: profileTagTint)
-            }
+            VSectionLabel(title: "Device", tint: VColor.info, trailing: profileTagText,
+                          trailingTint: profileTagTint)
             VStack(spacing: 9) {
                 KeyRow(label: "DEVICE", value: "\(access.machine) · iOS \(access.osVersion)")
                 KeyRow(label: "BUILD", value: access.build)
@@ -403,17 +390,11 @@ struct ContentView: View {
 
     private var modsPanel: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("Mods & tweaks")
-                    .font(.system(size: 22, weight: .semibold, design: .rounded))
-                    .foregroundStyle(VColor.text)
-                Spacer()
-                TagPill(text: modsActiveCount > 0 ? "\(modsActiveCount) active" : "Ready",
-                        tint: modsActiveCount > 0 ? VColor.signal : VColor.muted)
-            }
-
-            Text("Mis.db revoke & expiry triggers, App & Profile Inspector, Plist Editor, Custom Ringtones, Mod Presets, Liquid Glass, Control Center, Safari, Camera, UIKit, MobileGestalt, OTA, Screen Time, and the 3-app limit — with originals backed up to Documents/ModBackups first.")
-                .font(.system(size: 13))
+            VSectionLabel(title: "Mods", tint: VColor.copper,
+                          trailing: modsActiveCount > 0 ? "\(modsActiveCount) active" : "Ready",
+                          trailingTint: modsActiveCount > 0 ? VColor.signal : VColor.muted)
+            Text("Mis.db bypass, trustd cache, Apps & Profiles, Plist Editor, Mod Presets, UI overrides and the 3-app limit. Originals are backed up to Documents/ModBackups first.")
+                .font(.system(size: 12.5))
                 .foregroundStyle(VColor.muted)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -459,17 +440,11 @@ struct ContentView: View {
 
     private var blacklistPanel: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("Remove Blacklist")
-                    .font(.system(size: 22, weight: .semibold, design: .rounded))
-                    .foregroundStyle(VColor.text)
-                Spacer()
-                TagPill(text: "\(blacklist.totalEntries) \(blacklist.totalEntries == 1 ? "entry" : "entries")",
-                        tint: blacklist.totalEntries > 0 ? VColor.danger : VColor.signal)
-            }
-
-            Text("MobileIdentityData keeps three revocation lists that block sideloaded apps. Clearing empties each file; Vesper backs them up to Documents/BlacklistBackups before anything is touched.")
-                .font(.system(size: 13))
+            VSectionLabel(title: "Blacklist", tint: VColor.danger,
+                          trailing: "\(blacklist.totalEntries) \(blacklist.totalEntries == 1 ? "entry" : "entries")",
+                          trailingTint: blacklist.totalEntries > 0 ? VColor.danger : VColor.signal)
+            Text("MobileIdentityData revocation lists that block sideloaded apps. Clearing backs each file up to Documents/BlacklistBackups first, then empties and verifies it.")
+                .font(.system(size: 12.5))
                 .foregroundStyle(VColor.muted)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -501,8 +476,8 @@ struct ContentView: View {
                     }
                 }
             }
-            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(VColor.inset))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: VMetric.radiusInner, style: .continuous).fill(VColor.inset))
+            .overlay(RoundedRectangle(cornerRadius: VMetric.radiusInner, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
 
             ActionButton(
                 title: blacklist.isBusy ? "Working…" : "Clear blacklist",
@@ -563,8 +538,8 @@ struct ContentView: View {
             .opacity(access.isReady ? 1 : 0.38)
 
             Text("Backups live in Documents/BlacklistBackups. File sharing is on, so they are visible in Files → On My iPhone → Vesper. trustd's revocation caches (valid.sqlite3 and private/ocspcache.sqlite3) back up to Documents/ModBackups/Trustd instead.")
-                .font(.system(size: 12))
-                .foregroundStyle(VColor.muted.opacity(0.85))
+                .font(.system(size: 11.5))
+                .foregroundStyle(VColor.muted)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .panel()
@@ -585,6 +560,33 @@ struct ContentView: View {
 }
 
 // MARK: - Components
+
+struct UtilityButtonLabel: View {
+    let title: String
+    let icon: String
+    var tint: Color = VColor.muted
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon)
+                .font(.system(size: 9.5, weight: .bold))
+            Text(title)
+                .font(.vsMono(10.5, weight: .semibold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 12)
+        .frame(minHeight: 44)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(VColor.raised)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(VColor.stroke, lineWidth: 1)
+        )
+    }
+}
 
 struct ProgressRing: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -644,10 +646,10 @@ struct InsetNote: View {
                 .foregroundStyle(VColor.muted)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(12)
+        .padding(11)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(tint.opacity(0.08)))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(tint.opacity(0.28), lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(tint.opacity(0.10)))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(tint.opacity(0.30), lineWidth: 1))
     }
 }
 
@@ -659,12 +661,15 @@ struct SecondaryLabel: View {
     var body: some View {
         HStack(spacing: 7) {
             Image(systemName: icon)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(VColor.muted)
             Text(title)
-                .font(.system(size: 14, weight: .semibold, design: .rounded))
+                .font(.system(size: 14, weight: .semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
             if let badge {
                 Text(badge)
-                    .font(.vsMono(10, weight: .semibold))
+                    .font(.vsMono(9.5, weight: .semibold))
                     .foregroundStyle(VColor.copper)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
@@ -672,11 +677,12 @@ struct SecondaryLabel: View {
             }
         }
         .foregroundStyle(VColor.text)
+        .padding(.horizontal, 10)
         .frame(maxWidth: .infinity)
-        .frame(height: 46)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.raised))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
-        .contentShape(Rectangle())
+        .frame(height: 44)
+        .background(RoundedRectangle(cornerRadius: VMetric.radiusInner, style: .continuous).fill(VColor.raised))
+        .overlay(RoundedRectangle(cornerRadius: VMetric.radiusInner, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+        .contentShape(RoundedRectangle(cornerRadius: VMetric.radiusInner, style: .continuous))
     }
 }
 

@@ -339,7 +339,7 @@ struct PlistBrowserView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Plist Editor")
-                        .font(.system(size: 28, weight: .semibold, design: .rounded))
+                        .font(.system(size: 28, weight: .semibold, design: .default))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Browse and edit preference plists under Mobile Preferences and Managed Preferences. Every first edit saves a verified backup in Documents/ModBackups/PlistEditor and preserves the original plist format.")
 
@@ -451,7 +451,7 @@ struct PlistDetailView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(item.name)
-                        .font(.system(size: 22, weight: .semibold, design: .rounded))
+                        .font(.system(size: 22, weight: .semibold, design: .default))
                         .foregroundStyle(VColor.text)
                         .fixedSize(horizontal: false, vertical: true)
                     Text(item.id)
@@ -657,7 +657,7 @@ private struct PlistKeyEditorSheet: View {
                 VBackground()
                 VStack(alignment: .leading, spacing: 14) {
                     Text(title)
-                        .font(.system(size: 24, weight: .semibold, design: .rounded))
+                        .font(.system(size: 24, weight: .semibold, design: .default))
                         .foregroundStyle(VColor.text)
 
                     TextField("Key name", text: $key)

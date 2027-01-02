@@ -547,7 +547,7 @@ struct CardOverwriteView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Card Overwrite")
-                        .font(.system(size: 28, weight: .semibold, design: .rounded))
+                        .font(.system(size: 28, weight: .semibold, design: .default))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Replace Wallet card artwork and edit the card-number suffix in pass.json. Originals are copied to Documents/ModBackups/CardOverwrite before the first change; cached Wallet previews are cleared after each edit.")
 
@@ -694,7 +694,7 @@ struct CardOverwriteView: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(card.bundleName)
-                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                        .font(.system(size: 14, weight: .semibold, design: .default))
                         .foregroundStyle(VColor.text)
                     Text(card.targetImagePaths.count > 1
                          ? "\(card.backgroundName) (+\(card.targetImagePaths.count - 1) variant)"
@@ -776,7 +776,7 @@ private struct CardNumberSheet: View {
                 VBackground()
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Card number suffix")
-                        .font(.system(size: 24, weight: .semibold, design: .rounded))
+                        .font(.system(size: 24, weight: .semibold, design: .default))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Edits primaryAccountSuffix in pass.json. Leave empty to remove the suffix (for example the last four digits shown on the pass).")
                     TextField("Last 4 digits", text: $value)

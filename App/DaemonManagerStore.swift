@@ -230,7 +230,7 @@ struct DaemonManagerView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Daemon Manager")
-                        .font(.system(size: 28, weight: .semibold, design: .rounded))
+                        .font(.system(size: 28, weight: .semibold, design: .default))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Disable curated groups of launchd services by writing labels into /private/var/db/com.apple.xpc.launchd/disabled.plist. The original plist is backed up once in Documents/ModBackups/Launchd and every write is read back. Reboot to apply; switching a group back on removes its labels.")
 
@@ -368,7 +368,7 @@ struct DaemonManagerView: View {
                 .frame(width: 32, height: 32)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(group.title)
-                        .font(.system(size: 15, weight: .semibold, design: .rounded))
+                        .font(.system(size: 15, weight: .semibold, design: .default))
                         .foregroundStyle(VColor.text)
                     Text(disabled ? "Disabled · \(group.labels.count) label(s)"
                          : (anyDisabled ? "Partly disabled" : "Enabled · \(group.labels.count) label(s)"))
@@ -388,7 +388,7 @@ struct DaemonManagerView: View {
                                 store.setGroup(group, disabled: false)
                             } label: {
                                 Text("Enable")
-                                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                    .font(.system(size: 12, weight: .semibold, design: .default))
                                     .foregroundStyle(VColor.ink)
                                     .padding(.horizontal, 10)
                                     .frame(height: 36)
@@ -408,7 +408,7 @@ struct DaemonManagerView: View {
                             }
                         } label: {
                             Text(disabled ? "Enable" : "Disable")
-                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .font(.system(size: 12, weight: .semibold, design: .default))
                                 .foregroundStyle(disabled ? VColor.ink : VColor.text)
                                 .padding(.horizontal, 12)
                                 .frame(height: 36)

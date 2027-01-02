@@ -533,11 +533,21 @@ static const uint64_t kFileprocGlobOffset = 0x10;  // fp_glob
 static const uint64_t kFileglobDataOffset = 0x38;  // fg_data (vnode)
 static const uint64_t kVnodeDataOffset = 0xe0;     // v_data (apfs fsnode)
 static const uint64_t kFsnodeInoOffset = 0x08;
-static const uint64_t kFsnodeFlagsOffset = 0x70;   // bsd_flags (u32) + gen_flags
+static const uint64_t kFsnodeFlagsOffset = 0x70;   // expected bsd_flags (u32)
+static const uint64_t kFsnodeFlagsScanStart = 0x30;
+static const uint64_t kFsnodeFlagsScanEnd = 0x7c;  // 4-byte bsd_flags before uid at 0x80
+// APFS can keep internal bits in the fsnode flags word that getattr does not
+// report. The root fsnode carries 0x10 on iOS 27 while lstat("/") reports 0.
+static const uint32_t kUnreportedFsFlags = 0x00000010u;
 static uint64_t gFsnodeFlagsOffset = 0;            // calibrated on this kernel
+static BOOL gFsnodeFlagsCalibrated = NO;
 
 static uint64_t FsnodeFlagsOffset(void) {
     return gFsnodeFlagsOffset ? gFsnodeFlagsOffset : kFsnodeFlagsOffset;
+}
+
+static BOOL FsnodeFlagsEquivalent(uint32_t kernelFlags, uint32_t statFlags) {
+    return ((kernelFlags ^ statFlags) & ~kUnreportedFsFlags) == 0;
 }
 static const uint64_t kFsnodeOwnerOffset = 0x80;   // uid, gid, mode16
 
@@ -744,7 +754,8 @@ static BOOL FsnodeFromRootWalk(SandboxWalk *walk, uint64_t proc,
          summary.uid != (uint32_t)expected->st_uid ||
          summary.gid != (uint32_t)expected->st_gid ||
          summary.mode != (uint16_t)expected->st_mode ||
-         summary.flags != (uint32_t)expected->st_flags)) {
+         !FsnodeFlagsEquivalent(summary.flags,
+                                (uint32_t)expected->st_flags))) {
         Fail(walk, @"flags: fsnode layout mismatch for %@ (kernel ino %llu "
              @"uid %u gid %u mode %o flags 0x%x, stat ino %llu uid %u gid %u "
              @"mode %o flags 0x%x)", path, summary.ino, summary.uid,
@@ -804,7 +815,8 @@ static BOOL FsnodeFromParentWalk(SandboxWalk *walk, uint64_t proc,
          summary.uid != (uint32_t)expected->st_uid ||
          summary.gid != (uint32_t)expected->st_gid ||
          summary.mode != (uint16_t)expected->st_mode ||
-         summary.flags != (uint32_t)expected->st_flags)) {
+         !FsnodeFlagsEquivalent(summary.flags,
+                                (uint32_t)expected->st_flags))) {
         Fail(walk, @"flags: fsnode layout mismatch for %@ (kernel ino %llu "
              @"uid %u gid %u mode %o flags 0x%x, stat ino %llu uid %u gid %u "
              @"mode %o flags 0x%x)", path, summary.ino, summary.uid,
@@ -844,7 +856,8 @@ static BOOL FsnodeForPath(SandboxWalk *walk, uint64_t proc, NSString *path,
                 summary.uid == (uint32_t)st->st_uid &&
                 summary.gid == (uint32_t)st->st_gid &&
                 summary.mode == (uint16_t)st->st_mode &&
-                summary.flags == (uint32_t)st->st_flags) {
+                FsnodeFlagsEquivalent(summary.flags,
+                                      (uint32_t)st->st_flags)) {
                 *fsnodeOut = fsnode;
                 *pinOut = fd;
                 return YES;
@@ -879,97 +892,138 @@ static BOOL ValidateFsnodeLayout(SandboxWalk *walk, uint64_t proc) {
         ReadFsnodeSummary(walk, fsnode, &summary);
     close(fd);
     if (!ok) return NO;
+    // Verify the identity fields before calibrating the flags offset. The
+    // flags field itself is not trustworthy until calibration finds it.
     if (summary.ino != (uint64_t)st.st_ino ||
         summary.uid != (uint32_t)st.st_uid ||
         summary.gid != (uint32_t)st.st_gid ||
-        summary.mode != (uint16_t)st.st_mode ||
-        summary.flags != (uint32_t)st.st_flags) {
-        return Fail(walk, @"flags: root fsnode layout mismatch (kernel ino "
-                    @"%llu uid %u gid %u mode %o flags 0x%x, stat ino %llu "
-                    @"uid %u gid %u mode %o flags 0x%x)",
+        summary.mode != (uint16_t)st.st_mode) {
+        return Fail(walk, @"flags: root fsnode identity mismatch (kernel ino "
+                    @"%llu uid %u gid %u mode %o, stat ino %llu uid %u gid %u "
+                    @"mode %o)",
                     summary.ino, summary.uid, summary.gid, summary.mode,
-                    summary.flags, (uint64_t)st.st_ino, st.st_uid, st.st_gid,
-                    (uint16_t)st.st_mode, (uint32_t)st.st_flags);
+                    (uint64_t)st.st_ino, st.st_uid, st.st_gid,
+                    (uint16_t)st.st_mode);
     }
     // Calibrate the bsd_flags offset against a container file whose flags
-    // we can change with lchflags. The root directory usually has flags 0,
-    // so this is the only way to prove the flags offset on this kernel.
+    // we can change with lchflags. Two distinct flag values must both track
+    // the same unique 32-bit field before any write is allowed.
     NSString *cal = [NSTemporaryDirectory()
         stringByAppendingPathComponent:
             [NSString stringWithFormat:@".vesper_fsnode_cal_%d", getpid()]];
     const char *calPath = cal.fileSystemRepresentation;
     unlink(calPath);
     int cfd = open(calPath, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (cfd >= 0) {
-        close(cfd);
-        uint32_t values[2] = {0x8000, 0x0001};
-        uint64_t candidates[16] = {0};
-        unsigned candidateCount = 0;
-        uint32_t firstValue = 0;
-        for (unsigned v = 0; v < 2 && !candidateCount; ++v) {
-            if (lchflags(calPath, values[v]) != 0) continue;
+    if (cfd < 0) {
+        return Fail(walk, @"flags: calibration file open failed (errno %d)",
+                    errno);
+    }
+    close(cfd);
+    uint32_t values[2] = {0x8000, 0x0001};
+    uint64_t candidates[16] = {0};
+    unsigned candidateCount = 0;
+    uint32_t secondValue = 0;
+    for (unsigned v = 0; v < 2 && candidateCount == 0; ++v) {
+        uint32_t value = values[v];
+        if (lchflags(calPath, value) != 0) continue;
+        struct stat calStat;
+        if (lstat(calPath, &calStat) != 0 ||
+            (uint32_t)calStat.st_flags != value) continue;
+        int ffd = open(calPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (ffd < 0) continue;
+        uint64_t cvnode = 0, cfsnode = 0;
+        BOOL located = VnodeForDescriptor(walk, proc, ffd, &cvnode) &&
+            ReadPointer(walk, cvnode + kVnodeDataOffset, &cfsnode,
+                        "cal v_data");
+        if (located) {
+            uint64_t calIno = 0;
+            if (!Read(walk, cfsnode + kFsnodeInoOffset, &calIno,
+                      sizeof calIno, "cal ino") ||
+                calIno != (uint64_t)calStat.st_ino) {
+                located = NO;
+            }
+        }
+        if (located) {
+            unsigned found = 0;
+            for (uint64_t off = kFsnodeFlagsScanStart;
+                 off <= kFsnodeFlagsScanEnd && found < 16; off += 4) {
+                uint32_t seen = 0;
+                if (Peek(walk, cfsnode + off, &seen, sizeof seen) &&
+                    (seen & ~kUnreportedFsFlags) == value) {
+                    candidates[found++] = off;
+                }
+            }
+            if (found) {
+                candidateCount = found;
+                secondValue = value == 0x8000 ? 0x0001 : 0x8000;
+            }
+        }
+        close(ffd);
+    }
+    if (candidateCount > 0) {
+        BOOL confirmed = NO;
+        if (lchflags(calPath, secondValue) == 0) {
             struct stat calStat;
-            if (lstat(calPath, &calStat) != 0 ||
-                (uint32_t)calStat.st_flags != values[v]) continue;
-            int ffd = open(calPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-            if (ffd < 0) continue;
-            uint64_t cvnode = 0, cfsnode = 0;
-            if (VnodeForDescriptor(walk, proc, ffd, &cvnode) &&
-                ReadPointer(walk, cvnode + kVnodeDataOffset, &cfsnode,
-                            "cal v_data")) {
-                for (uint64_t off = 0x30; off < 0x80 &&
-                     candidateCount < 16; off += 4) {
-                    uint32_t seen = 0;
-                    if (Peek(walk, cfsnode + off, &seen, sizeof seen) &&
-                        seen == values[v]) {
-                        candidates[candidateCount++] = off;
-                    }
-                }
-                if (candidateCount) firstValue = values[v];
-            }
-            close(ffd);
-        }
-        if (candidateCount > 1) {
-            // A second distinct flag value narrows duplicate 32-bit matches.
-            uint32_t secondValue = firstValue == 0x8000 ? 0x0001 : 0x8000;
-            if (lchflags(calPath, secondValue) == 0) {
-                struct stat calStat;
-                if (lstat(calPath, &calStat) == 0 &&
-                    (uint32_t)calStat.st_flags == secondValue) {
-                    int ffd = open(calPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-                    if (ffd >= 0) {
-                        uint64_t cvnode = 0, cfsnode = 0;
-                        if (VnodeForDescriptor(walk, proc, ffd, &cvnode) &&
-                            ReadPointer(walk, cvnode + kVnodeDataOffset,
-                                        &cfsnode, "cal v_data")) {
-                            unsigned kept = 0;
-                            for (unsigned c = 0; c < candidateCount; ++c) {
-                                uint32_t seen = 0;
-                                if (Peek(walk, cfsnode + candidates[c], &seen,
-                                         sizeof seen) &&
-                                    seen == secondValue) {
-                                    candidates[kept++] = candidates[c];
-                                }
-                            }
-                            candidateCount = kept;
+            if (lstat(calPath, &calStat) == 0 &&
+                (uint32_t)calStat.st_flags == secondValue) {
+                int ffd = open(calPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                if (ffd >= 0) {
+                    uint64_t cvnode = 0, cfsnode = 0;
+                    BOOL located =
+                        VnodeForDescriptor(walk, proc, ffd, &cvnode) &&
+                        ReadPointer(walk, cvnode + kVnodeDataOffset,
+                                    &cfsnode, "cal v_data");
+                    if (located) {
+                        uint64_t calIno = 0;
+                        if (!Read(walk, cfsnode + kFsnodeInoOffset, &calIno,
+                                  sizeof calIno, "cal ino") ||
+                            calIno != (uint64_t)calStat.st_ino) {
+                            located = NO;
                         }
-                        close(ffd);
                     }
+                    if (located) {
+                        unsigned kept = 0;
+                        for (unsigned c = 0; c < candidateCount; ++c) {
+                            uint32_t seen = 0;
+                            if (Peek(walk, cfsnode + candidates[c], &seen,
+                                     sizeof seen) &&
+                                (seen & ~kUnreportedFsFlags) == secondValue) {
+                                candidates[kept++] = candidates[c];
+                            }
+                        }
+                        candidateCount = kept;
+                        confirmed = YES;
+                    }
+                    close(ffd);
                 }
             }
         }
-        if (candidateCount == 1) {
-            gFsnodeFlagsOffset = candidates[0];
-        }
-        lchflags(calPath, 0);
-        unlink(calPath);
-        if (candidateCount == 1) {
-            Log(walk, @"flags: calibrated fsnode bsd_flags offset 0x%llx",
-                gFsnodeFlagsOffset);
-        } else {
-            Log(walk, @"flags: calibration inconclusive (candidates %u); "
-                @"assuming 0x%llx", candidateCount, kFsnodeFlagsOffset);
-        }
+        if (!confirmed) candidateCount = 0;
+    }
+    if (lchflags(calPath, 0) != 0) {
+        Log(walk, @"flags: calibration cleanup lchflags failed (errno %d)",
+            errno);
+    }
+    if (unlink(calPath) != 0) {
+        Log(walk, @"flags: calibration cleanup unlink failed (errno %d)",
+            errno);
+    }
+    if (candidateCount != 1) {
+        return Fail(walk, @"flags: fsnode bsd_flags offset calibration "
+                    @"inconclusive (candidates %u)", candidateCount);
+    }
+    gFsnodeFlagsOffset = candidates[0];
+    gFsnodeFlagsCalibrated = YES;
+    Log(walk, @"flags: calibrated fsnode bsd_flags offset 0x%llx",
+        gFsnodeFlagsOffset);
+    uint32_t rootFlags = 0;
+    if (Read(walk, fsnode + gFsnodeFlagsOffset, &rootFlags,
+             sizeof rootFlags, "root fsnode flags") &&
+        !FsnodeFlagsEquivalent(rootFlags, (uint32_t)st.st_flags)) {
+        // The root inode can carry APFS-internal bits that getattr does not
+        // expose; lchflags calibration above already proved the offset.
+        Log(walk, @"flags: note root fsnode flags 0x%x at 0x%llx, stat 0x%x",
+            rootFlags, gFsnodeFlagsOffset, (uint32_t)st.st_flags);
     }
     return YES;
 }
@@ -989,23 +1043,33 @@ static BOOL StartFlagSession(SandboxWalk *walk, uint64_t *procOut,
 }
 
 static BOOL WriteFlagWordVerified(SandboxWalk *walk, uint64_t fsnode,
-                                  uint64_t word, NSString **why) {
-    int status = krw_kwritebuf(fsnode + FsnodeFlagsOffset(), &word,
-                               sizeof word);
+                                  uint32_t word, NSString **why) {
+    if (!gFsnodeFlagsCalibrated) {
+        if (why) *why = @"bsd_flags offset is not calibrated";
+        return NO;
+    }
+    const uint64_t offset = FsnodeFlagsOffset();
+    if (offset < kFsnodeFlagsScanStart ||
+        offset > kFsnodeFlagsScanEnd) {
+        if (why) *why = [NSString stringWithFormat:
+            @"refusing unverified bsd_flags offset 0x%llx", offset];
+        return NO;
+    }
+    uint32_t value = word;
+    int status = krw_kwritebuf(fsnode + offset, &value, sizeof value);
     if (status != KRWStatusOK) {
         if (why) *why = [NSString stringWithFormat:
             @"write status %d: %@", status, krw_last_error() ?: @"unknown error"];
         return NO;
     }
-    uint64_t checkWord = 0;
-    if (!Peek(walk, fsnode + FsnodeFlagsOffset(), &checkWord,
-              sizeof checkWord)) {
+    uint32_t checkWord = 0;
+    if (!Peek(walk, fsnode + offset, &checkWord, sizeof checkWord)) {
         if (why) *why = @"readback failed";
         return NO;
     }
-    if (checkWord != word) {
+    if (checkWord != value) {
         if (why) *why = [NSString stringWithFormat:
-            @"readback 0x%llx expected 0x%llx", checkWord, word];
+            @"readback 0x%x expected 0x%x", checkWord, value];
         return NO;
     }
     return YES;
@@ -1054,7 +1118,7 @@ krw_apfs_clear_blocking_flags(NSArray<NSString *> *paths,
                     @"skipping", path, statRC == 0 ? 0 : statErrno);
                 continue;
             }
-            uint64_t flagWord = 0;
+            uint32_t flagWord = 0;
             FsnodeSummary summary = {0};
             if (!Read(walk, fsnode + FsnodeFlagsOffset(), &flagWord,
                       sizeof flagWord, "fsnode flags") ||
@@ -1062,7 +1126,7 @@ krw_apfs_clear_blocking_flags(NSArray<NSString *> *paths,
                 close(pin);
                 break;
             }
-            const uint32_t oldFlags = (uint32_t)flagWord;
+            const uint32_t oldFlags = flagWord;
             if (statRC == 0) {
                 // FsnodeForPath already verified these against lstat; keep
                 // the explicit check for clarity.
@@ -1070,7 +1134,8 @@ krw_apfs_clear_blocking_flags(NSArray<NSString *> *paths,
                     summary.uid != (uint32_t)st.st_uid ||
                     summary.gid != (uint32_t)st.st_gid ||
                     summary.mode != (uint16_t)st.st_mode ||
-                    oldFlags != (uint32_t)st.st_flags) {
+                    !FsnodeFlagsEquivalent(oldFlags,
+                                           (uint32_t)st.st_flags)) {
                     Fail(walk, @"flags: fsnode changed for %@", path);
                     close(pin);
                     break;
@@ -1095,9 +1160,8 @@ krw_apfs_clear_blocking_flags(NSArray<NSString *> *paths,
                 continue;
             }
             const uint32_t newFlags = oldFlags & ~kBlockingFsFlags;
-            const uint64_t oldWord = flagWord;
-            const uint64_t newWord =
-                (flagWord & 0xffffffff00000000ULL) | (uint64_t)newFlags;
+            const uint32_t oldWord = oldFlags;
+            const uint32_t newWord = newFlags;
             NSString *writeFailure = nil;
             if (!WriteFlagWordVerified(walk, fsnode, newWord,
                                        &writeFailure)) {
@@ -1140,7 +1204,8 @@ krw_apfs_clear_blocking_flags(NSArray<NSString *> *paths,
                     @"lstat still errno %d (%s); leaving flags cleared", path,
                     oldFlags, newFlags, afterErrno, strerror(afterErrno));
             } else if ((after.st_flags & kBlockingFsFlags) != 0 ||
-                       after.st_flags != newFlags) {
+                       !FsnodeFlagsEquivalent((uint32_t)after.st_flags,
+                                              newFlags)) {
                 NSString *why = nil;
                 BOOL restored = WriteFlagWordVerified(walk, fsnode, oldWord,
                     &why);
@@ -1160,6 +1225,7 @@ krw_apfs_clear_blocking_flags(NSArray<NSString *> *paths,
             };
             [changed addObject:@{@"path": path, @"fsnode": @(fsnode),
                                  @"oldWord": @(oldWord), @"pin": @(pin)}];
+            // oldWord is the 32-bit bsd_flags value.
             Log(walk, @"flags: %@ uid %u:%u mode 0%o flags 0x%x -> 0x%x "
                 @"(lstat %@)", path, summary.uid, summary.gid,
                 summary.mode, oldFlags, newFlags,
@@ -1173,7 +1239,7 @@ krw_apfs_clear_blocking_flags(NSArray<NSString *> *paths,
         NSMutableArray<NSString *> *rollbackErrors = [NSMutableArray array];
         for (NSDictionary *item in [changed reverseObjectEnumerator]) {
             uint64_t fsnode = [item[@"fsnode"] unsignedLongLongValue];
-            uint64_t oldWord = [item[@"oldWord"] unsignedLongLongValue];
+            uint32_t oldWord = [item[@"oldWord"] unsignedIntValue];
             NSString *why = nil;
             if (WriteFlagWordVerified(walk, fsnode, oldWord, &why)) {
                 Log(walk, @"flags: rolled back %@ after batch failure",
@@ -1222,15 +1288,14 @@ BOOL krw_apfs_set_flags(NSString *path, uint32_t flags, BOOL *changed,
             int pin = -1;
             if (FsnodeForPath(walk, proc, path, statRC == 0 ? &st : NULL,
                               &fsnode, &pin)) {
-                uint64_t flagWord = 0;
+                uint32_t flagWord = 0;
                 FsnodeSummary summary = {0};
                 if (Read(walk, fsnode + FsnodeFlagsOffset(), &flagWord,
                          sizeof flagWord, "fsnode flags") &&
                     ReadFsnodeSummary(walk, fsnode, &summary)) {
-                    const uint32_t oldFlags = (uint32_t)flagWord;
-                    const uint64_t newWord =
-                        (flagWord & 0xffffffff00000000ULL) | (uint64_t)flags;
-                    const uint64_t oldWord = flagWord;
+                    const uint32_t oldFlags = flagWord;
+                    const uint32_t newWord = flags;
+                    const uint32_t oldWord = flagWord;
                     if (oldFlags == flags) {
                         result = YES;
                     } else {

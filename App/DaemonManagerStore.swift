@@ -230,7 +230,7 @@ struct DaemonManagerView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Daemon Manager")
-                        .font(.system(size: 28, weight: .semibold, design: .serif))
+                        .font(.system(size: 28, weight: .semibold, design: .rounded))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Disable curated groups of launchd services by writing labels into /private/var/db/com.apple.xpc.launchd/disabled.plist. The original plist is backed up once in Documents/ModBackups/Launchd and every write is read back. Reboot to apply; switching a group back on removes its labels.")
 

@@ -444,7 +444,7 @@ struct PasscodeThemeView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Passcode Theme")
-                        .font(.system(size: 28, weight: .semibold, design: .serif))
+                        .font(.system(size: 28, weight: .semibold, design: .rounded))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Replace the Lock Screen keypad glyphs in the TelephonyUI cache. Picked photos are center-cropped to 202×202 pt, written in place, and verified by reading back. Originals are saved under Documents/ModBackups/PasscodeTheme.")
 

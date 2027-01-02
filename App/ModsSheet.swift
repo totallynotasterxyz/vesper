@@ -69,7 +69,7 @@ struct ModsSheet: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         Text("Mods")
-                            .font(.system(size: 34, weight: .semibold, design: .serif))
+                            .font(.system(size: 34, weight: .semibold, design: .rounded))
                             .foregroundStyle(VColor.text)
                         Text("Tweaks use the sandbox escape and, when a system file is root-owned or immutable, hand that file to mobile through Terminus APFS ownership before writing. Every edit saves the original to Documents/ModBackups first; ownership changes are logged in Documents/terminus_owned.txt.")
                             .font(.system(size: 13))
@@ -852,7 +852,7 @@ struct PrefsFileView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(def.title)
-                        .font(.system(size: 28, weight: .semibold, design: .serif))
+                        .font(.system(size: 28, weight: .semibold, design: .rounded))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: def.subtitle)
 
@@ -1101,7 +1101,7 @@ struct MisDBView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Mis.db bypass")
-                        .font(.system(size: 28, weight: .semibold, design: .serif))
+                        .font(.system(size: 28, weight: .semibold, design: .rounded))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Since iOS 26, revocation and expiry live in mis.db instead of the MobileIdentityData plists. Vesper scans every accessible mis.db location, reads each database schema, and generates SQLite triggers for the tables and columns that actually exist.")
 
@@ -1401,7 +1401,7 @@ struct LaunchdView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("OTA & Screen Time")
-                        .font(.system(size: 28, weight: .semibold, design: .serif))
+                        .font(.system(size: 28, weight: .semibold, design: .rounded))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Adds daemon labels to launchd's disabled.plist. launchd reads the list at boot, so a reboot is required for either switch to take effect.")
 
@@ -1517,7 +1517,7 @@ struct AppLimitView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("App install limit")
-                        .font(.system(size: 28, weight: .semibold, design: .serif))
+                        .font(.system(size: 28, weight: .semibold, design: .rounded))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Sideloaded apps signed with a free profile get com.apple.installd.validatedByFreeProfile on the main .app bundle and any embedded .appex extensions. Removing the attribute across all marked bundles and extensions in one batched ownership pass clears the free-profile counter.")
 
@@ -1688,7 +1688,7 @@ struct SpringBoardQuickSheet: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         Text("SpringBoard")
-                            .font(.system(size: 32, weight: .semibold, design: .serif))
+                            .font(.system(size: 32, weight: .semibold, design: .rounded))
                             .foregroundStyle(VColor.text)
                         ModHeaderText(text: "File-based SpringBoard, Liquid Glass, Dock, Control Center, and Lock Screen preferences. Every edit backs up the original plist under Documents/ModBackups first.")
 

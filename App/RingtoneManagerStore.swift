@@ -334,7 +334,7 @@ struct RingtoneManagerView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Ringtones")
-                        .font(.system(size: 28, weight: .semibold, design: .serif))
+                        .font(.system(size: 28, weight: .semibold, design: .rounded))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Import custom AAC .m4r or .m4a tones from Files directly into iOS's ringtone library. Originals of Ringtones.plist are backed up in Documents/ModBackups/Ringtones.")
 

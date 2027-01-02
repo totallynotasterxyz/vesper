@@ -144,25 +144,23 @@ struct ContentView: View {
     // MARK: - Header
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                TagPill(text: "Terminus · iOS \(access.osVersion)", tint: VColor.copper)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 8) {
+                Text("Vesper")
+                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                    .foregroundStyle(VColor.text)
+                Spacer()
                 if access.isReady {
                     TagPill(text: "Access live", tint: VColor.signal)
                         .transition(.opacity)
                 }
-                Spacer()
+                TagPill(text: "iOS \(access.osVersion)", tint: VColor.copper)
             }
-            Text("Kernel access,\nminus the clutter.")
-                .font(.system(size: 36, weight: .semibold, design: .serif))
-                .foregroundStyle(VColor.text)
-                .lineSpacing(1)
-                .fixedSize(horizontal: false, vertical: true)
             Text(access.deviceLine)
-                .font(.vsMono(12))
+                .font(.vsMono(11))
                 .foregroundStyle(VColor.muted)
         }
-        .padding(.top, 8)
+        .padding(.top, 6)
     }
 
     // MARK: - Access
@@ -407,7 +405,7 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline) {
                 Text("Mods & tweaks")
-                    .font(.system(size: 22, weight: .semibold, design: .serif))
+                    .font(.system(size: 22, weight: .semibold, design: .rounded))
                     .foregroundStyle(VColor.text)
                 Spacer()
                 TagPill(text: modsActiveCount > 0 ? "\(modsActiveCount) active" : "Ready",
@@ -463,7 +461,7 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline) {
                 Text("Remove Blacklist")
-                    .font(.system(size: 22, weight: .semibold, design: .serif))
+                    .font(.system(size: 22, weight: .semibold, design: .rounded))
                     .foregroundStyle(VColor.text)
                 Spacer()
                 TagPill(text: "\(blacklist.totalEntries) \(blacklist.totalEntries == 1 ? "entry" : "entries")",

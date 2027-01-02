@@ -302,7 +302,7 @@ struct BackupBrowserView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Backups")
-                        .font(.system(size: 28, weight: .semibold, design: .serif))
+                        .font(.system(size: 28, weight: .semibold, design: .rounded))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Every mod saves the original system file under Documents/ModBackups before writing. This screen only browses and deletes those copies — the live files on the device are not touched here. Restore a mod from its own screen.")
 
@@ -321,7 +321,7 @@ struct BackupBrowserView: View {
                             HStack(alignment: .firstTextBaseline, spacing: 10) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(group.title)
-                                        .font(.system(size: 16, weight: .semibold, design: .serif))
+                                        .font(.system(size: 16, weight: .semibold, design: .rounded))
                                         .foregroundStyle(VColor.text)
                                     Text("\(group.items.count) item(s) · \(group.sizeText)")
                                         .font(.vsMono(9.5))

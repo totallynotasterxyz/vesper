@@ -15,7 +15,7 @@ struct ChecksSheet: View {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack(alignment: .firstTextBaseline) {
                         Text("Checks")
-                            .font(.system(size: 30, weight: .semibold, design: .serif))
+                            .font(.system(size: 30, weight: .semibold, design: .rounded))
                             .foregroundStyle(VColor.text)
                         Spacer()
                         Button("Done") { dismiss() }

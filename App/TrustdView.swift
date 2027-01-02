@@ -48,7 +48,7 @@ struct TrustdView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("trustd cache")
-                        .font(.system(size: 28, weight: .semibold, design: .serif))
+                        .font(.system(size: 28, weight: .semibold, design: .rounded))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "iOS caches certificate revocations in two trustd stores: the CRLite database at /private/var/protected/trustd/valid.sqlite3 and OCSP responses at /private/var/protected/trustd/private/ocspcache.sqlite3. Clearing both removes cached revocation entries that can block sideloaded apps; it does not remove mis.db rejections or MobileIdentityData plists.")
 

@@ -298,7 +298,7 @@ struct DeviceInfoView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Device Info")
-                        .font(.system(size: 28, weight: .semibold, design: .serif))
+                        .font(.system(size: 28, weight: .semibold, design: .rounded))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Read-only snapshot of this device, storage, battery/thermal state and Terminus diagnostics. Opening this screen never launches Terminus and never modifies a system file; when access is live, the live probe checks /private/var/mobile and ProvisioningProfiles with a temporary probe file that is immediately unlinked.")
 
@@ -313,7 +313,7 @@ struct DeviceInfoView: View {
                                 }
                                 .frame(width: 30, height: 30)
                                 Text(section.title)
-                                    .font(.system(size: 16, weight: .semibold, design: .serif))
+                                    .font(.system(size: 16, weight: .semibold, design: .rounded))
                                     .foregroundStyle(VColor.text)
                             }
                             VStack(spacing: 8) {

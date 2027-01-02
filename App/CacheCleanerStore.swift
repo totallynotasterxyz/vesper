@@ -427,7 +427,7 @@ struct CacheCleanerView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Cache Cleaner")
-                        .font(.system(size: 28, weight: .semibold, design: .serif))
+                        .font(.system(size: 28, weight: .semibold, design: .rounded))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Clears third-party app cache folders under /private/var/mobile/Containers/Data/Application and deletes .ips/.crash reports. Apple system apps are skipped. Nothing is selected by default; clearing a cache keeps the folder and removes only its contents.")
 

@@ -229,6 +229,8 @@ static BOOL VSSaveWindowStateNamed(NSString *file, NSString *directory,
 static void VSClearWindowStateNamed(NSString *file);
 static NSString *VSPathWindowDirectoryNamed(NSString *file);
 static NSString *VSPathWindowStandInNamed(NSString *file);
+static NSDictionary<NSString *, NSString *> *VSCachedTokensForThisBuild(
+    NSDictionary *cache);
 
 // Create and immediately remove a hidden probe file in `directory`.
 // Sandbox denials surface as EPERM; POSIX ownership/mode denials surface as
@@ -397,6 +399,46 @@ static NSString *VSSandboxProbeSummary(void) {
         ? [NSString stringWithFormat:@"%@->%@", window, VSPathWindowStandIn()]
         : (VSValidBootRecord(kWindowOriginalFile) ? @"stale" : @"none");
     [parts addObject:[NSString stringWithFormat:@"window=%@", windowText]];
+
+    NSString *trustdWindow = @"none";
+    if (gTrustdWindowOpenNow) {
+        trustdWindow = [NSString stringWithFormat:@"open(%@->%@)",
+            gTrustdWindowDirectory ?: @"?",
+            gTrustdWindowStandIn ?: @"?"];
+    } else if (gTrustdWindowDepth > 0) {
+        trustdWindow = @"opening";
+    } else if (VSValidBootRecord(kTrustdWindowOriginalFile)) {
+        trustdWindow = @"stale";
+    }
+    [parts addObject:[NSString stringWithFormat:@"trustd-window=%@",
+        trustdWindow]];
+    NSString *trustdWindowError = VSGetTrustdWindowError();
+    if (trustdWindowError.length) {
+        [parts addObject:[NSString stringWithFormat:@"trustd-window-err=%@",
+            trustdWindowError]];
+    }
+
+    char seen[PATH_MAX] = "";
+    int fd = open(kTrustdPath.fileSystemRepresentation,
+                  O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) {
+        if (fcntl(fd, F_GETPATH, seen) == 0) {
+            [parts addObject:[NSString stringWithFormat:@"trustd-real=%s",
+                seen]];
+        }
+        close(fd);
+    }
+    NSDictionary *cache = [NSDictionary
+        dictionaryWithContentsOfURL:VSStateURL(kTokensFile)];
+    NSDictionary<NSString *, NSString *> *tokens =
+        VSCachedTokensForThisBuild(cache);
+    if (tokens.count) {
+        NSArray<NSString *> *paths = [tokens.allKeys
+            sortedArrayUsingSelector:@selector(compare:)];
+        [parts addObject:[NSString stringWithFormat:@"tokens=%lu[%@]",
+            (unsigned long)tokens.count,
+            [paths componentsJoinedByString:@","]]];
+    }
     return [parts componentsJoinedByString:@"; "];
 }
 
@@ -1341,6 +1383,66 @@ static BOOL VSTrustdPathRedirected(NSString *directory, NSString *standIn,
     return [seen isEqualToString:expected];
 }
 
+// A candidate stand-in is only accepted when every store the clear/restore
+// operations touch is actually reachable through the redirected path. A
+// directory F_GETPATH match alone can leave a child (notably
+// private/ocspcache.sqlite3) still sandbox-denied, so validate the private
+// directory redirect and lstat both databases before committing to a window.
+static BOOL VSTrustdWindowPathsAccessible(NSString *directory,
+                                          NSString *standIn,
+                                          NSString **detailOut) {
+    NSString *seenPath = nil;
+    if (!VSTrustdPathRedirected(directory, standIn, &seenPath)) {
+        if (detailOut) {
+            *detailOut = [NSString stringWithFormat:
+                @"trustd directory F_GETPATH=%@", seenPath ?: @"?"];
+        }
+        return NO;
+    }
+    NSString *expectedPrivate =
+        [standIn stringByAppendingPathComponent:@"trustd/private"];
+    char buffer[PATH_MAX] = {0};
+    int fd = open(kTrustdPrivatePath.fileSystemRepresentation,
+                  O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        if (detailOut) {
+            *detailOut = [NSString stringWithFormat:
+                @"private directory open failed (errno %d)", errno];
+        }
+        return NO;
+    }
+    BOOL gotPath = fcntl(fd, F_GETPATH, buffer) == 0;
+    int pathErrno = errno;
+    close(fd);
+    if (!gotPath) {
+        if (detailOut) {
+            *detailOut = [NSString stringWithFormat:
+                @"private directory F_GETPATH failed (errno %d)", pathErrno];
+        }
+        return NO;
+    }
+    NSString *seenPrivate = [NSString stringWithUTF8String:buffer];
+    if (![seenPrivate isEqualToString:expectedPrivate]) {
+        if (detailOut) {
+            *detailOut = [NSString stringWithFormat:
+                @"private directory F_GETPATH=%@", seenPrivate ?: @"?"];
+        }
+        return NO;
+    }
+    NSArray<NSString *> *required = @[kTrustdDBPath, kTrustdOCSPPath];
+    for (NSString *path in required) {
+        struct stat st;
+        if (lstat(path.fileSystemRepresentation, &st) != 0 && errno != ENOENT) {
+            if (detailOut) {
+                *detailOut = [NSString stringWithFormat:@"%@ lstat=%d",
+                    path, errno];
+            }
+            return NO;
+        }
+    }
+    return YES;
+}
+
 // Caller must hold VSKernelLock and an initialized kernel session.
 static int VSEstablishTrustdWindowLocked(BOOL keepOpen, NSString **errorOut) {
     NSString *restoreError = nil;
@@ -1409,25 +1511,30 @@ static int VSEstablishTrustdWindowLocked(BOOL keepOpen, NSString **errorOut) {
         }
         NSString *seenPath = nil;
         BOOL redirected = VSTrustdPathRedirected(dir, standIn, &seenPath);
+        NSString *accessProblem = nil;
+        BOOL accessible = VSTrustdWindowPathsAccessible(dir, standIn,
+                                                        &accessProblem);
         int dbCode = 0, dirCode = 0;
         VSWriteProbe db = VSProbeOpenWrite(kTrustdDBPath, &dbCode);
         VSWriteProbe td = VSProbeDirectory(kTrustdPath, &dirCode);
         // A write probe on an existing protected inode can stay EPERM even
         // after the path redirect (protected BSD flags/data vault), and the
         // directory probe can report DAC EACCES until ownership repair. The
-        // window is valid when F_GETPATH proves the DB path string no longer
-        // resolves through /private/var/protected.
-        BOOL ok = redirected;
+        // window is valid only when the directory redirect is visible and
+        // every required store path is reachable through it.
+        BOOL ok = redirected && accessible;
         VSNote([NSString stringWithFormat:
             @"Trustd path window %@ -> %@: F_GETPATH=%@ (redirected=%d) "
-            @"probe valid.sqlite3=%@%@ trustd=%@%@", dir, standIn,
-            seenPath ?: @"?", redirected, VSProbeName(db),
+            @"accessible=%d %@ probe valid.sqlite3=%@%@ trustd=%@%@",
+            dir, standIn, seenPath ?: @"?", redirected, accessible,
+            accessProblem ?: @"", VSProbeName(db),
             VSProbeDetail(db, dbCode), VSProbeName(td),
             VSProbeDetail(td, dirCode)]);
         if (!ok) {
             lastError = [NSString stringWithFormat:
-                @"%@ -> %@ did not redirect valid.sqlite3 (F_GETPATH=%@)",
-                dir, standIn, seenPath ?: @"unavailable"];
+                @"%@ -> %@ unusable (F_GETPATH=%@, %@)", dir, standIn,
+                seenPath ?: @"unavailable",
+                accessProblem ?: @"redirect validation failed"];
             VSNote([@"Trustd path window "
                 stringByAppendingString:lastError]);
         }

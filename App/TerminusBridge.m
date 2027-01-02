@@ -208,6 +208,11 @@ static BOOL gWindowOpenNow;
 static NSInteger gWindowDepth;
 static BOOL gTrustdWindowOpenNow;
 static NSInteger gTrustdWindowDepth;
+static BOOL gTrustdWindowKernelHeld;
+static NSString *gTrustdWindowDirectory;
+static NSString *gTrustdWindowStandIn;
+static NSString *gTrustdWindowLastError;
+static int gTrustdWindowEnterResult;
 static NSDictionary *VSValidStateRecord(NSString *name);
 static NSDictionary *VSValidBootRecord(NSString *name);
 static BOOL VSPathWindowAvailable(void);
@@ -1313,12 +1318,6 @@ void vesper_misdb_window_leave(void) {
 }
 
 // MARK: - trustd directory-vnode path window
-
-static BOOL gTrustdWindowKernelHeld;
-static NSString *gTrustdWindowDirectory;
-static NSString *gTrustdWindowStandIn;
-static NSString *gTrustdWindowLastError;
-static int gTrustdWindowEnterResult;
 
 static void VSSetTrustdWindowError(NSString *text) {
     @synchronized ([NSFileManager class]) {

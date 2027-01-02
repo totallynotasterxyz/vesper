@@ -1185,7 +1185,7 @@ struct MisDBView: View {
                         ModHeaderText(text: "• Every mutation first saves a verified backup with SQLite's online backup API into Documents/ModBackups/MisDB/<timestamp>-<location>/, with a manifest recording the original path. Restore refuses unknown paths, invalid databases and page-size mismatches, and takes a safety backup + verified rollback.")
                         ModHeaderText(text: "• Triggers are generated from the live schema (recursion-safe WHEN guards, unconditional online_auth delete protection, and a profile UPDATE guard). Installed trigger SQL is compared byte-for-byte after normalization.")
                         ModHeaderText(text: "• For an already expired certificate, set the date back before installing or launching the app, then restore the date. The triggers stop iOS from deleting those profiles later.")
-                        ModHeaderText(text: "• This does not bypass OCSP blacklists. Pair it with Remove Blacklist on the main screen. Enterprise certs are not auto-trusted.")
+                        ModHeaderText(text: "• This does not bypass OCSP blacklists. Pair it with Remove Blacklist on the main screen. Profiles are never added to trusted_team_ids, so certificate trust stays at the system default (no automatic certificate trust).")
                         ModHeaderText(text: "• Trigger logic adapted from khanhduytran0's MissedRevoke (iOS 26+) and LiveSimBooter's provisioning-cleanup notes, hardened for schema variants and recursive trigger settings.")
                         VStack(alignment: .leading, spacing: 3) {
                             ForEach(visibleStatuses, id: \.path) { status in

@@ -2548,6 +2548,7 @@ final class TrustdStore: ObservableObject {
     @Published private(set) var isBusy = false
     @Published private(set) var banner: String?
     @Published private(set) var bannerIsError = false
+    @Published private(set) var restartPrompt = false
 
     private var generation = 0
     private var clearBusyOnReload = false
@@ -2579,7 +2580,7 @@ final class TrustdStore: ObservableObject {
 
     func clear() {
         guard !isBusy else { return }
-        beginOperation {
+        beginOperation(requiresRestart: true) {
             TrustdEngine.clear()
         }
     }
@@ -2601,22 +2602,29 @@ final class TrustdStore: ObservableObject {
 
     func restore(from backupURL: URL) {
         guard !isBusy else { return }
-        beginOperation {
+        beginOperation(requiresRestart: true) {
             TrustdEngine.restore(from: backupURL)
         }
     }
 
-    private func beginOperation(_ work: @escaping () -> (ok: Bool, message: String)) {
+    func dismissRestartPrompt() {
+        restartPrompt = false
+    }
+
+    private func beginOperation(requiresRestart: Bool = false,
+                                _ work: @escaping () -> (ok: Bool, message: String)) {
         generation += 1
         clearBusyOnReload = false
         isBusy = true
         banner = nil
+        restartPrompt = false
         DispatchQueue.global(qos: .userInitiated).async {
             let result = work()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.banner = result.message
                 self.bannerIsError = !result.ok
+                self.restartPrompt = result.ok && requiresRestart
                 UINotificationFeedbackGenerator().notificationOccurred(result.ok ? .success : .error)
                 // Keep busy until the new status/backups have been applied so
                 // buttons cannot act on the pre-operation state.

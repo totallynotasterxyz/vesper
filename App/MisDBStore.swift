@@ -792,12 +792,18 @@ enum MisDBSQL {
             let conds = forcedAuth.map { "\($0.column) IS NOT \($0.value)" }.joined(separator: " OR ")
             authToFix = scalar(db, "SELECT COUNT(*) FROM online_auth WHERE \(conds)") ?? 0
         }
+        var autoTrustedTeams = 0
+        if schema.hasColumns("trusted_team_ids", ["team_id"]),
+           schema.hasColumns("profiles", ["team_id"]) {
+            autoTrustedTeams = scalar(db, "SELECT COUNT(*) FROM trusted_team_ids WHERE team_id IN (SELECT team_id FROM profiles WHERE team_id IS NOT NULL)") ?? 0
+        }
         let normalize = MisDBBypassPlanner.normalizeSQL(for: schema)
         if !normalize.isEmpty, let error = exec(db, normalize) {
             return failAndRollback("Could not normalize existing mis.db rows: \(error)")
         }
         if profilesToFix > 0 { clearedText += "Normalized \(profilesToFix) existing profile(s). " }
         if authToFix > 0 { clearedText += "Reset \(authToFix) existing online-auth row(s). " }
+        if autoTrustedTeams > 0 { clearedText += "Removed \(autoTrustedTeams) auto-trusted team row(s). " }
         for check in MisDBBypassPlanner.normalizedVerificationSQL(for: schema, cleanRejections: cleanRejections) {
             let remaining = scalar(db, check.sql) ?? -1
             if remaining != 0 {

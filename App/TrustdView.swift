@@ -158,6 +158,14 @@ struct TrustdView: View {
                 Text("This overwrites the live trustd caches with the selected backup.")
             }
         }
+        .alert("Restart required", isPresented: Binding(
+            get: { trustd.restartPrompt },
+            set: { if !$0 { trustd.dismissRestartPrompt() } }
+        )) {
+            Button("OK", role: .cancel) { trustd.dismissRestartPrompt() }
+        } message: {
+            Text("trustd may keep the old revocation caches open until it restarts. Reboot the device (or restart trustd) before testing.")
+        }
     }
 
     private var statusCard: some View {

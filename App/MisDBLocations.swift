@@ -332,17 +332,15 @@ enum MisDBBypassPlanner {
             if profileColumns.contains("is_local") { forcedConds.append("NEW.is_local IS NOT 0") }
             let whenSQL = forcedConds.joined(separator: " OR ")
             let localSet = profileColumns.contains("is_local") ? ", is_local = 0" : ""
-            let teamInsert = schema.hasColumns("trusted_team_ids", ["team_id"])
-                ? "INSERT OR IGNORE INTO trusted_team_ids (team_id) SELECT NEW.team_id WHERE NEW.is_for_all_devices = 0 AND NEW.team_id IS NOT NULL;"
-                : ""
             // AFTER INSERT avoids rebuilding the row from a column list, so
             // future schemas with additional NOT NULL columns still work.
+            // Never insert into trusted_team_ids here: auto-trusting every
+            // profile's team breaks enterprise certificate validation.
             out.append(MisDBTrigger(name: "trigger_bypass_expire_profiles", sql: """
             CREATE TRIGGER trigger_bypass_expire_profiles
             AFTER INSERT ON profiles
             WHEN \(whenSQL)
             BEGIN
-                \(teamInsert)
                 UPDATE profiles SET expires = 9223372036854775807, is_for_all_devices = 1\(localSet) WHERE rowid = NEW.rowid;
             END
             """))
@@ -410,8 +408,11 @@ enum MisDBBypassPlanner {
         var statements: [String] = []
         let profileColumns = schema.tables["profiles"] ?? []
         if schema.hasColumns("trusted_team_ids", ["team_id"]),
-           schema.hasColumns("profiles", ["uuid", "team_id", "expires", "is_for_all_devices"]) {
-            statements.append("INSERT OR IGNORE INTO trusted_team_ids (team_id) SELECT DISTINCT team_id FROM profiles WHERE team_id IS NOT NULL;")
+           schema.hasColumns("profiles", ["team_id"]) {
+            // Older Vesper builds inserted every profile's team into
+            // trusted_team_ids. Remove those auto-trusted rows on reinstall
+            // so certificate trust returns to the system default.
+            statements.append("DELETE FROM trusted_team_ids WHERE team_id IN (SELECT DISTINCT team_id FROM profiles WHERE team_id IS NOT NULL);")
         }
         if schema.hasColumns("profiles", ["uuid", "team_id", "expires", "is_for_all_devices"]) {
             let localSet = profileColumns.contains("is_local") ? ", is_local = 0" : ""
@@ -437,6 +438,11 @@ enum MisDBBypassPlanner {
             if schema.hasTable("banned_cdhashes") {
                 checks.append(("banned_cdhashes", "SELECT COUNT(*) FROM banned_cdhashes"))
             }
+        }
+        if schema.hasColumns("trusted_team_ids", ["team_id"]),
+           schema.hasColumns("profiles", ["team_id"]) {
+            checks.append(("auto-trusted teams",
+                           "SELECT COUNT(*) FROM trusted_team_ids WHERE team_id IN (SELECT team_id FROM profiles WHERE team_id IS NOT NULL)"))
         }
         let profileColumns = schema.tables["profiles"] ?? []
         if schema.hasColumns("profiles", ["uuid", "team_id", "expires", "is_for_all_devices"]) {

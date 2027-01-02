@@ -20,8 +20,8 @@ struct TrustdView: View {
 
     private var stateLabel: String {
         if !trustd.status.checked { return "Scanning" }
-        if !trustd.status.exists { return "Absent" }
         if let error = trustd.status.error, !error.isEmpty { return "Error" }
+        if !trustd.status.exists { return "Absent" }
         return trustd.status.sanitized ? "Tombstoned" : "Active cache"
     }
 
@@ -82,8 +82,8 @@ struct TrustdView: View {
                                            badge: trustd.backups.isEmpty ? nil : "\(trustd.backups.count)")
                         }
                         .frame(maxWidth: .infinity)
-                        .disabled(!access.isReady || trustd.isBusy || trustd.backups.isEmpty)
-                        .opacity(!access.isReady || trustd.isBusy || trustd.backups.isEmpty ? 0.38 : 1)
+                        .disabled(!canOperate || trustd.backups.isEmpty)
+                        .opacity(!canOperate || trustd.backups.isEmpty ? 0.38 : 1)
                     }
 
                     VStack(alignment: .leading, spacing: 7) {
@@ -116,13 +116,12 @@ struct TrustdView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(VColor.ink, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
-        .onAppear { trustd.refresh() }
-        .onChange(of: access.isReady) { _, _ in trustd.refresh() }
-        .onChange(of: trustd.isBusy) { wasBusy, nowBusy in
-            if wasBusy && !nowBusy { trustd.refresh() }
+        .onAppear { if access.isReady { trustd.refresh() } }
+        .onChange(of: access.isReady) { _, ready in
+            if ready { trustd.refresh() }
         }
         .onReceive(NotificationCenter.default.publisher(for: .vesperBackupsDidChange)) { _ in
-            trustd.refresh()
+            if access.isReady { trustd.refresh() }
         }
         .alert("Clear trustd cache?", isPresented: $showClearConfirm) {
             Button("Cancel", role: .cancel) {}
@@ -164,7 +163,8 @@ struct TrustdView: View {
                 .foregroundStyle(VColor.muted.opacity(0.8))
                 .textSelection(.enabled)
             KeyRow(label: "FILE",
-                   value: trustd.status.exists ? "Present" : "Not found",
+                   value: trustd.status.exists ? "Present"
+                    : (trustd.status.error == nil ? "Not found" : "Unavailable"),
                    tint: trustd.status.exists ? VColor.text : VColor.muted)
             KeyRow(label: "STATE",
                    value: trustd.status.sanitized
@@ -184,7 +184,9 @@ struct TrustdView: View {
                access.isReady || trustd.status.exists {
                 InsetNote(icon: "xmark.octagon.fill", tint: VColor.danger, text: error)
             }
-            if trustd.status.checked && !trustd.isBusy && access.isReady && !trustd.status.exists {
+            if trustd.status.checked && !trustd.isBusy && access.isReady &&
+                !trustd.status.exists &&
+                (trustd.status.error == nil || trustd.status.error?.isEmpty == true) {
                 InsetNote(icon: "questionmark.folder", tint: VColor.copper,
                           text: "valid.sqlite3 was not found at the canonical path. Nothing to clear on this build.")
             }

@@ -146,7 +146,7 @@ struct ModsSheet: View {
             // Refresh lightweight hub badge stores only; heavy filesystem/image
             // tools scan lazily when opened to avoid an 11-store launch storm.
             misdb.refresh()
-            trustd.refresh()
+            if access.isReady { trustd.refresh() }
             prefs.refresh()
             launchd.refresh()
             backupBrowser.refresh()
@@ -154,7 +154,7 @@ struct ModsSheet: View {
         .onChange(of: access.isReady) { _, ready in
             if ready { MisDBLocations.invalidateDiscoveryCache() }
             misdb.refresh()
-            trustd.refresh()
+            if ready { trustd.refresh() }
             prefs.refresh()
             launchd.refresh()
             backupBrowser.refresh()
@@ -726,8 +726,8 @@ struct ModsSheet: View {
     private var trustdBadgeText: String {
         if !access.isReady { return "Locked" }
         if !trustd.status.checked { return "Scan" }
-        if !trustd.status.exists { return "Absent" }
         if let error = trustd.status.error, !error.isEmpty { return "Error" }
+        if !trustd.status.exists { return "Absent" }
         if trustd.status.sanitized { return "Cleared" }
         return trustd.status.rowCount > 0 ? "\(trustd.status.rowCount) rows" : "Ready"
     }

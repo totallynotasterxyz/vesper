@@ -150,7 +150,19 @@ enum TrustdEngine {
                 return "cannot resolve path"
             }
             defer { free(resolved) }
-            guard String(cString: resolved) == clean else { return "resolves through a symlink" }
+            let seen = String(cString: resolved)
+            if seen != clean {
+                // While the trustd path window redirects /private/var/protected,
+                // realpath() mirrors trustd paths under the stand-in directory.
+                let root = "/private/var/protected/trustd"
+                let suffix = String(clean.dropFirst(root.count))
+                let mirrors = ["/private/var/mobile/trustd", "/private/var/tmp/trustd"]
+                guard clean.hasPrefix(root + "/"),
+                      vesper_trustd_window_active(),
+                      mirrors.contains(where: { seen == $0 + suffix }) else {
+                    return "resolves through a symlink"
+                }
+            }
         }
         return nil
     }
@@ -179,29 +191,41 @@ enum TrustdEngine {
            (pst.st_mode & S_IFMT) == S_IFDIR {
             parentMeta = meta(from: pst)
         }
+        var metas: [String: TrustdFileMeta] = [main: mainMeta]
+        func failedRead(_ message: String) -> (snapshot: TrustdSnapshot?, error: String?) {
+            // readRegularData can fall back to FileTools.readFile, which takes
+            // temporary ownership. Put every captured metadata record (and the
+            // parent directory) back even when a later read/validation fails.
+            let partial = TrustdSnapshot(mainData: Data(), sidecars: [:],
+                                         metas: metas, parentMeta: parentMeta)
+            var out = message
+            if let note = restoreMetaOnly(partial) {
+                out += " Metadata restore warning: \(note)."
+            }
+            return (nil, out)
+        }
         let mainRead = readRegularData(main)
         guard let mainData = mainRead.data else {
-            return (nil, "\(main) read: \(mainRead.error ?? "unknown error")")
+            return failedRead("\(main) read: \(mainRead.error ?? "unknown error")")
         }
         guard hasSQLiteHeader(mainData) else {
-            return (nil, "valid.sqlite3 is not a SQLite database.")
+            return failedRead("valid.sqlite3 is not a SQLite database.")
         }
-        var metas: [String: TrustdFileMeta] = [main: mainMeta]
         var sidecars: [String: Data] = [:]
         for suffix in TrustdPaths.sidecarSuffixes {
             let path = TrustdPaths.sidecarPath(suffix)
             var sst = stat()
             guard lstat(path, &sst) == 0 else { continue }
             guard (sst.st_mode & S_IFMT) == S_IFREG else {
-                return (nil, "\(path) is not a regular file.")
+                return failedRead("\(path) is not a regular file.")
             }
             guard sst.st_nlink <= 8, sst.st_size >= 0, sst.st_size <= maxBytes else {
-                return (nil, "\(path) has an unexpected size or link count.")
+                return failedRead("\(path) has an unexpected size or link count.")
             }
             metas[path] = meta(from: sst)
             let read = readRegularData(path)
             guard let data = read.data else {
-                return (nil, "\(path) read: \(read.error ?? "unknown error")")
+                return failedRead("\(path) read: \(read.error ?? "unknown error")")
             }
             sidecars[suffix] = data
         }
@@ -219,7 +243,13 @@ enum TrustdEngine {
         result.path = TrustdPaths.main
         let main = TrustdPaths.main
         var st = stat()
-        guard lstat(main, &st) == 0 else { return result }
+        guard lstat(main, &st) == 0 else {
+            let code = errno
+            if code != ENOENT {
+                result.error = "stat failed: \(String(cString: strerror(code)))"
+            }
+            return result
+        }
         result.exists = true
         result.byteCount = Int64(st.st_size)
         result.modeText = String(format: "0%o", Int(st.st_mode & 0o7777))
@@ -503,9 +533,13 @@ enum TrustdEngine {
                     guard lstat(main.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
                     var verified = false
                     if let manifest = readManifest(in: dir),
-                       let entry = manifest.entries.first(where: { $0.path == TrustdPaths.main }),
-                       let data = try? FileTools.readRegularNoFollow(main.path, maxBytes: maxBytes) {
-                        verified = sha256Hex(data) == entry.sha256
+                       manifest.entries.contains(where: { $0.path == TrustdPaths.main }) {
+                        verified = manifest.entries.allSatisfy { entry in
+                            let url = dir.appendingPathComponent(entry.file)
+                            guard let data = try? FileTools.readRegularNoFollow(
+                                url.path, maxBytes: maxBytes) else { return false }
+                            return sha256Hex(data) == entry.sha256
+                        }
                     }
                     return TrustdBackup(url: main, byteCount: Int64(st.st_size), verified: verified)
                 }
@@ -891,10 +925,10 @@ enum TrustdEngine {
                     failure = "verification failed (\(check.error ?? "rows \(check.rowCount), mode \(check.modeText)"))"
                 }
                 if let parentError = restoreParentMeta(snapshot.parentMeta) {
-                    if failure == nil {
-                        metaWarnings.append(parentError)
-                    } else {
+                    if failure != nil {
                         failure = (failure ?? "") + "; parent metadata: \(parentError)"
+                    } else {
+                        failure = "parent metadata: \(parentError)"
                     }
                 }
             }
@@ -1106,19 +1140,29 @@ final class TrustdStore: ObservableObject {
     @Published private(set) var bannerIsError = false
 
     private var generation = 0
+    private var clearBusyOnReload = false
 
     var exists: Bool { status.exists }
 
     func refresh() {
+        reload(clearBusy: false)
+    }
+
+    private func reload(clearBusy: Bool) {
         generation += 1
         let gen = generation
+        if clearBusy { clearBusyOnReload = true }
         DispatchQueue.global(qos: .userInitiated).async {
             let nextStatus = TrustdEngine.status()
             let nextBackups = TrustdEngine.listBackups()
             DispatchQueue.main.async { [weak self] in
-                guard let self, !self.isBusy, self.generation == gen else { return }
+                guard let self, self.generation == gen else { return }
                 self.status = nextStatus
                 self.backups = nextBackups
+                if self.clearBusyOnReload {
+                    self.clearBusyOnReload = false
+                    self.isBusy = false
+                }
             }
         }
     }
@@ -1154,17 +1198,19 @@ final class TrustdStore: ObservableObject {
 
     private func beginOperation(_ work: @escaping () -> (ok: Bool, message: String)) {
         generation += 1
+        clearBusyOnReload = false
         isBusy = true
         banner = nil
         DispatchQueue.global(qos: .userInitiated).async {
             let result = work()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.isBusy = false
                 self.banner = result.message
                 self.bannerIsError = !result.ok
                 UINotificationFeedbackGenerator().notificationOccurred(result.ok ? .success : .error)
-                self.refresh()
+                // Keep busy until the new status/backups have been applied so
+                // buttons cannot act on the pre-operation state.
+                self.reload(clearBusy: true)
             }
         }
     }

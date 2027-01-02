@@ -180,7 +180,7 @@ struct ModsSheet: View {
             } label: {
                 ModRow(icon: "checkmark.seal",
                        title: "trustd cache",
-                       detail: "Clear the CRLite certificate revocation database (valid.sqlite3) with verified backup and tombstone.",
+                       detail: "Clear the CRLite and OCSP certificate revocation caches with verified backups and tombstones.",
                        badge: trustdBadgeText, badgeTint: trustdBadgeTint,
                        locked: !access.isReady)
             }
@@ -386,7 +386,7 @@ struct ModsSheet: View {
         let matchingPrefFiles = PrefFiles.all.filter { matches($0.title, $0.subtitle, $0.path) }
 
         let showMis = matches("Mis.db bypass", "revoke", "expiry", "sqlite", "triggers")
-        let showTrustd = matches("trustd cache", "trustd", "crlite", "certificate revocation", "valid.sqlite3", "ocsp")
+        let showTrustd = matches("trustd cache", "trustd", "crlite", "certificate revocation", "valid.sqlite3", "ocsp", "ocspcache.sqlite3")
         let showLimit = matches("App install limit", "3-app", "sideload", "xattr")
         let showApps = matches("Apps & Profiles", "provisioning", "certificate", "entitlements", "bundle", "inspector")
         let showDevice = matches("Device Info", "hardware", "battery", "storage", "thermal")
@@ -418,7 +418,7 @@ struct ModsSheet: View {
                 if showTrustd {
                     NavigationLink { TrustdView() } label: {
                         ModRow(icon: "checkmark.seal", title: "trustd cache",
-                               detail: "Clear the CRLite certificate revocation database with verified backup and tombstone.",
+                               detail: "Clear the CRLite and OCSP revocation caches with verified backups and tombstones.",
                                badge: trustdBadgeText, badgeTint: trustdBadgeTint, locked: !access.isReady)
                     }.buttonStyle(.plain)
                 }
@@ -727,14 +727,17 @@ struct ModsSheet: View {
         if !access.isReady { return "Locked" }
         if !trustd.status.checked { return "Scan" }
         if let error = trustd.status.error, !error.isEmpty { return "Error" }
+        if let error = trustd.status.ocspError, !error.isEmpty { return "Error" }
         if !trustd.status.exists { return "Absent" }
         if trustd.status.sanitized { return "Cleared" }
-        return trustd.status.rowCount > 0 ? "\(trustd.status.rowCount) rows" : "Ready"
+        let rows = trustd.status.revocationRowCount + trustd.status.ocspRowCount
+        return rows > 0 ? "\(rows) rows" : "Ready"
     }
 
     private var trustdBadgeTint: Color {
         if !access.isReady { return VColor.muted }
         if let error = trustd.status.error, !error.isEmpty { return VColor.danger }
+        if let error = trustd.status.ocspError, !error.isEmpty { return VColor.danger }
         if trustd.status.sanitized { return VColor.signal }
         return trustd.status.exists ? VColor.copper : VColor.muted
     }
@@ -1278,7 +1281,7 @@ struct MisDBView: View {
                     .font(.vsMono(9.5, weight: .semibold))
                     .foregroundStyle(VColor.muted)
             }
-            ModHeaderText(text: "Vesper only inspects these locations. trustd valid.sqlite3 is managed from the trustd cache screen; the remaining stores are entitlement-protected, binary MobileAsset data, or migrated at startup, so they are never modified here.")
+            ModHeaderText(text: "Vesper only inspects these locations. trustd valid.sqlite3 and private/ocspcache.sqlite3 are managed from the trustd cache screen; the remaining stores are entitlement-protected, binary MobileAsset data, or migrated at startup, so they are never modified here.")
             if legacyProfileCount > 0 {
                 KeyRow(label: "LEGACY PROFILES",
                        value: "\(legacyProfileCount) 36-char file(s) in ProvisioningProfiles — imported into mis.db at next start",

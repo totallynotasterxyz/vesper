@@ -191,8 +191,14 @@ static NSString *const kWindowStateFile = @".terminus_window";
 static NSString *const kWindowOriginalFile = @".terminus_window_orig";
 static NSString *const kTrustdParentPath = @"/private/var/protected";
 static NSString *const kTrustdPath = @"/private/var/protected/trustd";
+static NSString *const kTrustdPrivatePath =
+    @"/private/var/protected/trustd/private";
 static NSString *const kTrustdDBPath =
     @"/private/var/protected/trustd/valid.sqlite3";
+static NSString *const kTrustdOCSPPath =
+    @"/private/var/protected/trustd/private/ocspcache.sqlite3";
+static NSString *const kTrustdReplaceFlagPath =
+    @"/private/var/protected/trustd/.valid_replace";
 static NSString *const kTrustdStandInPath = @"/private/var/mobile";
 static NSString *const kTrustdWindowStateFile = @".terminus_trustd_window";
 static NSString *const kTrustdWindowOriginalFile =
@@ -1749,7 +1755,8 @@ static int VSSandboxEscapeLocked(void) {
         // stays active as a fallback.
         NSDictionary<NSString *, NSString *> *tokens = krw_sandbox_issue_tokens(
             @[@"/", @"/private/var", kProtectedPath, kTrustdParentPath,
-              kTrustdPath, kTrustdDBPath], logger, &failure);
+              kTrustdPath, kTrustdPrivatePath, kTrustdDBPath, kTrustdOCSPPath,
+              kTrustdReplaceFlagPath], logger, &failure);
         VSRemoveStateFile(kAttemptsFile);
         if (!tokens) {
             int closed = krw_deinit();

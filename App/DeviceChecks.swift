@@ -274,7 +274,7 @@ enum DeviceChecks {
             items.append(CheckItem(
                 id: "revokestores",
                 title: "Related revocation stores",
-                detail: "No legacy MobileIdentityData or trustd revocation stores were found or are accessible.",
+                detail: "No legacy MobileIdentityData or trustd revocation stores (valid.sqlite3, ocspcache.sqlite3) were found or are accessible.",
                 status: .info))
         } else {
             var parts = related.map { "\($0.label): \($0.stateText)" }

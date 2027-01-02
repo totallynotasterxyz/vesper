@@ -564,7 +564,7 @@ struct ContentView: View {
             .disabled(!access.isReady)
             .opacity(access.isReady ? 1 : 0.38)
 
-            Text("Backups live in Documents/BlacklistBackups. File sharing is on, so they are visible in Files → On My iPhone → Vesper. trustd's CRLite database (valid.sqlite3) backs up to Documents/ModBackups/Trustd instead.")
+            Text("Backups live in Documents/BlacklistBackups. File sharing is on, so they are visible in Files → On My iPhone → Vesper. trustd's revocation caches (valid.sqlite3 and private/ocspcache.sqlite3) back up to Documents/ModBackups/Trustd instead.")
                 .font(.system(size: 12))
                 .foregroundStyle(VColor.muted.opacity(0.85))
                 .fixedSize(horizontal: false, vertical: true)

@@ -65,7 +65,7 @@ enum MisDBRelatedStores {
         ("/private/var/protected/trustd/valid.sqlite3", "trustd CRLite database",
          "Certificate revocation (CRLite) cache; clear it from the trustd cache screen."),
         ("/private/var/protected/trustd/private/ocspcache.sqlite3", "trustd OCSP cache",
-         "Certificate OCSP response cache; trustd-entitlement protected, status only."),
+         "Certificate OCSP response cache; clear it from the trustd cache screen."),
         ("/private/var/protected/trustd/private/TrustStore.sqlite3", "trustd trust store",
          "System trust store; trustd-entitlement protected, status only."),
         ("/private/var/protected/trustd/private/Admin.plist", "trustd admin settings",
@@ -79,7 +79,7 @@ enum MisDBRelatedStores {
     private static let trustdPrivateRoot = "/private/var/protected/trustd/private"
     private static let trustdUserFiles: [(name: String, label: String, note: String)] = [
         ("ocspcache.sqlite3", "trustd OCSP cache (per-user)",
-         "Per-user OCSP response cache; read-only status."),
+         "Per-user OCSP response cache; the main trustd cache is cleared from the trustd cache screen."),
         ("TrustStore.sqlite3", "trustd trust store (per-user)",
          "Per-user trust store; read-only status.")
     ]

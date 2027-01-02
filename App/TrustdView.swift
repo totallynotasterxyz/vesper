@@ -1,8 +1,10 @@
 import SwiftUI
 
-/// trustd's CRLite certificate revocation cache. Clearing replaces
-/// valid.sqlite3 with an empty WAL-mode database (same schema, zero rows,
-/// mode 0444) and removes its sidecars, after a verified backup.
+/// trustd's certificate revocation caches: CRLite (valid.sqlite3) and the
+/// OCSP response cache (private/ocspcache.sqlite3). Clearing empties the
+/// revocation payload while keeping the CRLite admin metadata trustd needs to
+/// treat the database as current, replaces both files with mobile-owned 0444
+/// WAL-mode tombstones, and removes sidecars after a verified backup.
 struct TrustdView: View {
     @EnvironmentObject private var access: AccessModel
     @EnvironmentObject private var trustd: TrustdStore
@@ -11,23 +13,31 @@ struct TrustdView: View {
     @State private var pendingRestore: TrustdBackup?
 
     private var canOperate: Bool {
-        access.isReady && !trustd.isBusy && trustd.status.exists && trustd.status.accessible
+        access.isReady && !trustd.isBusy && trustd.status.exists &&
+            trustd.status.accessible &&
+            (!trustd.status.ocspExists || trustd.status.ocspAccessible)
     }
 
     private var canClear: Bool {
         canOperate && !trustd.status.sanitized
     }
 
+    private var errorText: String? {
+        if let error = trustd.status.error, !error.isEmpty { return error }
+        if let error = trustd.status.ocspError, !error.isEmpty { return error }
+        return nil
+    }
+
     private var stateLabel: String {
         if !trustd.status.checked { return "Scanning" }
-        if let error = trustd.status.error, !error.isEmpty { return "Error" }
+        if errorText != nil { return "Error" }
         if !trustd.status.exists { return "Absent" }
         return trustd.status.sanitized ? "Tombstoned" : "Active cache"
     }
 
     private var stateTint: Color {
         if !access.isReady && !trustd.status.accessible { return VColor.muted }
-        if let error = trustd.status.error, !error.isEmpty { return VColor.danger }
+        if errorText != nil { return VColor.danger }
         if trustd.status.sanitized { return VColor.signal }
         return trustd.status.exists ? VColor.copper : VColor.muted
     }
@@ -40,7 +50,7 @@ struct TrustdView: View {
                     Text("trustd cache")
                         .font(.system(size: 28, weight: .semibold, design: .serif))
                         .foregroundStyle(VColor.text)
-                    ModHeaderText(text: "iOS also caches certificate revocations in trustd's CRLite database at /private/var/protected/trustd/valid.sqlite3. Emptying it removes cached revocation rows that can block sideloaded apps; it does not remove mis.db rejections or MobileIdentityData plists.")
+                    ModHeaderText(text: "iOS caches certificate revocations in two trustd stores: the CRLite database at /private/var/protected/trustd/valid.sqlite3 and OCSP responses at /private/var/protected/trustd/private/ocspcache.sqlite3. Clearing both removes cached revocation entries that can block sideloaded apps; it does not remove mis.db rejections or MobileIdentityData plists.")
 
                     if !access.isReady {
                         InsetNote(icon: "lock.fill", tint: VColor.copper,
@@ -91,11 +101,15 @@ struct TrustdView: View {
                             .font(.vsMono(9.5, weight: .semibold))
                             .tracking(1.4)
                             .foregroundStyle(VColor.muted)
-                        ModHeaderText(text: "• Before any change Vesper saves valid.sqlite3 and every sidecar to Documents/ModBackups/Trustd/<timestamp>/ with SHA-256 and ownership metadata in manifest.plist. Restore validates the backup, takes a safety backup of the current cache, verifies read-back, and rolls back automatically on failure.")
-                        ModHeaderText(text: "• Clearing replaces valid.sqlite3 with a valid empty WAL-mode SQLite database that keeps the original schema, removes -wal / -shm / -journal sidecars, leaves the file owned by mobile at mode 0444 so trustd cannot rewrite it, and restores the trustd folder's original owner and mode.")
-                        ModHeaderText(text: "• The tombstone is a cached revocation list: trustd treats it as clean until a fresh list is downloaded. Pair this with Remove Blacklist and Mis.db bypass. Reboot or relaunch scoped apps after clearing.")
+                        ModHeaderText(text: "• Before any change Vesper saves valid.sqlite3, ocspcache.sqlite3 and every sidecar to Documents/ModBackups/Trustd/<timestamp>/ with SHA-256 and ownership metadata in manifest.plist. Restore validates the backups, takes a safety backup of the current caches, verifies read-back, and rolls back automatically on failure.")
+                        ModHeaderText(text: "• Clearing removes every revocation row from the CRLite payload tables and empties the OCSP cache. It preserves the CRLite admin metadata (version, generation, schema/format and source) so trustd does not treat the database as stale and copy the system CRLite snapshot back in, removes stale .valid_replace flags, and removes -wal / -shm / -journal sidecars.")
+                        ModHeaderText(text: "• Both remaining databases stay owned by mobile at mode 0444 so trustd cannot write or chmod rows back in, while the trustd and trustd/private folder owner and mode are restored after the operation. Restart trustd or reboot before testing; trustd can download a fresh list later.")
                         ModHeaderText(text: "• Triggers in mis.db are untouched by this screen, and trustd revocation policy itself is not modified.")
                         Text(TrustdPaths.main)
+                            .font(.vsMono(9.5))
+                            .foregroundStyle(VColor.muted.opacity(0.75))
+                            .textSelection(.enabled)
+                        Text(TrustdPaths.ocspMain)
                             .font(.vsMono(9.5))
                             .foregroundStyle(VColor.muted.opacity(0.75))
                             .textSelection(.enabled)
@@ -129,7 +143,7 @@ struct TrustdView: View {
                 trustd.clear()
             }
         } message: {
-            Text("Vesper first saves a verified backup of valid.sqlite3 and its sidecars, then replaces it with an empty WAL-mode database (zero rows, mobile-owned mode 0444, trustd folder owner restored) and removes the -wal / -shm / -journal files. The live cache's revocation rows are discarded and trustd will download a fresh list later.")
+            Text("Vesper first saves a verified backup of valid.sqlite3, ocspcache.sqlite3 and their sidecars, then empties revocation rows in both stores, preserves the CRLite admin metadata, removes sidecars and stale .valid_replace, and leaves mobile-owned 0444 tombstones before restoring the trustd folder owners. Restart trustd or reboot before testing.")
         }
         .alert("Restore trustd backup?", isPresented: $showRestoreConfirm) {
             Button("Cancel", role: .cancel) { pendingRestore = nil }
@@ -139,9 +153,9 @@ struct TrustdView: View {
             }
         } message: {
             if let backup = pendingRestore {
-                Text("This overwrites the live trustd cache with backup \(backup.name). A verified safety backup of the current cache is taken first and restored automatically if verification fails.")
+                Text("This overwrites the live trustd caches with backup \(backup.name). A verified safety backup of the current caches is taken first and restored automatically if verification fails.")
             } else {
-                Text("This overwrites the live trustd cache with the selected backup.")
+                Text("This overwrites the live trustd caches with the selected backup.")
             }
         }
     }
@@ -149,7 +163,7 @@ struct TrustdView: View {
     private var statusCard: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Text("TRUSTD CRLITE STORE")
+                Text("TRUSTD REVOCATION STORES")
                     .font(.vsMono(9.5, weight: .semibold))
                     .tracking(1.4)
                     .foregroundStyle(VColor.muted)
@@ -167,12 +181,14 @@ struct TrustdView: View {
                     : (trustd.status.error == nil ? "Not found" : "Unavailable"),
                    tint: trustd.status.exists ? VColor.text : VColor.muted)
             KeyRow(label: "STATE",
-                   value: trustd.status.sanitized
-                    ? "Empty tombstone · mode \(trustd.status.modeText)"
+                   value: trustd.status.validSanitized
+                    ? "Revocation tables empty · admin metadata valid · mode \(trustd.status.modeText)"
                     : (trustd.status.exists ? "Mode \(trustd.status.modeText) · owner \(trustd.status.ownerText)" : "—"),
-                   tint: stateTint)
+                   tint: trustd.status.validSanitized ? VColor.signal : stateTint)
             KeyRow(label: "SCHEMA",
-                   value: trustd.status.tableCount > 0 ? "\(trustd.status.tableCount) table(s) · \(trustd.status.rowCount) row(s)" : "—")
+                   value: trustd.status.tableCount > 0
+                    ? "\(trustd.status.tableCount) table(s) · \(trustd.status.revocationRowCount) revocation row(s) · \(trustd.status.metadataRowCount) metadata row(s)"
+                    : "—")
             KeyRow(label: "SIZE",
                    value: trustd.status.exists
                     ? ByteCountFormatter.string(fromByteCount: trustd.status.byteCount, countStyle: .file)
@@ -180,7 +196,33 @@ struct TrustdView: View {
             KeyRow(label: "SIDECARS",
                    value: trustd.status.sidecarNames.isEmpty ? "None" : trustd.status.sidecarNames.joined(separator: " · "),
                    tint: trustd.status.sidecarNames.isEmpty ? VColor.muted : VColor.copper)
-            if let error = trustd.status.error, !error.isEmpty,
+
+            Divider().overlay(VColor.stroke)
+
+            Text("OCSP RESPONSE CACHE")
+                .font(.vsMono(9.5, weight: .semibold))
+                .tracking(1.4)
+                .foregroundStyle(VColor.muted)
+            Text(TrustdPaths.ocspMain)
+                .font(.vsMono(9.5))
+                .foregroundStyle(VColor.muted.opacity(0.8))
+                .textSelection(.enabled)
+            KeyRow(label: "STATE",
+                   value: !trustd.status.ocspExists
+                    ? "Absent"
+                    : (trustd.status.ocspSanitized
+                        ? "Empty tombstone · mode \(trustd.status.ocspModeText)"
+                        : "\(trustd.status.ocspRowCount) row(s) · mode \(trustd.status.ocspModeText) · owner \(trustd.status.ocspOwnerText)"),
+                   tint: trustd.status.ocspSanitized ? VColor.signal : VColor.copper)
+            KeyRow(label: "SCHEMA",
+                   value: trustd.status.ocspTableCount > 0
+                    ? "\(trustd.status.ocspTableCount) table(s) · \(trustd.status.ocspRowCount) row(s)"
+                    : "—")
+            KeyRow(label: "SIDECARS",
+                   value: trustd.status.ocspSidecarNames.isEmpty ? "None" : trustd.status.ocspSidecarNames.joined(separator: " · "),
+                   tint: trustd.status.ocspSidecarNames.isEmpty ? VColor.muted : VColor.copper)
+
+            if let error = errorText,
                access.isReady || trustd.status.exists {
                 InsetNote(icon: "xmark.octagon.fill", tint: VColor.danger, text: error)
             }

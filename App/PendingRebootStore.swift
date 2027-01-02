@@ -93,33 +93,56 @@ struct PendingRebootBanner: View {
     @EnvironmentObject private var pending: PendingRebootStore
 
     var body: some View {
-        if !pending.changes.isEmpty {
-            HStack(alignment: .center, spacing: 10) {
-                Image(systemName: pending.highestKind == .reboot ? "arrow.triangle.2.circlepath.circle.fill" : "sparkles")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(VColor.copper)
-                Text(pending.summaryText)
-                    .font(.vsMono(10.5, weight: .medium))
-                    .foregroundStyle(VColor.text)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 4)
-                Button {
-                    pending.dismissAll()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(VColor.muted)
-                        .frame(width: 28, height: 28)
-                        .contentShape(Rectangle())
+        Group {
+            if !pending.changes.isEmpty {
+                HStack(alignment: .center, spacing: 11) {
+                    ZStack {
+                        Circle()
+                            .fill(VColor.copper.opacity(0.16))
+                            .frame(width: 34, height: 34)
+                        Image(systemName: pending.highestKind == .reboot ? "arrow.triangle.2.circlepath" : "sparkles")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(VColor.copper)
+                            .symbolEffect(.bounce, value: pending.changes.count)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("RELOAD PENDING")
+                            .font(.vsMono(8.5, weight: .bold))
+                            .tracking(1.5)
+                            .foregroundStyle(VColor.copper)
+                        Text(pending.summaryText)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(VColor.text)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 4)
+                    Button {
+                        VHaptic.tap()
+                        withAnimation(.vSpring) { pending.dismissAll() }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .heavy))
+                            .foregroundStyle(VColor.textDim)
+                            .frame(width: 30, height: 30)
+                            .background(Circle().fill(Color.white.opacity(0.07)))
+                            .overlay(Circle().strokeBorder(VColor.stroke.opacity(0.9), lineWidth: 1))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss pending reload reminder")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Dismiss pending reload reminder")
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .vInsetSurface(cornerRadius: 18, tint: VColor.copper)
+                .shadow(color: VColor.copper.opacity(0.16), radius: 14, x: 0, y: 6)
+                .transition(.asymmetric(
+                    insertion: .move(edge: .top).combined(with: .opacity),
+                    removal: .opacity.combined(with: .scale(scale: 0.96))
+                ))
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.copper.opacity(0.11)))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.copper.opacity(0.35), lineWidth: 1))
         }
+        .animation(.vSpring, value: pending.changes)
     }
 }

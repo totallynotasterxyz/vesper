@@ -230,7 +230,7 @@ struct DaemonManagerView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Daemon Manager")
-                        .font(.system(size: 28, weight: .semibold, design: .serif))
+                        .font(.vsDisplay(28, weight: .heavy))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Disable curated groups of launchd services by writing labels into /private/var/db/com.apple.xpc.launchd/disabled.plist. The original plist is backed up once in Documents/ModBackups/Launchd and every write is read back. Reboot to apply; switching a group back on removes its labels.")
 
@@ -276,8 +276,7 @@ struct DaemonManagerView: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
-                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.panel))
-                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+                    .vInsetSurface(cornerRadius: 14)
 
                     ForEach(filteredStandardGroups) { group in
                         groupCard(group)
@@ -436,8 +435,7 @@ struct DaemonManagerView: View {
         }
         .padding(13)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(VColor.panel))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+        .vInsetSurface(cornerRadius: 16)
         .disabled(!canEdit)
         .opacity(!canEdit ? 0.6 : 1)
     }

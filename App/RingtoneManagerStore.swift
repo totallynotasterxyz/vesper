@@ -334,7 +334,7 @@ struct RingtoneManagerView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Ringtones")
-                        .font(.system(size: 28, weight: .semibold, design: .serif))
+                        .font(.vsDisplay(28, weight: .heavy))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Import custom AAC .m4r or .m4a tones from Files directly into iOS's ringtone library. Originals of Ringtones.plist are backed up in Documents/ModBackups/Ringtones.")
 
@@ -407,8 +407,7 @@ struct RingtoneManagerView: View {
                         }
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.panel))
-                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+                        .vInsetSurface(cornerRadius: 14)
                     }
 
                     Button {

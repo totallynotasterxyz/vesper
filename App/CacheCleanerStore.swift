@@ -427,7 +427,7 @@ struct CacheCleanerView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Cache Cleaner")
-                        .font(.system(size: 28, weight: .semibold, design: .serif))
+                        .font(.vsDisplay(28, weight: .heavy))
                         .foregroundStyle(VColor.text)
                     ModHeaderText(text: "Clears third-party app cache folders under /private/var/mobile/Containers/Data/Application and deletes .ips/.crash reports. Apple system apps are skipped. Nothing is selected by default; clearing a cache keeps the folder and removes only its contents.")
 
@@ -527,8 +527,7 @@ struct CacheCleanerView: View {
                         }
                     }
                 }
-                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.inset))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+                .vInsetSurface(cornerRadius: 14)
             }
         }
     }
@@ -566,8 +565,7 @@ struct CacheCleanerView: View {
                         }
                     }
                 }
-                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VColor.inset))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VColor.stroke, lineWidth: 1))
+                .vInsetSurface(cornerRadius: 14)
             }
         }
     }

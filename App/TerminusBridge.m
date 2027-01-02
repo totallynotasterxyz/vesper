@@ -197,8 +197,6 @@ static NSString *const kTrustdDBPath =
     @"/private/var/protected/trustd/valid.sqlite3";
 static NSString *const kTrustdOCSPPath =
     @"/private/var/protected/trustd/private/ocspcache.sqlite3";
-static NSString *const kTrustdReplaceFlagPath =
-    @"/private/var/protected/trustd/.valid_replace";
 static NSString *const kTrustdStandInPath = @"/private/var/mobile";
 static NSString *const kTrustdWindowStateFile = @".terminus_trustd_window";
 static NSString *const kTrustdWindowOriginalFile =
@@ -377,6 +375,22 @@ static NSString *VSSandboxProbeSummary(void) {
     }
     [parts addObject:[NSString stringWithFormat:@"trustd-db=%@%@%@",
         VSProbeName(trustdDB), VSProbeDetail(trustdDB, code), trustdDBMeta]];
+    code = 0;
+    VSWriteProbe trustdPriv = VSProbeDirectory(kTrustdPrivatePath, &code);
+    [parts addObject:[NSString stringWithFormat:@"trustd-private=%@%@",
+        VSProbeName(trustdPriv), VSProbeDetail(trustdPriv, code)]];
+    code = 0;
+    VSWriteProbe trustdOCSP = VSProbeOpenWrite(kTrustdOCSPPath, &code);
+    NSString *trustdOCSPMeta = @"";
+    struct stat ocspSt;
+    if (lstat(kTrustdOCSPPath.fileSystemRepresentation, &ocspSt) == 0) {
+        trustdOCSPMeta = [NSString stringWithFormat:@"; %u:%u mode 0%o flags 0x%x",
+            (unsigned)ocspSt.st_uid, (unsigned)ocspSt.st_gid,
+            (unsigned)(ocspSt.st_mode & 07777), (unsigned)ocspSt.st_flags];
+    }
+    [parts addObject:[NSString stringWithFormat:@"trustd-ocsp=%@%@%@",
+        VSProbeName(trustdOCSP), VSProbeDetail(trustdOCSP, code),
+        trustdOCSPMeta]];
 
     NSString *window = VSPathWindowDirectory();
     NSString *windowText = window
@@ -1290,15 +1304,33 @@ static void VSMarkTrustdWindowOpen(NSString *directory, NSString *standIn) {
 // mis.db window redirects MobileDevice. Returns 1 when a window is open,
 // 0 when direct writes/ownership repair can proceed without one, -1 on
 // failure.
+// The trustd tree has two stores plus their directory. A token or probe can
+// cover valid.sqlite3 while private/ocspcache.sqlite3 is still sandbox-denied,
+// so every path the operation touches has to be checked before deciding that
+// no path window is needed.
+static BOOL VSTrustdWindowProbeNeeded(void) {
+    VSWriteProbe db = VSProbeOpenWrite(kTrustdDBPath, NULL);
+    VSWriteProbe dir = VSProbeDirectory(kTrustdPath, NULL);
+    VSWriteProbe priv = VSProbeDirectory(kTrustdPrivatePath, NULL);
+    VSWriteProbe ocsp = VSProbeOpenWrite(kTrustdOCSPPath, NULL);
+    return db == VSWriteProbeSandboxBlocked ||
+        dir == VSWriteProbeSandboxBlocked ||
+        priv == VSWriteProbeSandboxBlocked ||
+        ocsp == VSWriteProbeSandboxBlocked;
+}
+
 static BOOL VSTrustdPathRedirected(NSString *directory, NSString *standIn,
                                     NSString **seenOut) {
-    if (![directory isKindOfClass:NSString.class] ||
-        ![standIn isKindOfClass:NSString.class] ||
-        ![kTrustdDBPath hasPrefix:directory]) return NO;
-    NSString *suffix = [kTrustdDBPath substringFromIndex:directory.length];
-    NSString *expected = [standIn stringByAppendingString:suffix];
-    int fd = open(kTrustdDBPath.fileSystemRepresentation,
-                  O_RDONLY | O_CLOEXEC);
+    // Only the protected directory vnode is renamed, and only to one of the
+    // two known stand-ins; anything else in a saved record is not trusted.
+    if (![directory isEqualToString:kTrustdParentPath]) return NO;
+    if (![standIn isEqualToString:kTrustdStandInPath] &&
+        ![standIn isEqualToString:kWindowStandIn]) return NO;
+    NSString *expected = [standIn stringByAppendingPathComponent:@"trustd"];
+    // Validate the trustd directory itself so the check does not depend on
+    // valid.sqlite3 existing or being readable by the sandbox.
+    int fd = open(kTrustdPath.fileSystemRepresentation,
+                  O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return NO;
     char buffer[PATH_MAX] = {0};
     BOOL ok = fcntl(fd, F_GETPATH, buffer) == 0;
@@ -1317,10 +1349,7 @@ static int VSEstablishTrustdWindowLocked(BOOL keepOpen, NSString **errorOut) {
         if (errorOut) *errorOut = restoreError;
         return -1;
     }
-    VSWriteProbe directDB = VSProbeOpenWrite(kTrustdDBPath, NULL);
-    VSWriteProbe directDir = VSProbeDirectory(kTrustdPath, NULL);
-    if (directDB != VSWriteProbeSandboxBlocked &&
-        directDir != VSWriteProbeSandboxBlocked) {
+    if (!VSTrustdWindowProbeNeeded()) {
         VSClearWindowStateNamed(kTrustdWindowStateFile);
         if (errorOut) *errorOut = nil;
         return 0;
@@ -1470,14 +1499,9 @@ static int VSEnterTrustdWindowOuter(void) {
             return -1;
         }
         BOOL stale = VSValidBootRecord(kTrustdWindowOriginalFile) != nil;
-        if (!stale) {
-            VSWriteProbe dbProbe = VSProbeOpenWrite(kTrustdDBPath, NULL);
-            VSWriteProbe dirProbe = VSProbeDirectory(kTrustdPath, NULL);
-            if (dbProbe != VSWriteProbeSandboxBlocked &&
-                dirProbe != VSWriteProbeSandboxBlocked) {
-                VSClearWindowStateNamed(kTrustdWindowStateFile);
-                return 0;
-            }
+        if (!stale && !VSTrustdWindowProbeNeeded()) {
+            VSClearWindowStateNamed(kTrustdWindowStateFile);
+            return 0;
         }
         if (!VSSandboxBaseTokenLive()) {
             return 0;
@@ -1491,15 +1515,10 @@ static int VSEnterTrustdWindowOuter(void) {
             if (stale) {
                 ok = VSRestoreStalePathWindowLocked(kTrustdWindowOriginalFile,
                                                     &error);
-                if (ok) {
-                    VSWriteProbe dbProbe = VSProbeOpenWrite(kTrustdDBPath, NULL);
-                    VSWriteProbe dirProbe = VSProbeDirectory(kTrustdPath, NULL);
-                    if (dbProbe != VSWriteProbeSandboxBlocked &&
-                        dirProbe != VSWriteProbeSandboxBlocked) {
-                        VSClearWindowStateNamed(kTrustdWindowStateFile);
-                        [VSKernelLock() unlock];
-                        return 0;
-                    }
+                if (ok && !VSTrustdWindowProbeNeeded()) {
+                    VSClearWindowStateNamed(kTrustdWindowStateFile);
+                    [VSKernelLock() unlock];
+                    return 0;
                 }
             }
             if (ok) {
@@ -1612,7 +1631,9 @@ NSString *vesper_trustd_window_error(void) {
 bool vesper_trustd_window_active(void) {
     NSRecursiveLock *lock = VSWindowOperationLock();
     [lock lock];
-    bool active = gTrustdWindowOpenNow || gTrustdWindowDepth > 0;
+    // Depth alone only means an operation asked for the window; the mirror
+    // path exemption is valid only while the vnode name is actually swapped.
+    bool active = gTrustdWindowOpenNow;
     [lock unlock];
     return active;
 }
@@ -1649,6 +1670,7 @@ static int VSSandboxEscapeLocked(void) {
         // the lock; skip the kernel bring-up in that case. A stale
         // crash-recovery record still needs the kernel repair path below.
         if (!VSValidBootRecord(kWindowOriginalFile) &&
+            !VSValidBootRecord(kTrustdWindowOriginalFile) &&
             VSSandboxAllowsProtectedWrites()) {
             VSRemoveStateFile(kAttemptsFile);
             VSNoteFailure(NO);
@@ -1727,7 +1749,8 @@ static int VSSandboxEscapeLocked(void) {
         // (a swapped directory name can make probes look writable). If the
         // repair fails, stop before issuing tokens or probing while the
         // directory still carries the stand-in name.
-        if (VSValidBootRecord(kWindowOriginalFile)) {
+        if (VSValidBootRecord(kWindowOriginalFile) ||
+            VSValidBootRecord(kTrustdWindowOriginalFile)) {
             NSString *recoverErr = nil;
             if (!VSRecoverStalePathWindow(&recoverErr)) {
                 int closed = krw_deinit();
@@ -1735,7 +1758,7 @@ static int VSSandboxEscapeLocked(void) {
                 NSString *detail = recoverErr.length
                     ? [NSString stringWithFormat:@" (%@)", recoverErr] : @"";
                 NSString *message = [NSString stringWithFormat:
-                    @"Stopped: a path-window swap left by an earlier run could not be restored%@. The original pointer is kept in Documents/.terminus_window_orig; reboot and retry.",
+                    @"Stopped: a path-window swap left by an earlier run could not be restored%@. The original pointer is kept in Documents; reboot and retry.",
                     detail];
                 VSRecordStatus(message);
                 VSNote([NSString stringWithFormat:@"%@ (krw_deinit=%d)",
@@ -1753,10 +1776,16 @@ static int VSSandboxEscapeLocked(void) {
         // consumes the tokens in this process and they are cached per boot for
         // later launches; if no token can be issued, the widened own handle
         // stays active as a fallback.
+        // Tokenize existing directories and the mirror stand-ins, not just
+        // exact files: extension issuance fails for a missing path (for
+        // example the transient .valid_replace flag or a sidecar), and
+        // while the trustd window is active the sandbox sees the mirror
+        // path (/private/var/mobile/trustd or /private/var/tmp/trustd).
         NSDictionary<NSString *, NSString *> *tokens = krw_sandbox_issue_tokens(
-            @[@"/", @"/private/var", kProtectedPath, kTrustdParentPath,
-              kTrustdPath, kTrustdPrivatePath, kTrustdDBPath, kTrustdOCSPPath,
-              kTrustdReplaceFlagPath], logger, &failure);
+            @[@"/", @"/private/var", kTrustdStandInPath, kWindowStandIn,
+              kProtectedPath, kTrustdParentPath, kTrustdPath,
+              kTrustdPrivatePath, kTrustdDBPath, kTrustdOCSPPath],
+            logger, &failure);
         VSRemoveStateFile(kAttemptsFile);
         if (!tokens) {
             int closed = krw_deinit();

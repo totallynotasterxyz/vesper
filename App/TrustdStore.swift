@@ -116,7 +116,7 @@ enum TrustdPaths {
     static func isAllowed(_ raw: String) -> Bool {
         let path = canonical(raw)
         return path == directory || path == privateDirectory ||
-            allPaths.contains(path)
+            path == replaceFlag || allPaths.contains(path)
     }
 }
 
@@ -562,8 +562,10 @@ enum TrustdEngine {
         let clean = TrustdPaths.canonical(path)
         guard TrustdPaths.isAllowed(clean) else { return "path is not a trustd path" }
         var st = stat()
-        guard lstat(clean, &st) == 0 else { return "stat failed: \(String(cString: strerror(errno)))" }
-        guard (st.st_mode & S_IFMT) == S_IFREG else { return "not a regular file" }
+        guard lstat(clean, &st) == 0 else {
+            return "\(clean): stat failed: \(String(cString: strerror(errno)))"
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return "\(clean) is not a regular file" }
         guard st.st_nlink <= 8 else { return "unexpected link count" }
         guard st.st_size > 0, st.st_size <= maxBytes else { return "unexpected size" }
         if requireCanonicalPath {
@@ -591,6 +593,14 @@ enum TrustdEngine {
     // MARK: - Snapshot / status
 
     static func snapshotLive(requireCanonicalPath: Bool = true) -> (snapshot: TrustdSnapshot?, error: String?) {
+        // Reads of private/ocspcache.sqlite3 and its sidecars are subject to
+        // the same sandbox path rules as writes. Enter the trustd window (or
+        // reuse the enclosing operation's window through its depth counter)
+        // before touching the protected tree so no read falls back to an
+        // unredirected path and fails with EPERM.
+        let window = vesper_trustd_window_enter()
+        defer { vesper_trustd_window_leave() }
+        _ = window
         let fm = FileManager.default
         let main = TrustdPaths.main
         if let problem = regularFileProblem(main,
@@ -719,7 +729,12 @@ enum TrustdEngine {
     }
 
     static func status() -> TrustdStatus {
-        serialized { statusUnlocked() }
+        serialized {
+            let window = vesper_trustd_window_enter()
+            defer { vesper_trustd_window_leave() }
+            _ = window
+            return statusUnlocked()
+        }
     }
 
     static func statusUnlocked(requireCanonicalPath: Bool = true) -> TrustdStatus {
@@ -1030,6 +1045,12 @@ enum TrustdEngine {
     static func backupLiveDetailed() -> (backup: TrustdBackup?, error: String?) {
         serialized {
             _ = ensureSandboxAccess()
+            // Keep the trustd window open through the metadata restore that
+            // follows the read-only snapshot; restoring ownership needs the
+            // redirected path too.
+            let window = vesper_trustd_window_enter()
+            defer { vesper_trustd_window_leave() }
+            _ = window
             let live = snapshotLive()
             guard let snapshot = live.snapshot else {
                 return (nil, live.error ?? "trustd cache could not be read")
@@ -1526,8 +1547,8 @@ enum TrustdEngine {
         for (path, meta) in snapshot.metas {
             if let err = applyMeta(path, meta) { errors.append(err) }
         }
-        if let err = restoreParentMeta(snapshot.parentMeta) { errors.append(err) }
         if let err = restorePrivateMeta(snapshot.privateMeta) { errors.append(err) }
+        if let err = restoreParentMeta(snapshot.parentMeta) { errors.append(err) }
         return errors.isEmpty ? nil : errors.joined(separator: "; ")
     }
 
@@ -1624,10 +1645,12 @@ enum TrustdEngine {
                 errors.append(err)
             }
         }
-        if let err = restoreParentMeta(snapshot.parentMeta) {
+        // Restore the child directory first: restoring a restrictive mode on
+        // trustd before private can block traversal to private.
+        if let err = restorePrivateMeta(snapshot.privateMeta) {
             errors.append(err)
         }
-        if let err = restorePrivateMeta(snapshot.privateMeta) {
+        if let err = restoreParentMeta(snapshot.parentMeta) {
             errors.append(err)
         }
         return errors.isEmpty ? nil : errors.joined(separator: "; ")
@@ -1638,9 +1661,22 @@ enum TrustdEngine {
     static func clear() -> (ok: Bool, message: String) {
         serialized {
             _ = ensureSandboxAccess()
+            let window = vesper_trustd_window_enter()
+            defer { vesper_trustd_window_leave() }
+            if window < 0 {
+                let detail = vesper_trustd_window_error()
+                let message = detail.isEmpty
+                    ? "Could not open the trustd path window; nothing was changed."
+                    : "Could not open the trustd path window (\(detail)); nothing was changed."
+                return (false, message)
+            }
             let live = snapshotLive()
             guard let snapshot = live.snapshot else {
-                return (false, live.error ?? "trustd cache was not found or could not be read.")
+                var message = live.error ?? "trustd cache was not found or could not be read."
+                if message.contains("not permitted") {
+                    message += " [sandbox: \(vesper_sandbox_probe_summary())]"
+                }
+                return (false, message)
             }
             let built = buildSanitizedData(from: snapshot)
             guard let sanitized = built.data else {
@@ -1667,16 +1703,6 @@ enum TrustdEngine {
                 let metaNote = restoreMetaOnly(snapshot)
                 var message = "Could not create a verified trustd backup (\(backupResult.error ?? "unknown error")); no live database was changed."
                 if let metaNote { message += " Metadata restore warning: \(metaNote)." }
-                return (false, message)
-            }
-            let window = vesper_trustd_window_enter()
-            defer { vesper_trustd_window_leave() }
-            if window < 0 {
-                try? FileManager.default.removeItem(at: backupDir)
-                let detail = vesper_trustd_window_error()
-                let message = detail.isEmpty
-                    ? "Could not open the trustd path window; nothing was changed."
-                    : "Could not open the trustd path window (\(detail)); nothing was changed."
                 return (false, message)
             }
             var writableItems = TrustdPaths.allPaths.filter { path in
@@ -1778,11 +1804,11 @@ enum TrustdEngine {
                     failure = "verification failed (\(verifyProblem))"
                 }
                 var metaErrors: [String] = []
-                if let parentError = restoreParentMeta(snapshot.parentMeta) {
-                    metaErrors.append("trustd: \(parentError)")
-                }
                 if let privateError = restorePrivateMeta(snapshot.privateMeta) {
                     metaErrors.append("private: \(privateError)")
+                }
+                if let parentError = restoreParentMeta(snapshot.parentMeta) {
+                    metaErrors.append("trustd: \(parentError)")
                 }
                 if !metaErrors.isEmpty {
                     let combined = "directory metadata: " + metaErrors.joined(separator: "; ")
@@ -1925,7 +1951,18 @@ enum TrustdEngine {
                     return (false, "Backup OCSP cache failed validation (\(checkOCSP.error ?? "unknown error")); nothing was changed.")
                 }
             }
-            // Safety backup of current live state.
+            // Safety backup of current live state. Open the trustd window
+            // before the snapshot so both stores and their sidecars are read
+            // through the redirected path.
+            let window = vesper_trustd_window_enter()
+            defer { vesper_trustd_window_leave() }
+            if window < 0 {
+                let detail = vesper_trustd_window_error()
+                let message = detail.isEmpty
+                    ? "Could not open the trustd path window; nothing was changed."
+                    : "Could not open the trustd path window (\(detail)); nothing was changed."
+                return (false, message)
+            }
             let currentLive = snapshotLive()
             guard let current = currentLive.snapshot else {
                 return (false, "Could not read current trustd cache (\(currentLive.error ?? "unknown error")); restore cancelled.")
@@ -1935,16 +1972,6 @@ enum TrustdEngine {
                 let metaNote = restoreMetaOnly(current)
                 var message = "Could not create a safety backup (\(safety.error ?? "unknown error")); restore cancelled."
                 if let metaNote { message += " Metadata restore warning: \(metaNote)." }
-                return (false, message)
-            }
-            let window = vesper_trustd_window_enter()
-            defer { vesper_trustd_window_leave() }
-            if window < 0 {
-                try? fm.removeItem(at: safetyDir)
-                let detail = vesper_trustd_window_error()
-                let message = detail.isEmpty
-                    ? "Could not open the trustd path window; nothing was changed."
-                    : "Could not open the trustd path window (\(detail)); nothing was changed."
                 return (false, message)
             }
             var writableItems = TrustdPaths.allPaths.filter { path in
@@ -2051,8 +2078,8 @@ enum TrustdEngine {
                 for (path, meta) in metas {
                     if let err = applyMeta(path, meta) { metaErrors.append(err) }
                 }
-                if let err = restoreParentMeta(parentMeta) { metaErrors.append(err) }
                 if let err = restorePrivateMeta(privateMeta) { metaErrors.append(err) }
+                if let err = restoreParentMeta(parentMeta) { metaErrors.append(err) }
                 if !metaErrors.isEmpty {
                     failure = "metadata restore: " + metaErrors.joined(separator: "; ")
                 }

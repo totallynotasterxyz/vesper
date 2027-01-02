@@ -132,8 +132,7 @@ enum TrustdEngine {
         }
     }
 
-    static func regularFileProblem(_ path: String,
-                                   requireCanonicalPath: Bool = true) -> String? {
+    static func regularFileProblem(_ path: String) -> String? {
         let clean = TrustdPaths.canonical(path)
         guard TrustdPaths.isAllowed(clean) else { return "path is not a trustd path" }
         var st = stat()
@@ -141,13 +140,11 @@ enum TrustdEngine {
         guard (st.st_mode & S_IFMT) == S_IFREG else { return "not a regular file" }
         guard st.st_nlink <= 8 else { return "unexpected link count" }
         guard st.st_size > 0, st.st_size <= maxBytes else { return "unexpected size" }
-        if requireCanonicalPath {
-            guard let resolved = clean.withCString({ realpath($0, nil) }) else {
-                return "cannot resolve path"
-            }
-            defer { free(resolved) }
-            guard String(cString: resolved) == clean else { return "resolves through a symlink" }
+        guard let resolved = clean.withCString({ realpath($0, nil) }) else {
+            return "cannot resolve path"
         }
+        defer { free(resolved) }
+        guard String(cString: resolved) == clean else { return "resolves through a symlink" }
         return nil
     }
 
@@ -208,7 +205,7 @@ enum TrustdEngine {
         serialized { statusUnlocked() }
     }
 
-    static func statusUnlocked(requireCanonicalPath: Bool = true) -> TrustdStatus {
+    static func statusUnlocked() -> TrustdStatus {
         var result = TrustdStatus()
         result.checked = true
         result.path = TrustdPaths.main
@@ -224,8 +221,7 @@ enum TrustdEngine {
         result.shmExists = fm.fileExists(atPath: TrustdPaths.sidecarPath("-shm"))
         result.journalExists = fm.fileExists(atPath: TrustdPaths.sidecarPath("-journal"))
 
-        if let problem = regularFileProblem(main,
-                                            requireCanonicalPath: requireCanonicalPath) {
+        if let problem = regularFileProblem(main) {
             result.error = problem
             return result
         }
@@ -714,6 +710,23 @@ enum TrustdEngine {
 
     // MARK: - Rollback helper
 
+    /// Install a fresh inode instead of overwriting the existing one.
+    /// trustd's live valid.sqlite3 carries protected APFS flags (for example
+    /// UF_DATAVAULT) that make open(O_WRONLY) fail with EPERM even after the
+    /// file is mobile-owned and mode 0600. Unlinking it and creating a new
+    /// ordinary file in the now-writable trustd directory bypasses those
+    /// inode flags, matching the reference tombstone workflow.
+    static func replaceFile(path: String, data: Data, mode: mode_t) -> String? {
+        var st = stat()
+        if lstat(path, &st) == 0 {
+            if let err = FileTools.removeItem(atPath: path) {
+                return err
+            }
+        }
+        return FileTools.overwriteInPlace(path: path, data: data,
+                                          createIfMissing: true, mode: mode)
+    }
+
     static func restoreSnapshotFiles(_ snapshot: TrustdSnapshot) -> String? {
         let existing = TrustdPaths.allPaths.filter { path in
             var st = stat()
@@ -722,8 +735,8 @@ enum TrustdEngine {
         let ownNote = FileTools.makeWritable(items: existing, parent: TrustdPaths.directory,
                                              forceItems: true, forceParent: true)
         var errors: [String] = []
-        if let err = FileTools.overwriteInPlace(path: TrustdPaths.main, data: snapshot.mainData,
-                                                createIfMissing: true, mode: 0o644) {
+        if let err = replaceFile(path: TrustdPaths.main, data: snapshot.mainData,
+                                 mode: 0o644) {
             errors.append("valid.sqlite3: \(err)")
         }
         for suffix in TrustdPaths.sidecarSuffixes {
@@ -731,8 +744,7 @@ enum TrustdEngine {
             var st = stat()
             let exists = lstat(path, &st) == 0
             if let data = snapshot.sidecars[suffix] {
-                if let err = FileTools.overwriteInPlace(path: path, data: data,
-                                                        createIfMissing: true, mode: 0o644) {
+                if let err = replaceFile(path: path, data: data, mode: 0o644) {
                     errors.append("\(suffix): \(err)")
                 }
             } else if exists {
@@ -778,16 +790,6 @@ enum TrustdEngine {
                 if let metaNote { message += " Metadata restore warning: \(metaNote)." }
                 return (false, message)
             }
-            let window = vesper_trustd_window_enter()
-            defer { vesper_trustd_window_leave() }
-            if window < 0 {
-                try? FileManager.default.removeItem(at: backupDir)
-                let detail = vesper_trustd_window_error()
-                let message = detail.isEmpty
-                    ? "Could not open the trustd path window; nothing was changed."
-                    : "Could not open the trustd path window (\(detail)); nothing was changed."
-                return (false, message)
-            }
             let existing = TrustdPaths.allPaths.filter { path in
                 var st = stat()
                 return lstat(path, &st) == 0
@@ -795,8 +797,8 @@ enum TrustdEngine {
             let ownNote = FileTools.makeWritable(items: existing, parent: TrustdPaths.directory,
                                                  forceItems: true, forceParent: true)
             var failure: String?
-            if let err = FileTools.overwriteInPlace(path: TrustdPaths.main, data: sanitized,
-                                                    createIfMissing: false, mode: 0o444) {
+            if let err = replaceFile(path: TrustdPaths.main, data: sanitized,
+                                     mode: 0o444) {
                 failure = "write valid.sqlite3: \(err)"
             } else if chmod(TrustdPaths.main, 0o444) != 0 {
                 failure = "chmod valid.sqlite3: \(String(cString: strerror(errno)))"
@@ -826,7 +828,7 @@ enum TrustdEngine {
                 if let parentError = restoreParentMeta(snapshot.parentMeta) {
                     metaWarnings.append(parentError)
                 }
-                let check = statusUnlocked(requireCanonicalPath: false)
+                let check = statusUnlocked()
                 if !check.accessible || check.error != nil || !check.sanitized {
                     failure = "verification failed (\(check.error ?? "rows \(check.rowCount), mode \(check.modeText)"))"
                 }
@@ -943,16 +945,6 @@ enum TrustdEngine {
                 if let metaNote { message += " Metadata restore warning: \(metaNote)." }
                 return (false, message)
             }
-            let window = vesper_trustd_window_enter()
-            defer { vesper_trustd_window_leave() }
-            if window < 0 {
-                try? fm.removeItem(at: safetyDir)
-                let detail = vesper_trustd_window_error()
-                let message = detail.isEmpty
-                    ? "Could not open the trustd path window; nothing was changed."
-                    : "Could not open the trustd path window (\(detail)); nothing was changed."
-                return (false, message)
-            }
             let existing = TrustdPaths.allPaths.filter { path in
                 var st = stat()
                 return lstat(path, &st) == 0
@@ -960,8 +952,8 @@ enum TrustdEngine {
             let ownNote = FileTools.makeWritable(items: existing, parent: TrustdPaths.directory,
                                                  forceItems: true, forceParent: true)
             var failure: String?
-            if let err = FileTools.overwriteInPlace(path: TrustdPaths.main, data: mainData,
-                                                    createIfMissing: false, mode: 0o644) {
+            if let err = replaceFile(path: TrustdPaths.main, data: mainData,
+                                     mode: 0o644) {
                 failure = "write valid.sqlite3: \(err)"
             } else {
                 for suffix in TrustdPaths.sidecarSuffixes {
@@ -969,8 +961,7 @@ enum TrustdEngine {
                     var st = stat()
                     let exists = lstat(path, &st) == 0
                     if let data = sidecars[suffix] {
-                        if let err = FileTools.overwriteInPlace(path: path, data: data,
-                                                                createIfMissing: true, mode: 0o644) {
+                        if let err = replaceFile(path: path, data: data, mode: 0o644) {
                             failure = "write \(suffix): \(err)"
                             break
                         }

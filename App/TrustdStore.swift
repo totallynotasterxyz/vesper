@@ -132,6 +132,9 @@ struct TrustdSnapshot {
 
 enum TrustdEngine {
     static let maxBytes: Int64 = 256 * 1024 * 1024
+    private static let blockingAPFSFlags: UInt32 =
+        0x00000002 | 0x00000004 | 0x00000040 | 0x00000080 |
+        0x00020000 | 0x00040000 | 0x00080000 | 0x00100000
     private static let opLock = NSRecursiveLock()
 
     static func serialized<T>(_ body: () -> T) -> T {
@@ -161,7 +164,19 @@ enum TrustdEngine {
     /// trustd inodes refuse even lstat()/open(). Returns the original metadata
     /// for each changed path so backups and restore keep the real flags.
     static func clearBlockingFlags(paths: [String]) -> (metas: [String: TrustdFileMeta]?, error: String?) {
-        let allowed = Array(Set(paths.filter { TrustdPaths.isAllowed($0) }))
+        // Skip paths that need no flag change: an absent sidecar or an
+        // already-clean tombstone must not arm the kernel restart guard.
+        var candidates: [String] = []
+        for path in Set(paths) where TrustdPaths.isAllowed(path) {
+            var st = stat()
+            if lstat(path, &st) != 0 {
+                let code = errno
+                if code == EPERM || code == EACCES { candidates.append(path) }
+            } else if (UInt32(st.st_flags) & blockingAPFSFlags) != 0 {
+                candidates.append(path)
+            }
+        }
+        let allowed = candidates
         guard !allowed.isEmpty else { return ([:], nil) }
         guard let raw = vesper_clear_apfs_blocking_flags(allowed) else {
             let error = vesper_flags_error()
@@ -633,38 +648,11 @@ enum TrustdEngine {
         // unredirected path and fails with EPERM.
         let window = vesper_trustd_window_enter()
         defer { vesper_trustd_window_leave() }
-        _ = window
-        // Protected trustd inodes (notably private/ocspcache.sqlite3) can
-        // carry UF_DATAVAULT/SF_RESTRICTED, which refuses even lstat()/open()
-        // with EPERM. Clear those blocking flags through the APFS fsnode
-        // before any metadata capture; keep the original metadata for backup.
-        var blockedOcspPaths: [String] = []
-        for path in TrustdPaths.ocspPaths {
-            var ost = stat()
-            if lstat(path, &ost) != 0 {
-                let code = errno
-                if code == EPERM || code == EACCES {
-                    blockedOcspPaths.append(path)
-                }
-            }
-        }
-        var clearedOcspMeta: [String: TrustdFileMeta] = [:]
-        if !blockedOcspPaths.isEmpty {
-            let cleared = clearBlockingFlags(paths: blockedOcspPaths)
-            guard let originalMetas = cleared.metas else {
-                return (nil, "Could not clear protected flags on \(blockedOcspPaths.joined(separator: ", ")): \(cleared.error ?? "unknown error")")
-            }
-            clearedOcspMeta = originalMetas
-            var stillBlocked: [String] = []
-            for path in blockedOcspPaths {
-                var vst = stat()
-                if lstat(path, &vst) != 0 && errno != ENOENT {
-                    stillBlocked.append("\(path) errno \(errno)")
-                }
-            }
-            if !stillBlocked.isEmpty {
-                return (nil, "Protected flags were cleared but \(stillBlocked.joined(separator: "; ")) remain inaccessible.")
-            }
+        if window < 0 {
+            let detail = vesper_trustd_window_error()
+            return (nil, detail.isEmpty
+                ? "Could not open the trustd path window."
+                : "Could not open the trustd path window (\(detail)).")
         }
         let fm = FileManager.default
         let main = TrustdPaths.main
@@ -680,6 +668,7 @@ enum TrustdEngine {
             return (nil, "stat failed: \(String(cString: strerror(errno)))")
         }
         var metas: [String: TrustdFileMeta] = [main: meta(from: st)]
+        var clearedOcspMeta: [String: TrustdFileMeta] = [:]
         // Capture the parent's original metadata before any read fallback can
         // temporarily hand the protected directory to mobile.
         var parentMeta: TrustdFileMeta?
@@ -758,8 +747,57 @@ enum TrustdEngine {
             guard fst.st_nlink <= 8, fst.st_size >= 0, fst.st_size <= maxBytes else {
                 return "\(path) has an unexpected size or link count."
             }
-            metas[storeAs ?? path] = meta(from: fst)
+            let key = storeAs ?? path
+            if clearedOcspMeta[key] == nil {
+                metas[key] = meta(from: fst)
+            }
             return nil
+        }
+        // Protected trustd inodes (notably private/ocspcache.sqlite3) can
+        // carry UF_DATAVAULT/SF_RESTRICTED, which refuses even lstat()/open()
+        // with EPERM. Clear those blocking flags through the APFS fsnode
+        // before metadata capture; keep the original metadata for backup and
+        // rollback from the moment the flags change.
+        var blockedOcspPaths: [String] = []
+        for path in TrustdPaths.ocspPaths + [TrustdPaths.privateDirectory, TrustdPaths.directory] {
+            var ost = stat()
+            if lstat(path, &ost) != 0 {
+                let code = errno
+                if code == EPERM || code == EACCES {
+                    blockedOcspPaths.append(path)
+                }
+            }
+        }
+        if !blockedOcspPaths.isEmpty {
+            let cleared = clearBlockingFlags(paths: blockedOcspPaths)
+            if let originalMetas = cleared.metas {
+                clearedOcspMeta = originalMetas
+                for (path, original) in originalMetas {
+                    if path == TrustdPaths.privateDirectory {
+                        if privateMeta == nil { privateMeta = original }
+                    } else if path == TrustdPaths.directory {
+                        if parentMeta == nil { parentMeta = original }
+                    } else {
+                        metas[path] = original
+                    }
+                }
+                // Flags are kernel-verified cleared. lstat can still be
+                // denied by a filename-specific sandbox rule; keep the
+                // cleared flags (restored via metas on failure) and let the
+                // staging fallback below try to read through a fresh name.
+            } else if let clearError = cleared.error,
+                      clearError.contains("is not a file flag") ||
+                        clearError.contains("have no blocking bit") ||
+                        clearError.contains("no verified fsnode") ||
+                        clearError.contains("unavailable") {
+                // No flag write happened (or the denial is not a file flag,
+                // for example a filename-specific sandbox rule). Continue to
+                // the same-directory staging fallback below.
+                vesper_note("trustd protected flag clear skipped: \(clearError)")
+                clearedOcspMeta = [:]
+            } else {
+                return (nil, "Could not clear protected flags on \(blockedOcspPaths.joined(separator: ", ")): \(cleared.error ?? "unknown error")")
+            }
         }
         // Relocate the OCSP store only when metadata access on the live path is
         // itself denied; a missing store stays missing.
@@ -819,9 +857,6 @@ enum TrustdEngine {
             if let error = captureMeta(livePath(original), storeAs: original) {
                 return failRead(error)
             }
-        }
-        for (path, original) in clearedOcspMeta where metas[path] != nil {
-            metas[path] = original
         }
         if metas[TrustdPaths.ocspMain] != nil {
             if let problem = regularFileProblem(
@@ -982,48 +1017,85 @@ enum TrustdEngine {
         // OCSP response cache
         let ocsp = TrustdPaths.ocspMain
         var ost = stat()
-        if lstat(ocsp, &ost) != 0 {
-            let code = errno
-            if code != ENOENT {
-                result.ocspError = "stat failed: \(String(cString: strerror(code)))"
+        var ocspStatOK = lstat(ocsp, &ost) == 0
+        let ocspStatErrno = ocspStatOK ? 0 : errno
+        var ocspMeta: TrustdFileMeta?
+        var prefetchedOCSP: Data?
+        var prefetchedOCSPSidecars: [String: Data] = [:]
+        if !ocspStatOK && (ocspStatErrno == EPERM || ocspStatErrno == EACCES) &&
+            vesper_has_sandbox_access() {
+            // Protected data-vault flags can hide even lstat() on the OCSP
+            // cache. snapshotLive() clears them temporarily; read through it
+            // so status remains accurate after a restore put the flags back.
+            let live = snapshotLive(requireCanonicalPath: requireCanonicalPath)
+            if let snap = live.snapshot {
+                if let data = snap.ocspData {
+                    ocspMeta = snap.metas[ocsp] ??
+                        TrustdFileMeta(uid: getuid(), gid: getgid(),
+                                       mode: 0o100444, flags: 0)
+                    prefetchedOCSP = data
+                    prefetchedOCSPSidecars = snap.ocspSidecars
+                    ocspStatOK = true
+                }
+                if let metaNote = restoreMetaOnly(snap), result.error == nil {
+                    result.error = "metadata restore warning: \(metaNote)"
+                }
+            }
+        }
+        if !ocspStatOK {
+            if ocspStatErrno != ENOENT {
+                result.ocspError = "stat failed: \(String(cString: strerror(ocspStatErrno)))"
             }
             result.ocspExists = false
             result.ocspSanitized = true
         } else {
             result.ocspExists = true
-            result.ocspByteCount = Int64(ost.st_size)
-            result.ocspModeText = String(format: "0%o", Int(ost.st_mode & 0o7777))
-            result.ocspOwnerText = "\(ost.st_uid):\(ost.st_gid)"
-            result.ocspWalExists = fm.fileExists(atPath: TrustdPaths.ocspSidecarPath("-wal"))
-            result.ocspShmExists = fm.fileExists(atPath: TrustdPaths.ocspSidecarPath("-shm"))
-            result.ocspJournalExists = fm.fileExists(atPath: TrustdPaths.ocspSidecarPath("-journal"))
-            if let problem = regularFileProblem(ocsp,
+            if let meta = ocspMeta {
+                result.ocspByteCount = Int64(prefetchedOCSP?.count ?? 0)
+                result.ocspModeText = String(format: "0%o", Int(meta.mode & 0o7777))
+                result.ocspOwnerText = "\(meta.uid):\(meta.gid)"
+                result.ocspWalExists = prefetchedOCSPSidecars["-wal"] != nil
+                result.ocspShmExists = prefetchedOCSPSidecars["-shm"] != nil
+                result.ocspJournalExists = prefetchedOCSPSidecars["-journal"] != nil
+            } else {
+                result.ocspByteCount = Int64(ost.st_size)
+                result.ocspModeText = String(format: "0%o", Int(ost.st_mode & 0o7777))
+                result.ocspOwnerText = "\(ost.st_uid):\(ost.st_gid)"
+                result.ocspWalExists = fm.fileExists(atPath: TrustdPaths.ocspSidecarPath("-wal"))
+                result.ocspShmExists = fm.fileExists(atPath: TrustdPaths.ocspSidecarPath("-shm"))
+                result.ocspJournalExists = fm.fileExists(atPath: TrustdPaths.ocspSidecarPath("-journal"))
+            }
+            if ocspMeta == nil, let problem = regularFileProblem(ocsp,
                                                 requireCanonicalPath: requireCanonicalPath) {
                 result.ocspError = problem
             } else {
-                var ocspData: Data?
-                var ocspSidecarData: [String: Data] = [:]
+                var ocspData: Data? = prefetchedOCSP
+                var ocspSidecarData: [String: Data] = prefetchedOCSPSidecars
                 var readFailure: String?
-                let direct = readStatusData(ocsp)
-                if let data = direct.data {
-                    ocspData = data
-                    for suffix in TrustdPaths.sidecarSuffixes {
-                        let src = TrustdPaths.ocspSidecarPath(suffix)
-                        guard fm.fileExists(atPath: src) else { continue }
-                        let side = readStatusData(src)
-                        if let sideData = side.data {
-                            ocspSidecarData[suffix] = sideData
-                        } else {
-                            readFailure = "read ocsp \(suffix): \(side.error ?? "unknown error")"
-                            break
+                if ocspData == nil {
+                    let direct = readStatusData(ocsp)
+                    if let data = direct.data {
+                        ocspData = data
+                        for suffix in TrustdPaths.sidecarSuffixes {
+                            let src = TrustdPaths.ocspSidecarPath(suffix)
+                            guard fm.fileExists(atPath: src) else { continue }
+                            let side = readStatusData(src)
+                            if let sideData = side.data {
+                                ocspSidecarData[suffix] = sideData
+                            } else {
+                                readFailure = "read ocsp \(suffix): \(side.error ?? "unknown error")"
+                                break
+                            }
                         }
+                    } else {
+                        readFailure = direct.error ?? "unknown error"
                     }
-                } else {
-                    readFailure = direct.error ?? "unknown error"
                 }
-                let expectedSidecars = TrustdPaths.sidecarSuffixes.filter {
-                    fm.fileExists(atPath: TrustdPaths.ocspSidecarPath($0))
-                }.count
+                let expectedSidecars = prefetchedOCSP != nil
+                    ? prefetchedOCSPSidecars.count
+                    : TrustdPaths.sidecarSuffixes.filter {
+                        fm.fileExists(atPath: TrustdPaths.ocspSidecarPath($0))
+                    }.count
                 if ocspData == nil || ocspSidecarData.count != expectedSidecars {
                     if vesper_has_sandbox_access(),
                        let snap = snapshotLive(requireCanonicalPath: requireCanonicalPath).snapshot {
@@ -1047,12 +1119,14 @@ enum TrustdEngine {
                         result.ocspTableCount = inspect.tableCount
                         result.ocspRowCount = inspect.rowCount
                         result.ocspAccessible = true
-                        let noWrite = (ost.st_mode & 0o222) == 0
+                        let rawMode = ocspMeta.map { Int($0.mode) } ?? Int(ost.st_mode)
+                        let rawOwner = ocspMeta.map { $0.uid } ?? ost.st_uid
+                        let noWrite = (rawMode & 0o222) == 0
                         let noSidecars = !result.ocspWalExists && !result.ocspShmExists &&
                             !result.ocspJournalExists
                         result.ocspSanitized = inspect.rowCount == 0 &&
                             inspect.tableCount >= 2 && noWrite && noSidecars &&
-                            ost.st_uid == getuid()
+                            rawOwner == getuid()
                     }
                 } else if result.ocspError == nil {
                     result.ocspError = "read: \(readFailure ?? "unknown error")"
@@ -1202,7 +1276,12 @@ enum TrustdEngine {
             // redirected path too.
             let window = vesper_trustd_window_enter()
             defer { vesper_trustd_window_leave() }
-            _ = window
+            if window < 0 {
+                let detail = vesper_trustd_window_error()
+                return (nil, detail.isEmpty
+                    ? "Could not open the trustd path window."
+                    : "Could not open the trustd path window (\(detail)).")
+            }
             let live = snapshotLive()
             guard let snapshot = live.snapshot else {
                 return (nil, live.error ?? "trustd cache could not be read")
@@ -1655,19 +1734,33 @@ enum TrustdEngine {
 
     static func applyMeta(_ path: String, _ meta: TrustdFileMeta) -> String? {
         var st = stat()
-        guard lstat(path, &st) == 0 else { return "\(path) is missing" }
+        if lstat(path, &st) != 0 {
+            let code = errno
+            if code == EPERM || code == EACCES {
+                // The desired flags may be the only thing left to restore; try
+                // the kernel write before declaring the path missing.
+                if !vesper_set_apfs_flags(path, meta.flags) {
+                    let msg = vesper_flags_error()
+                    return msg.isEmpty ? "\(path) is missing" : "\(path): \(msg)"
+                }
+                if lstat(path, &st) != 0 {
+                    if errno == EPERM || errno == EACCES {
+                        // Blocking flags restored; further metadata operations
+                        // would be denied by design.
+                        return nil
+                    }
+                    return "\(path) is missing"
+                }
+            } else {
+                return "\(path) is missing"
+            }
+        }
         let wantedMode = mode_t(meta.mode & 0o7777)
         if (st.st_mode & 0o7777) != wantedMode {
             if chmod(path, wantedMode) != 0 {
                 return "chmod \(path): \(String(cString: strerror(errno)))"
             }
         }
-        if st.st_flags != meta.flags {
-            if lchflags(path, meta.flags) != 0 {
-                // Ownership restore is more important than optional flags.
-            }
-        }
-        guard lstat(path, &st) == 0 else { return "\(path) disappeared" }
         if st.st_uid != uid_t(meta.uid) || st.st_gid != gid_t(meta.gid) {
             guard vesper_has_sandbox_access() else {
                 return "sandbox access is not live to restore \(path) ownership"
@@ -1679,11 +1772,23 @@ enum TrustdEngine {
                 return bridgeError.isEmpty ? "ownership restore failed for \(path)" : bridgeError
             }
         }
-        if lstat(path, &st) == 0, st.st_flags != meta.flags {
-            // lchflags can be refused for protected data-vault flags. Use the
-            // APFS fsnode write only as a fallback and keep the old behavior of
-            // not failing metadata restore if the kernel write is unavailable.
-            _ = vesper_set_apfs_flags(path, meta.flags)
+        // Apply flags last: once data-vault flags are restored, lstat() and
+        // other metadata operations on the inode may be denied again.
+        var needFlags = true
+        if lstat(path, &st) == 0 && st.st_flags == meta.flags {
+            needFlags = false
+        }
+        if needFlags {
+            var lchflagsFailed = true
+            if lstat(path, &st) == 0 {
+                lchflagsFailed = lchflags(path, meta.flags) != 0
+            }
+            if lchflagsFailed {
+                if !vesper_set_apfs_flags(path, meta.flags) {
+                    let msg = vesper_flags_error()
+                    return "flags \(path): \(msg.isEmpty ? "APFS flag restore failed" : msg)"
+                }
+            }
         }
         return nil
     }
@@ -1822,6 +1927,14 @@ enum TrustdEngine {
     }
 
     static func restoreSnapshotFiles(_ snapshot: TrustdSnapshot) -> String? {
+        // Restored snapshot metadata can include protected data-vault flags;
+        // clear them before attempting replacement so rollback can still
+        // unlink/rename the inodes.
+        let blockCandidates = Array(snapshot.metas.keys) +
+            [TrustdPaths.ocspMain] + TrustdPaths.ocspPaths
+        if !blockCandidates.isEmpty {
+            _ = clearBlockingFlags(paths: blockCandidates)
+        }
         var writableItems = TrustdPaths.allPaths.filter { path in
             var st = stat()
             return lstat(path, &st) == 0
@@ -1926,7 +2039,8 @@ enum TrustdEngine {
             let live = snapshotLive()
             guard let snapshot = live.snapshot else {
                 var message = live.error ?? "trustd cache was not found or could not be read."
-                if message.contains("not permitted") {
+                vesper_note("trustd snapshot failed: \(message)")
+                if message.contains("not permitted") || message.contains("flags:") || message.contains("protected flags") || message.contains("errno") {
                     message += " [sandbox: \(vesper_sandbox_probe_summary())]"
                 }
                 return (false, message)
@@ -2057,6 +2171,7 @@ enum TrustdEngine {
                     }
                 }
                 if let verifyProblem {
+                    vesper_note("trustd clear verification failed: \(verifyProblem); CRLite error=\(check.error ?? "none"), OCSP error=\(check.ocspError ?? "none"), ocspExists=\(check.ocspExists), ocspAccessible=\(check.ocspAccessible), ocspSanitized=\(check.ocspSanitized), CRLite accessible=\(check.accessible), sanitized=\(check.sanitized)")
                     failure = "verification failed (\(verifyProblem))"
                 }
                 var metaErrors: [String] = []
@@ -2076,6 +2191,7 @@ enum TrustdEngine {
                 }
             }
             if let failure {
+                vesper_note("trustd clear failed: \(failure)")
                 let rollback = restoreSnapshotFiles(snapshot)
                 if rollback == nil {
                     try? FileManager.default.removeItem(at: backupDir)
@@ -2087,7 +2203,7 @@ enum TrustdEngine {
                     message += " Original files were restored."
                 }
                 if let ownNote, !ownNote.isEmpty { message += " [ownership: \(ownNote)]" }
-                if failure.contains("not permitted") {
+                if failure.contains("not permitted") || failure.contains("flags:") || failure.contains("protected flags") || failure.contains("errno") {
                     message += " [sandbox: \(vesper_sandbox_probe_summary())]"
                 }
                 return (false, message)
@@ -2327,16 +2443,41 @@ enum TrustdEngine {
             }
             if failure == nil {
                 var metaErrors: [String] = []
+                // Apply ownership/mode with blocking flags deferred so the
+                // directory restores and rollback paths stay usable.
                 for (path, meta) in metas {
-                    if let err = applyMeta(path, meta) { metaErrors.append(err) }
+                    let safeMeta = TrustdFileMeta(uid: meta.uid, gid: meta.gid,
+                                                  mode: meta.mode,
+                                                  flags: meta.flags & ~blockingAPFSFlags)
+                    if let err = applyMeta(path, safeMeta) { metaErrors.append(err) }
                 }
-                if let err = restorePrivateMeta(privateMeta) { metaErrors.append(err) }
-                if let err = restoreParentMeta(parentMeta) { metaErrors.append(err) }
+                let safePrivate = privateMeta.map {
+                    TrustdFileMeta(uid: $0.uid, gid: $0.gid, mode: $0.mode,
+                                   flags: $0.flags & ~blockingAPFSFlags)
+                }
+                let safeParent = parentMeta.map {
+                    TrustdFileMeta(uid: $0.uid, gid: $0.gid, mode: $0.mode,
+                                   flags: $0.flags & ~blockingAPFSFlags)
+                }
+                if let err = restorePrivateMeta(safePrivate) { metaErrors.append(err) }
+                if let err = restoreParentMeta(safeParent) { metaErrors.append(err) }
+                if metaErrors.isEmpty {
+                    // Restore protected flags last, after every fallible
+                    // ownership/directory step has succeeded.
+                    for (path, meta) in metas {
+                        if let err = applyMeta(path, meta) { metaErrors.append(err) }
+                    }
+                    if privateMeta != nil,
+                       let err = restorePrivateMeta(privateMeta) { metaErrors.append(err) }
+                    if parentMeta != nil,
+                       let err = restoreParentMeta(parentMeta) { metaErrors.append(err) }
+                }
                 if !metaErrors.isEmpty {
                     failure = "metadata restore: " + metaErrors.joined(separator: "; ")
                 }
             }
             if let failure {
+                vesper_note("trustd restore failed: \(failure)")
                 let rollback = restoreSnapshotFiles(current)
                 if rollback == nil {
                     try? fm.removeItem(at: safetyDir)

@@ -21,6 +21,9 @@ FOUNDATION_EXPORT bool vesper_profile_is_static(void);
 /// Receives every Terminus log line on the thread that produced it.
 FOUNDATION_EXPORT void vesper_set_log_handler(void (^ _Nullable handler)(NSString *line));
 
+/// Emit one line to the Terminus log (in-app log and NSLog).
+FOUNDATION_EXPORT void vesper_note(NSString *line);
+
 /// Re-consume the sandbox tokens cached for the current boot, if any.
 FOUNDATION_EXPORT bool vesper_consume_cached_tokens(void);
 

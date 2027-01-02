@@ -64,6 +64,19 @@ static BOOL Fail(SandboxWalk *walk, NSString *format, ...) {
     return NO;
 }
 
+static void AppendFailure(SandboxWalk *walk, NSString *format, ...)
+    NS_FORMAT_FUNCTION(2, 3);
+static void AppendFailure(SandboxWalk *walk, NSString *format, ...) {
+    va_list arguments;
+    va_start(arguments, format);
+    NSString *line = [[NSString alloc] initWithFormat:format
+                                            arguments:arguments];
+    va_end(arguments);
+    Log(walk, @"FAIL %@", line);
+    walk->failure = walk->failure.length
+        ? [walk->failure stringByAppendingFormat:@"; %@", line] : line;
+}
+
 // Use the CPU's address-width/tag configuration, not a fixed PAC bit mask.
 static uint64_t Strip(uint64_t pointer) {
     register uint64_t address __asm__("x0") = pointer;
@@ -611,8 +624,11 @@ static BOOL ChildVnodeByName(SandboxWalk *walk, uint64_t parent,
                      "v_ncchildren")) return NO;
     for (unsigned i = 0; entry && i < kMaximumChildren; ++i) {
         uint64_t vnode = 0, next = 0, cacheName = 0, vnodeName = 0;
-        if (Peek(walk, entry + kNamecacheNameOffset, &cacheName,
+        BOOL hasCacheName =
+            Peek(walk, entry + kNamecacheNameOffset, &cacheName,
                  sizeof cacheName) &&
+            IsKernelPointer(Strip(cacheName));
+        if (hasCacheName &&
             CStringEquals(walk, cacheName, name, length) &&
             Peek(walk, entry + kNamecacheVnodeOffset, &vnode, sizeof vnode)) {
             vnode = Strip(vnode);
@@ -621,9 +637,11 @@ static BOOL ChildVnodeByName(SandboxWalk *walk, uint64_t parent,
                 return YES;
             }
         }
-        // Fallback for a vnode that is reachable but whose namecache entry
-        // has no segment name (for example a manually populated cache).
-        if (Peek(walk, entry + kNamecacheVnodeOffset, &vnode, sizeof vnode)) {
+        // Fallback only when the namecache entry has no segment name (for
+        // example a manually populated cache). vnode->v_name is swapped by
+        // the trustd path window, so it must never override a real nc_name.
+        if (!hasCacheName &&
+            Peek(walk, entry + kNamecacheVnodeOffset, &vnode, sizeof vnode)) {
             vnode = Strip(vnode);
             if (IsKernelPointer(vnode) &&
                 Peek(walk, vnode + kVnodeNameOffset, &vnodeName,
@@ -885,6 +903,29 @@ static BOOL StartFlagSession(SandboxWalk *walk, uint64_t *procOut,
     return ValidateFsnodeLayout(walk, *procOut);
 }
 
+static BOOL WriteFlagWordVerified(SandboxWalk *walk, uint64_t fsnode,
+                                  uint64_t word, NSString **why) {
+    int status = krw_kwritebuf(fsnode + kFsnodeFlagsOffset, &word,
+                               sizeof word);
+    if (status != KRWStatusOK) {
+        if (why) *why = [NSString stringWithFormat:
+            @"write status %d: %@", status, krw_last_error() ?: @"unknown error"];
+        return NO;
+    }
+    uint64_t checkWord = 0;
+    if (!Peek(walk, fsnode + kFsnodeFlagsOffset, &checkWord,
+              sizeof checkWord)) {
+        if (why) *why = @"readback failed";
+        return NO;
+    }
+    if (checkWord != word) {
+        if (why) *why = [NSString stringWithFormat:
+            @"readback 0x%llx expected 0x%llx", checkWord, word];
+        return NO;
+    }
+    return YES;
+}
+
 NSDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *
 krw_apfs_clear_blocking_flags(NSArray<NSString *> *paths,
                               krw_log_block_t logger,
@@ -967,36 +1008,58 @@ krw_apfs_clear_blocking_flags(NSArray<NSString *> *paths,
             const uint64_t oldWord = flagWord;
             const uint64_t newWord =
                 (flagWord & 0xffffffff00000000ULL) | (uint64_t)newFlags;
-            int writeStatus = krw_kwritebuf(fsnode + kFsnodeFlagsOffset,
-                                            &newWord, sizeof newWord);
-            uint64_t checkWord = 0;
-            BOOL readBack = writeStatus == KRWStatusOK &&
-                Peek(walk, fsnode + kFsnodeFlagsOffset, &checkWord,
-                     sizeof checkWord) &&
-                checkWord == newWord;
-            if (!readBack) {
-                Fail(walk, @"flags: write failed for %@: status %d flags "
-                     @"0x%x", path, writeStatus, oldFlags);
+            NSString *writeFailure = nil;
+            if (!WriteFlagWordVerified(walk, fsnode, newWord,
+                                       &writeFailure)) {
+                NSString *rollbackFailure = nil;
+                BOOL restored = WriteFlagWordVerified(walk, fsnode, oldWord,
+                    &rollbackFailure);
+                Fail(walk, @"flags: write failed for %@: %@ (flags 0x%x)",
+                     path, writeFailure, oldFlags);
+                if (!restored) {
+                    AppendFailure(walk, @"flags: rollback failed for %@: %@",
+                                  path, rollbackFailure);
+                }
                 close(pin);
                 break;
             }
             struct stat after;
             errno = 0;
-            if (lstat(fsPath, &after) != 0) {
-                const int afterErrno = errno;
-                krw_kwritebuf(fsnode + kFsnodeFlagsOffset, &oldWord,
-                              sizeof oldWord);
-                Fail(walk, @"flags: %@ flags 0x%x -> 0x%x but lstat still "
-                     @"errno %d", path, oldFlags, newFlags, afterErrno);
-                close(pin);
-                break;
-            }
-            if ((after.st_flags & kBlockingFsFlags) != 0 ||
-                after.st_flags != newFlags) {
+            int afterRC = lstat(fsPath, &after);
+            int afterErrno = errno;
+            if (afterRC != 0) {
+                if (afterErrno != EPERM && afterErrno != EACCES) {
+                    NSString *why = nil;
+                    BOOL restored = WriteFlagWordVerified(walk, fsnode,
+                        oldWord, &why);
+                    Fail(walk, @"flags: %@ flags 0x%x -> 0x%x but lstat "
+                         @"failed errno %d (%s)", path, oldFlags, newFlags,
+                         afterErrno, strerror(afterErrno));
+                    if (!restored) {
+                        AppendFailure(walk,
+                            @"flags: rollback failed for %@: %@", path, why);
+                    }
+                    close(pin);
+                    break;
+                }
+                // Flags were verified cleared through the kernel readback,
+                // but lstat still reports EPERM/EACCES. Keep the cleared
+                // flags: the denial may be a sandbox path rule rather than
+                // the inode (the caller can then use its staging fallback).
+                Log(walk, @"flags: %@ flags 0x%x -> 0x%x kernel-verified, "
+                    @"lstat still errno %d (%s); leaving flags cleared", path,
+                    oldFlags, newFlags, afterErrno, strerror(afterErrno));
+            } else if ((after.st_flags & kBlockingFsFlags) != 0 ||
+                       after.st_flags != newFlags) {
+                NSString *why = nil;
+                BOOL restored = WriteFlagWordVerified(walk, fsnode, oldWord,
+                    &why);
                 Fail(walk, @"flags: %@ flags readback stat 0x%x expected "
                      @"0x%x", path, (uint32_t)after.st_flags, newFlags);
-                krw_kwritebuf(fsnode + kFsnodeFlagsOffset, &oldWord,
-                              sizeof oldWord);
+                if (!restored) {
+                    AppendFailure(walk, @"flags: rollback failed for %@: %@",
+                                  path, why);
+                }
                 close(pin);
                 break;
             }
@@ -1008,20 +1071,31 @@ krw_apfs_clear_blocking_flags(NSArray<NSString *> *paths,
             [changed addObject:@{@"path": path, @"fsnode": @(fsnode),
                                  @"oldWord": @(oldWord), @"pin": @(pin)}];
             Log(walk, @"flags: %@ uid %u:%u mode 0%o flags 0x%x -> 0x%x "
-                @"(lstat accessible)", path, summary.uid, summary.gid,
-                summary.mode, oldFlags, newFlags);
+                @"(lstat %@)", path, summary.uid, summary.gid,
+                summary.mode, oldFlags, newFlags,
+                afterRC == 0 ? @"accessible" : @"still denied");
         }
     }
     if (walk->failure && changed.count) {
         // Roll back earlier flag clears so a failed batch leaves no partial
-        // state behind.
+        // state behind. Verify every restore and report any that did not
+        // take effect.
+        NSMutableArray<NSString *> *rollbackErrors = [NSMutableArray array];
         for (NSDictionary *item in [changed reverseObjectEnumerator]) {
             uint64_t fsnode = [item[@"fsnode"] unsignedLongLongValue];
             uint64_t oldWord = [item[@"oldWord"] unsignedLongLongValue];
-            krw_kwritebuf(fsnode + kFsnodeFlagsOffset, &oldWord,
-                          sizeof oldWord);
-            Log(walk, @"flags: rolled back %@ after batch failure",
-                item[@"path"]);
+            NSString *why = nil;
+            if (WriteFlagWordVerified(walk, fsnode, oldWord, &why)) {
+                Log(walk, @"flags: rolled back %@ after batch failure",
+                    item[@"path"]);
+            } else {
+                [rollbackErrors addObject:[NSString stringWithFormat:
+                    @"%@ (%@)", item[@"path"], why]];
+            }
+        }
+        if (rollbackErrors.count) {
+            AppendFailure(walk, @"flags: rollback failed for %@",
+                [rollbackErrors componentsJoinedByString:@", "]);
         }
     }
     for (NSDictionary *item in changed) {
@@ -1037,12 +1111,13 @@ krw_apfs_clear_blocking_flags(NSArray<NSString *> *paths,
     return walk->failure ? nil : details;
 }
 
-BOOL krw_apfs_set_flags(NSString *path, uint32_t flags,
+BOOL krw_apfs_set_flags(NSString *path, uint32_t flags, BOOL *changed,
                         krw_log_block_t logger, NSString **failure) {
     SandboxWalk state = {.logger = logger};
     SandboxWalk *walk = &state;
     const uint64_t start = mach_absolute_time();
     BOOL result = NO;
+    if (changed) *changed = NO;
     uint64_t proc = 0;
     BOOL openedSession = NO;
     if (StartFlagSession(walk, &proc, &openedSession)) {
@@ -1068,24 +1143,26 @@ BOOL krw_apfs_set_flags(NSString *path, uint32_t flags,
                     const uint64_t oldWord = flagWord;
                     if (oldFlags == flags) {
                         result = YES;
-                    } else if (krw_kwritebuf(fsnode + kFsnodeFlagsOffset,
-                                             &newWord, sizeof newWord) ==
-                               KRWStatusOK) {
-                        uint64_t checkWord = 0;
-                        if (Peek(walk, fsnode + kFsnodeFlagsOffset,
-                                 &checkWord, sizeof checkWord) &&
-                            checkWord == newWord) {
+                    } else {
+                        NSString *writeFailure = nil;
+                        if (WriteFlagWordVerified(walk, fsnode, newWord,
+                                                  &writeFailure)) {
                             result = YES;
+                            if (changed) *changed = YES;
                             Log(walk, @"flags: %@ flags 0x%x -> 0x%x",
                                 path, oldFlags, flags);
                         } else {
-                            krw_kwritebuf(fsnode + kFsnodeFlagsOffset,
-                                          &oldWord, sizeof oldWord);
-                            Fail(walk, @"flags: write verification failed for %@",
-                                 path);
+                            NSString *rollbackFailure = nil;
+                            BOOL restored = WriteFlagWordVerified(walk,
+                                fsnode, oldWord, &rollbackFailure);
+                            Fail(walk, @"flags: write failed for %@: %@",
+                                 path, writeFailure);
+                            if (!restored) {
+                                AppendFailure(walk,
+                                    @"flags: rollback failed for %@: %@",
+                                    path, rollbackFailure);
+                            }
                         }
-                    } else {
-                        Fail(walk, @"flags: write failed for %@", path);
                     }
                 }
                 if (pin >= 0) close(pin);

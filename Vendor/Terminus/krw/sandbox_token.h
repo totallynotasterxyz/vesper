@@ -67,7 +67,7 @@ FOUNDATION_EXPORT NSArray<NSString *> *krw_apfs_take_ownership(
 /// lstat before any write. Returns a dictionary mapping each changed path to
 /// its original uid, gid, mode, flags and inode number, or nil on failure (the
 /// batch is rolled back). Caller must have an initialized Terminus session.
-FOUNDATION_EXPORT NSDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *
+FOUNDATION_EXPORT NSDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> * _Nullable
 krw_apfs_clear_blocking_flags(NSArray<NSString *> *paths,
                               krw_log_block_t _Nullable logger,
                               NSString *_Nullable *_Nullable failure);
@@ -75,7 +75,7 @@ krw_apfs_clear_blocking_flags(NSArray<NSString *> *paths,
 /// Sets the BSD flags (low 32 bits of the fsnode flags word) of one APFS
 /// inode through Terminus kernel R/W. Used to restore protected flags after a
 /// temporary clear without going through the sandbox's setflags check.
-FOUNDATION_EXPORT BOOL krw_apfs_set_flags(NSString *path, uint32_t flags,
+FOUNDATION_EXPORT BOOL krw_apfs_set_flags(NSString *path, uint32_t flags, BOOL * _Nullable changed,
                                           krw_log_block_t _Nullable logger,
                                           NSString *_Nullable *_Nullable failure);
 

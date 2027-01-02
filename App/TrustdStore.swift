@@ -766,6 +766,8 @@ enum TrustdEngine {
                 if code == EPERM || code == EACCES {
                     blockedOcspPaths.append(path)
                 }
+            } else if (UInt32(ost.st_flags) & blockingAPFSFlags) != 0 {
+                blockedOcspPaths.append(path)
             }
         }
         if !blockedOcspPaths.isEmpty {
@@ -812,6 +814,17 @@ enum TrustdEngine {
                 }
             }
         }
+        // The path window changes vnode names, but a sandbox rule or a
+        // missing per-file token can still deny ocspcache.sqlite3. Keep a
+        // zero-length read-write extension active for this process as a
+        // fallback before attempting to stage or replace the file.
+        var widened = false
+        if needRelocate {
+            widened = vesper_widen_sandbox_access()
+            if widened {
+                vesper_note("trustd staging: widened sandbox access for this process")
+            }
+        }
         if needRelocate {
             for path in TrustdPaths.ocspPaths {
                 let staged = sameDirectoryStagePath(path)
@@ -822,6 +835,14 @@ enum TrustdEngine {
                 }
                 let linkCode = errno
                 if linkCode == ENOENT { continue }
+                if (linkCode == EPERM || linkCode == EACCES) && !widened {
+                    widened = vesper_widen_sandbox_access()
+                    if widened && link(path, staged) == 0 {
+                        relocated.append((original: path, staged: staged,
+                                          moved: false))
+                        continue
+                    }
+                }
                 if rename(path, staged) == 0 {
                     relocated.append((original: path, staged: staged,
                                       moved: true))
@@ -831,8 +852,8 @@ enum TrustdEngine {
                 if renameCode == ENOENT { continue }
                 let note = restoreRelocated()
                 var message = "Could not stage \(path) for reading: " +
-                    "link: \(String(cString: strerror(linkCode))); " +
-                    "rename: \(String(cString: strerror(renameCode)))"
+                    "link: \(String(cString: strerror(linkCode))) (errno \(linkCode)); " +
+                    "rename: \(String(cString: strerror(renameCode))) (errno \(renameCode))"
                 if let note { message += " (restore: \(note))" }
                 return failedRead(message)
             }

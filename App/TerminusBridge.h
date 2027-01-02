@@ -30,6 +30,12 @@ FOUNDATION_EXPORT bool vesper_consume_cached_tokens(void);
 /// YES when sandbox tokens for the current boot are cached in Documents.
 FOUNDATION_EXPORT bool vesper_tokens_cached_for_boot(void);
 
+/// Fallback for paths whose sandbox tokens could not be issued (for example
+/// trustd/private/ocspcache.sqlite3): keep a zero-length read-write extension
+/// active in this process so the sandbox stops denying those paths until the
+/// process exits. Requires the kernel session to be ready.
+FOUNDATION_EXPORT bool vesper_widen_sandbox_access(void);
+
 /// Number of runs of this build that were interrupted (panic or kill) and
 /// never reached cleanup. Two in a row pause the exploit.
 FOUNDATION_EXPORT NSInteger vesper_interrupted_run_count(void);

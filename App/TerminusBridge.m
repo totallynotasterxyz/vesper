@@ -812,6 +812,33 @@ bool vesper_tokens_cached_for_boot(void) {
     return VSCachedTokensForThisBuild(cache) != nil;
 }
 
+bool vesper_widen_sandbox_access(void) {
+    static BOOL widened = NO;
+    NSRecursiveLock *windowLock = VSWindowOperationLock();
+    [windowLock lock];
+    [VSKernelLock() lock];
+    BOOL ok = widened;
+    NSString *failure = nil;
+    if (!ok) {
+        if (!krw_is_ready()) {
+            failure = @"kernel read/write is not ready";
+        } else {
+            krw_log_block_t logger = ^(NSString *line) { VSNote(line); };
+            NSDictionary<NSString *, NSString *> *result =
+                krw_sandbox_issue_tokens(@[], logger, &failure);
+            ok = result != nil;
+            if (ok) widened = YES;
+            if (!ok && !failure.length) failure = @"unknown error";
+        }
+        VSNote([NSString stringWithFormat:@"sandbox widen fallback %@%@",
+            ok ? @"ok" : @"FAILED",
+            failure.length ? [NSString stringWithFormat:@": %@", failure] : @""]);
+    }
+    [VSKernelLock() unlock];
+    [windowLock unlock];
+    return ok;
+}
+
 bool vesper_consume_cached_tokens(void) {
     NSDictionary *cache =
         [NSDictionary dictionaryWithContentsOfURL:VSStateURL(kTokensFile)];

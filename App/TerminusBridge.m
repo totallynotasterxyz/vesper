@@ -1283,7 +1283,7 @@ static void VSMarkTrustdWindowOpen(NSString *directory, NSString *standIn) {
 // /private/var/tmp) for the duration of a trustd mutation, exactly like the
 // mis.db window redirects MobileDevice. Returns 1 when a window is open,
 // 0 when direct writes/ownership repair can proceed without one, -1 on
-// failure. Caller must hold VSKernelLock and an initialized kernel session.
+// failure.
 static BOOL VSTrustdPathRedirected(NSString *directory, NSString *standIn,
                                     NSString **seenOut) {
     if (![directory isKindOfClass:NSString.class] ||
@@ -1303,6 +1303,7 @@ static BOOL VSTrustdPathRedirected(NSString *directory, NSString *standIn,
     return [seen isEqualToString:expected];
 }
 
+// Caller must hold VSKernelLock and an initialized kernel session.
 static int VSEstablishTrustdWindowLocked(BOOL keepOpen, NSString **errorOut) {
     NSString *restoreError = nil;
     if (!VSRestoreStalePathWindowLocked(kTrustdWindowOriginalFile,

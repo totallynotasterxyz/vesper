@@ -157,9 +157,10 @@ enum TrustdEngine {
 
     // MARK: - Snapshot / status
 
-    static func snapshotLive() -> (snapshot: TrustdSnapshot?, error: String?) {
+    static func snapshotLive(requireCanonicalPath: Bool = true) -> (snapshot: TrustdSnapshot?, error: String?) {
         let main = TrustdPaths.main
-        if let problem = regularFileProblem(main) {
+        if let problem = regularFileProblem(main,
+                                            requireCanonicalPath: requireCanonicalPath) {
             if FileManager.default.fileExists(atPath: main) {
                 return (nil, problem)
             }
@@ -265,7 +266,8 @@ enum TrustdEngine {
         if mainData == nil {
             // A protected root-owned file may need temporary ownership just to
             // read; snapshotLive captures original metadata and we put it back.
-            guard vesper_has_sandbox_access(), let snap = snapshotLive().snapshot else {
+            guard vesper_has_sandbox_access(),
+                  let snap = snapshotLive(requireCanonicalPath: requireCanonicalPath).snapshot else {
                 result.error = "read: \(readFailure ?? "unknown error")"
                 return result
             }
@@ -305,7 +307,28 @@ enum TrustdEngine {
                 return result
             }
         }
-        let opened = MisDBSQL.openChecked(copy, readonly: true, busyMS: 1200)
+        // A standalone WAL-mode file with no sidecars cannot be opened with
+        // plain SQLITE_OPEN_READONLY: SQLite tries to create/attach the -shm
+        // and fails with "unable to open database file". Verify it with
+        // immutable=1, exactly like buildSanitizedData does for the tombstone.
+        let hasSidecars = TrustdPaths.sidecarSuffixes.contains { sidecarData[$0] != nil }
+        let opened: (OpaquePointer?, String?)
+        if hasSidecars {
+            opened = MisDBSQL.openChecked(copy, readonly: true, busyMS: 1200)
+        } else {
+            let uri = "file:" + copy + "?immutable=1"
+            var handle: OpaquePointer?
+            let rc = sqlite3_open_v2(uri, &handle,
+                                     SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_FULLMUTEX,
+                                     nil)
+            if rc == SQLITE_OK, let handle {
+                opened = (handle, nil)
+            } else {
+                let message = MisDBSQL.lastError(handle)
+                if let handle { sqlite3_close(handle) }
+                opened = (nil, "could not open database: \(message)")
+            }
+        }
         guard let db = opened.0 else {
             result.error = opened.1 ?? "could not open database"
             return result
@@ -335,7 +358,9 @@ enum TrustdEngine {
         }
         result.rowCount = totalRows
         result.accessible = true
-        result.sanitized = totalRows == 0 && (st.st_mode & 0o222) == 0 && st.st_uid == getuid()
+        result.sanitized = totalRows == 0 && (st.st_mode & 0o222) == 0 &&
+            st.st_uid == getuid() && !result.walExists && !result.shmExists &&
+            !result.journalExists
         return result
     }
 
@@ -858,12 +883,19 @@ enum TrustdEngine {
                 if lstat(TrustdPaths.main, &checkStat) != 0 || checkStat.st_uid != getuid() {
                     metaWarnings.append("valid.sqlite3 is not owned by mobile after tombstone")
                 }
-                if let parentError = restoreParentMeta(snapshot.parentMeta) {
-                    metaWarnings.append(parentError)
-                }
+                // Verify while the trustd directory is still mobile-owned:
+                // restoring the original parent owner/mode first can block
+                // traversal for the post-write read-back.
                 let check = statusUnlocked(requireCanonicalPath: false)
                 if !check.accessible || check.error != nil || !check.sanitized {
                     failure = "verification failed (\(check.error ?? "rows \(check.rowCount), mode \(check.modeText)"))"
+                }
+                if let parentError = restoreParentMeta(snapshot.parentMeta) {
+                    if failure == nil {
+                        metaWarnings.append(parentError)
+                    } else {
+                        failure = (failure ?? "") + "; parent metadata: \(parentError)"
+                    }
                 }
             }
             if let failure {
